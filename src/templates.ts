@@ -130,6 +130,7 @@ export function renderQuotePage(q: any, cfg: QuoteChannelConfig, opts: { message
         <div>Date<strong>${esc(fmtDate(q.createdAt))}</strong></div>
         <div>Valid until<strong>${esc(fmtDate(q.validUntil))}</strong></div>
         <div>Total inc. VAT<strong>${esc(money(q.totalPence))}</strong></div>
+        ${q.preparedByName ? `<div>Prepared by<strong>${esc(q.preparedByName)}</strong></div>` : ''}
       </div>
       <table class="lines">
         <thead><tr><th>Item</th><th style="text-align:right">Qty</th><th style="text-align:right">Unit</th><th style="text-align:right">Disc.</th><th style="text-align:right">Total</th></tr></thead>

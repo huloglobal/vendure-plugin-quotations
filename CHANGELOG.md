@@ -5,6 +5,29 @@ documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) and this project
 adheres to [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] — 2026-09-01
+
+### Added
+- **Send as a member of staff.** Pick any administrator in the editor
+  (defaults to you): their name fronts the email's From header, replies
+  go straight to their inbox, the customer page shows "Prepared by",
+  the `{{staffName}}` variable signs the email body, and accept/decline/
+  opened notifications reach them directly.
+- **Customer picker.** Search existing Vendure customers in the editor —
+  name, email, company and phone autofill (and the quote links to the
+  customer record).
+- **Preview & test-send.** Open the rendered customer email in a tab, or
+  send the real thing to yourself (subject-tagged [TEST]) before it goes
+  to the customer.
+- **Extend validity.** Push the expiry date out on open quotes — and
+  revive expired ones — in one click, with the audit trail updated.
+- **Opened notifications.** Optional per-channel "email me when the quote
+  is first opened" — the best moment to pick up the phone.
+- **Internal notes.** Comment on the activity trail; never shown to the
+  customer.
+- **Admin navigation.** The plugin now registers a "Quotations" entry in
+  the admin nav (Sales section) — no more typing the URL.
+- Plugin logo.
 ## [0.1.0] — 2026-09-01
 
 ### Added

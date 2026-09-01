@@ -52,12 +52,17 @@ export declare class QuotationsPlugin {
     static init(options?: QuotationsInitOptions): Type<QuotationsPlugin>;
     static uiExtensions: {
         extensionPath: string;
-        ngModules: {
+        ngModules: ({
             type: "lazy";
             route: string;
             ngModuleFileName: string;
             ngModuleName: string;
-        }[];
+        } | {
+            type: "shared";
+            ngModuleFileName: string;
+            ngModuleName: string;
+            route?: undefined;
+        })[];
     };
 }
 //# sourceMappingURL=plugin.d.ts.map

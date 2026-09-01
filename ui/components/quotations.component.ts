@@ -147,6 +147,9 @@ interface QuoteLine {
                             <button class="gbtn gbtn-primary gbtn-sm" *ngIf="canSend(detail)" (click)="send(detail)" [disabled]="busy">{{ detail.sentAt ? 'Re-send' : 'Send to customer' }}</button>
                             <button class="gbtn gbtn-primary gbtn-sm" *ngIf="detail.status==='accepted'" (click)="convert(detail)" [disabled]="busy">Convert to order</button>
                             <button class="gbtn gbtn-outline gbtn-sm" *ngIf="isEditable(detail)" (click)="edit(detail)">Edit</button>
+                            <button class="gbtn gbtn-outline gbtn-sm" (click)="previewEmail(detail)">Preview email</button>
+                            <button class="gbtn gbtn-outline gbtn-sm" *ngIf="canSend(detail)" (click)="testSend(detail)" [disabled]="busy">Test-send to me</button>
+                            <button class="gbtn gbtn-outline gbtn-sm" *ngIf="['sent','viewed','expired','draft'].includes(detail.status)" (click)="extend(detail)" [disabled]="busy">Extend validity</button>
                             <button class="gbtn gbtn-outline gbtn-sm" (click)="duplicate(detail)" [disabled]="busy">Duplicate</button>
                             <button class="gbtn gbtn-outline gbtn-sm" *ngIf="detail.status==='draft'" (click)="removeQuote(detail)" [disabled]="busy">Delete</button>
                             <button class="gbtn gbtn-outline gbtn-sm" *ngIf="!['accepted','converted','cancelled','draft'].includes(detail.status)" (click)="cancel(detail)" [disabled]="busy">Withdraw</button>
@@ -175,7 +178,12 @@ interface QuoteLine {
                         </tbody>
                     </table>
                     <div *ngIf="detail.acceptedBy" class="hint" style="margin-top:8px">Signed: <strong>{{ detail.acceptedBy }}</strong><span *ngIf="detail.responseComment"> — “{{ detail.responseComment }}”</span></div>
+                    <div class="hint" *ngIf="detail.preparedByName" style="margin-top:8px">Sent as <strong>{{ detail.preparedByName }}</strong> ({{ detail.preparedByEmail }})</div>
                     <h4 class="step-title" style="margin-top:16px">Activity</h4>
+                    <div class="picker" style="margin:0 0 8px">
+                        <input class="form-input" style="min-width:320px" placeholder="Add an internal note (never shown to the customer)" [(ngModel)]="commentText" (keyup.enter)="addComment(detail)">
+                        <button class="gbtn gbtn-outline gbtn-sm" (click)="addComment(detail)" [disabled]="busy || !commentText">Add note</button>
+                    </div>
                     <table class="table">
                         <tbody><tr *ngFor="let e of detail.events">
                             <td class="hint" style="white-space:nowrap">{{ e.createdAt | date:'d MMM HH:mm' }}</td>
@@ -197,10 +205,25 @@ interface QuoteLine {
                             <select class="form-select" [(ngModel)]="editing.channelId" [disabled]="!!editing.id">
                                 <option *ngFor="let c of configs" [ngValue]="c.channelId">{{ c.channelCode }}</option>
                             </select></div>
+                        <div class="form-row wide" style="position:relative"><label>Find existing customer</label>
+                            <input class="form-input" placeholder="Search customers by name or email — or fill the fields below manually" [(ngModel)]="customerSearch" (ngModelChange)="searchCustomers()">
+                            <div class="dropdown" *ngIf="customerResults.length">
+                                <div class="dropdown-item" *ngFor="let c of customerResults" (click)="pickCustomer(c)">
+                                    {{ c.firstName }} {{ c.lastName }} <span class="hint">{{ c.emailAddress }}<span *ngIf="c.company"> · {{ c.company }}</span></span>
+                                </div>
+                            </div></div>
                         <div class="form-row"><label>Customer name *</label><input class="form-input" [(ngModel)]="editing.customerName" placeholder="Jane Smith"></div>
                         <div class="form-row"><label>Customer email *</label><input class="form-input" [(ngModel)]="editing.customerEmail" placeholder="jane@company.com"></div>
                         <div class="form-row"><label>Company</label><input class="form-input" [(ngModel)]="editing.customerCompany"></div>
                         <div class="form-row"><label>Phone</label><input class="form-input" [(ngModel)]="editing.customerPhone"></div>
+                        <div class="form-row" style="position:relative"><label>Send as (member of staff)</label>
+                            <input class="form-input" [(ngModel)]="staffSearch" (ngModelChange)="searchStaff()" [placeholder]="editing.preparedByName || 'Search staff…'">
+                            <div class="dropdown" *ngIf="staffResults.length">
+                                <div class="dropdown-item" *ngFor="let st of staffResults" (click)="pickStaff(st)">
+                                    {{ st.firstName }} {{ st.lastName }} <span class="hint">{{ st.emailAddress }}</span>
+                                </div>
+                            </div>
+                            <div class="hint" style="margin-top:4px" *ngIf="editing.preparedByName">Sending as <strong>{{ editing.preparedByName }}</strong> ({{ editing.preparedByEmail }}) — their name fronts the email and replies go to them.</div></div>
                     </div>
 
                     <h4 class="step-title" style="margin-top:14px">Lines</h4>
@@ -297,6 +320,11 @@ interface QuoteLine {
                             </span></div>
                         <div class="form-row"><label>Chase after (days)</label><input class="form-input num-in" type="number" min="1" [(ngModel)]="cfg.chaserAfterDays" [disabled]="!cfg.chaserEnabled"></div>
                         <div class="form-row"><label>Expiry reminder (days before, 0 = off)</label><input class="form-input num-in" type="number" min="0" [(ngModel)]="cfg.expiryReminderDays"></div>
+                        <div class="form-row"><label>Email me when a quote is first opened</label>
+                            <span class="gb-switch-group">
+                                <button class="gb-switch" role="switch" [attr.aria-checked]="cfg.notifyOnView" [class.on]="cfg.notifyOnView" (click)="cfg.notifyOnView = !cfg.notifyOnView"><span class="gb-switch-knob"></span></button>
+                                <span class="gb-switch-label">{{ cfg.notifyOnView ? 'On — great for timing the follow-up call' : 'Off' }}</span>
+                            </span></div>
                     </div>
                     <h3 class="step-title" style="margin-top:14px">Quote email</h3>
                     <div class="form-grid">
@@ -473,7 +501,15 @@ export class QuotationsComponent implements OnInit {
     editing: any = this.blankQuote();
     variantSearch = '';
     variantResults: any[] = [];
+    customerSearch = '';
+    customerResults: any[] = [];
+    staffSearch = '';
+    staffResults: any[] = [];
+    me: any = null;
+    commentText = '';
     private searchTimer: any = null;
+    private custTimer: any = null;
+    private staffTimer: any = null;
 
     updateDismissed = false;
     updating = false;
@@ -488,7 +524,10 @@ export class QuotationsComponent implements OnInit {
 
     constructor(private http: HttpClient, private notify: NotificationService, private cdr: ChangeDetectorRef) {}
 
-    ngOnInit() { this.reloadAll(); }
+    ngOnInit() {
+        this.reloadAll();
+        this.http.get<any>('/quotations/staff/me').subscribe({ next: m => { this.me = m?.email ? m : null; }, error: () => undefined });
+    }
 
     reloadAll() {
         this.loading = true;
@@ -594,7 +633,8 @@ export class QuotationsComponent implements OnInit {
         return {
             channelId: 1, customerName: '', customerEmail: '', customerCompany: '', customerPhone: '',
             notes: '', internalNotes: '', terms: '', vatRate: 20, discountType: 'none', discountValue: 0,
-            validityDays: 30, lines: [] as QuoteLine[],
+            validityDays: 30, preparedByName: this.me?.name || '', preparedByEmail: this.me?.email || '',
+            lines: [] as QuoteLine[],
         };
     }
 
@@ -617,7 +657,7 @@ export class QuotationsComponent implements OnInit {
             customerCompany: q.customerCompany, customerPhone: q.customerPhone,
             notes: q.notes || '', internalNotes: q.internalNotes || '', terms: q.terms || '',
             vatRate: Number(q.vatRate), discountType: q.discountType, discountValue: Number(q.discountValue),
-            validityDays: 30,
+            validityDays: 30, preparedByName: q.preparedByName || this.me?.name || '', preparedByEmail: q.preparedByEmail || this.me?.email || '',
             lines: (q.lines || []).map((l: any) => ({
                 productVariantId: l.productVariantId, sku: l.sku, description: l.description,
                 quantity: l.quantity, unitPricePence: l.unitPricePence, lineDiscountPercent: Number(l.lineDiscountPercent),
@@ -646,6 +686,74 @@ export class QuotationsComponent implements OnInit {
 
     addCustomLine() {
         this.editing.lines.push({ productVariantId: null, sku: '', description: '', quantity: 1, unitPricePence: 0, lineDiscountPercent: 0 });
+    }
+
+    searchCustomers() {
+        clearTimeout(this.custTimer);
+        if (!this.customerSearch || this.customerSearch.length < 2) { this.customerResults = []; return; }
+        this.custTimer = setTimeout(() => {
+            this.http.get<any[]>('/quotations/customers/search', { params: { q: this.customerSearch } })
+                .subscribe({ next: r => { this.customerResults = r || []; this.cdr.markForCheck(); }, error: () => undefined });
+        }, 250);
+    }
+
+    pickCustomer(c: any) {
+        this.editing.customerId = c.customerId;
+        this.editing.customerName = [c.firstName, c.lastName].filter(Boolean).join(' ');
+        this.editing.customerEmail = c.emailAddress;
+        this.editing.customerCompany = c.company || this.editing.customerCompany;
+        this.editing.customerPhone = c.phoneNumber || this.editing.customerPhone;
+        this.customerSearch = '';
+        this.customerResults = [];
+    }
+
+    searchStaff() {
+        clearTimeout(this.staffTimer);
+        if (!this.staffSearch || this.staffSearch.length < 1) { this.staffResults = []; return; }
+        this.staffTimer = setTimeout(() => {
+            this.http.get<any[]>('/quotations/staff/search', { params: { q: this.staffSearch } })
+                .subscribe({ next: r => { this.staffResults = r || []; this.cdr.markForCheck(); }, error: () => undefined });
+        }, 250);
+    }
+
+    pickStaff(st: any) {
+        this.editing.preparedByName = [st.firstName, st.lastName].filter(Boolean).join(' ');
+        this.editing.preparedByEmail = st.emailAddress;
+        this.staffSearch = '';
+        this.staffResults = [];
+    }
+
+    previewEmail(q: any) {
+        window.open(`/quotations/quotes/${q.id}/preview`, '_blank');
+    }
+
+    testSend(q: any) {
+        const to = this.me?.email || prompt('Send the test to which email?') || '';
+        if (!to) return;
+        this.busy = true;
+        this.http.post<any>(`/quotations/quotes/${q.id}/test-send`, { to }).subscribe({
+            next: () => { this.busy = false; this.notify.success(`Test sent to ${to}`); this.cdr.markForCheck(); },
+            error: e => { this.busy = false; this.notify.error(e?.error?.message || e?.error?.reason || 'Test send failed'); this.cdr.markForCheck(); },
+        });
+    }
+
+    extend(q: any) {
+        const days = Number(prompt('Extend validity by how many days?', '30') || 0);
+        if (!days) return;
+        this.busy = true;
+        this.http.post<any>(`/quotations/quotes/${q.id}/extend`, { days }).subscribe({
+            next: () => { this.busy = false; this.notify.success('Validity extended'); this.openQuote(q.id); this.loadList(); },
+            error: e => { this.busy = false; this.notify.error(e?.error?.error || 'Could not extend'); this.cdr.markForCheck(); },
+        });
+    }
+
+    addComment(q: any) {
+        if (!this.commentText) return;
+        this.busy = true;
+        this.http.post<any>(`/quotations/quotes/${q.id}/comment`, { text: this.commentText }).subscribe({
+            next: () => { this.busy = false; this.commentText = ''; this.openQuote(q.id); },
+            error: e => { this.busy = false; this.notify.error(e?.error?.error || 'Could not add the note'); this.cdr.markForCheck(); },
+        });
     }
 
     toPence(v: any): number { return Math.max(0, Math.round(Number(v || 0) * 100)); }

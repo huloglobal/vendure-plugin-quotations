@@ -27,6 +27,9 @@ export interface QuoteInput {
     discountValue?: number;
     currency?: string;
     validityDays?: number;
+    /** member of staff the quote is sent as (From display name + Reply-To) */
+    preparedByName?: string;
+    preparedByEmail?: string;
     lines: QuoteLineInput[];
 }
 export interface QuoteChannelConfig {
@@ -53,6 +56,8 @@ export interface QuoteChannelConfig {
     expiryReminderDays: number;
     emailSubject: string;
     emailBody: string;
+    /** email the staff/notify address when the customer first opens the quote */
+    notifyOnView: boolean;
 }
 export declare const DEFAULT_CONFIG: Omit<QuoteChannelConfig, 'channelId' | 'channelCode'>;
 export interface QuotationsPluginOptions {

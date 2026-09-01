@@ -20,6 +20,7 @@ exports.DEFAULT_CONFIG = {
     emailBody: 'Hi {{customerName}},\n\nThank you for your enquiry. Your quotation {{reference}} for {{total}} is ready — ' +
         'view it, and accept or decline online, at the link below:\n\n{{quoteUrl}}\n\n' +
         'The quotation is valid until {{validUntil}}. If anything needs adjusting, just reply to this email.\n\n' +
-        'Best regards,\n{{businessName}}',
+        'Best regards,\n{{staffName}}\n{{businessName}}',
+    notifyOnView: false,
 };
 //# sourceMappingURL=types.js.map

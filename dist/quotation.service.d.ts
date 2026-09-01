@@ -67,6 +67,30 @@ export declare class QuotationService implements OnModuleInit {
         orderCode?: string;
     }>;
     searchVariants(channelId: number, term: string): Promise<any[]>;
+    /** Administrators for the "send as" picker. */
+    searchStaff(term: string): Promise<any[]>;
+    /** The signed-in administrator, for defaulting the "send as" picker. */
+    staffForUser(userId: number): Promise<{
+        name: string;
+        email: string;
+    } | null>;
+    /** Existing Vendure customers for the editor's customer picker. */
+    searchCustomers(term: string): Promise<any[]>;
+    /** Send the real quote email to a staff address instead of the customer. */
+    testSend(quoteId: number, to: string): Promise<{
+        ok: boolean;
+        reason?: string;
+    }>;
+    /** The customer email, rendered for preview. */
+    previewEmail(quoteId: number): Promise<{
+        ok: boolean;
+        html?: string;
+        reason?: string;
+    }>;
+    /** Extend an open (or expired) quote's validity; expired quotes revive. */
+    extendValidity(quoteId: number, days: number, actor: string): Promise<any>;
+    /** Internal staff comment on the activity trail (never customer-visible). */
+    addComment(quoteId: number, text: string, actor: string): Promise<any>;
     expireOverdue(): Promise<number>;
     runChasers(): Promise<{
         chasers: number;

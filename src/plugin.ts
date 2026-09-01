@@ -166,6 +166,7 @@ export class QuotationsPlugin {
         extensionPath: __dirname + '/../ui',
         ngModules: [
             { type: 'lazy' as const, route: 'quotations', ngModuleFileName: 'quotations.module.ts', ngModuleName: 'QuotationsModule' },
+            { type: 'shared' as const, ngModuleFileName: 'quotations-nav.module.ts', ngModuleName: 'QuotationsNavModule' },
         ],
     };
 }

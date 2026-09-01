@@ -249,6 +249,65 @@ let QuotationController = class QuotationController {
             return;
         return res.json(await this.service.stats(channelId ? Number(channelId) : null));
     }
+    async staff(ctx, res, q) {
+        if (denyUnlessAdmin(ctx, res, false))
+            return;
+        return res.json(await this.service.searchStaff(String(q || '')));
+    }
+    /** The signed-in administrator — default identity for "send as". */
+    async staffMe(ctx, res) {
+        if (denyUnlessAdmin(ctx, res, false))
+            return;
+        const me = ctx.activeUserId ? await this.service.staffForUser(Number(ctx.activeUserId)) : null;
+        return res.json(me || {});
+    }
+    async customers(ctx, res, q) {
+        if (denyUnlessAdmin(ctx, res, false))
+            return;
+        return res.json(await this.service.searchCustomers(String(q || '')));
+    }
+    /** Send the quote email to a staff address for checking. Premium-gated
+     *  like real sending (it exercises the same SMTP path). */
+    async testSend(ctx, res, id, body) {
+        if (denyUnlessAdmin(ctx, res, true))
+            return;
+        if (denyUnlessPremium(res))
+            return;
+        const to = String((body === null || body === void 0 ? void 0 : body.to) || '').trim();
+        if (!/.+@.+\..+/.test(to))
+            return res.status(400).json({ ok: false, reason: 'A valid email address is required' });
+        const result = await this.service.testSend(Number(id), to);
+        return res.status(result.ok ? 200 : 400).json(result);
+    }
+    /** Rendered customer email for the preview pane. */
+    async preview(ctx, res, id) {
+        if (denyUnlessAdmin(ctx, res, false))
+            return;
+        const result = await this.service.previewEmail(Number(id));
+        if (!result.ok)
+            return res.status(404).json(result);
+        return res.type('html').send(result.html);
+    }
+    async extend(ctx, res, id, body) {
+        if (denyUnlessAdmin(ctx, res, true))
+            return;
+        try {
+            return res.json(await this.service.extendValidity(Number(id), Number(body === null || body === void 0 ? void 0 : body.days) || 30, this.actor(ctx)));
+        }
+        catch (e) {
+            return res.status(400).json({ error: e.message });
+        }
+    }
+    async comment(ctx, res, id, body) {
+        if (denyUnlessAdmin(ctx, res, true))
+            return;
+        try {
+            return res.json(await this.service.addComment(Number(id), String((body === null || body === void 0 ? void 0 : body.text) || ''), this.actor(ctx)));
+        }
+        catch (e) {
+            return res.status(400).json({ error: e.message });
+        }
+    }
     async variants(ctx, res, channelId, q) {
         if (denyUnlessAdmin(ctx, res, false))
             return;
@@ -436,6 +495,71 @@ __decorate([
     __metadata("design:paramtypes", [core_1.RequestContext, Object, String]),
     __metadata("design:returntype", Promise)
 ], QuotationController.prototype, "stats", null);
+__decorate([
+    (0, common_1.Get)('staff/search'),
+    __param(0, (0, core_1.Ctx)()),
+    __param(1, (0, common_1.Res)()),
+    __param(2, (0, common_1.Query)('q')),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [core_1.RequestContext, Object, String]),
+    __metadata("design:returntype", Promise)
+], QuotationController.prototype, "staff", null);
+__decorate([
+    (0, common_1.Get)('staff/me'),
+    __param(0, (0, core_1.Ctx)()),
+    __param(1, (0, common_1.Res)()),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [core_1.RequestContext, Object]),
+    __metadata("design:returntype", Promise)
+], QuotationController.prototype, "staffMe", null);
+__decorate([
+    (0, common_1.Get)('customers/search'),
+    __param(0, (0, core_1.Ctx)()),
+    __param(1, (0, common_1.Res)()),
+    __param(2, (0, common_1.Query)('q')),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [core_1.RequestContext, Object, String]),
+    __metadata("design:returntype", Promise)
+], QuotationController.prototype, "customers", null);
+__decorate([
+    (0, common_1.Post)('quotes/:id/test-send'),
+    __param(0, (0, core_1.Ctx)()),
+    __param(1, (0, common_1.Res)()),
+    __param(2, (0, common_1.Param)('id')),
+    __param(3, (0, common_1.Body)()),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [core_1.RequestContext, Object, String, Object]),
+    __metadata("design:returntype", Promise)
+], QuotationController.prototype, "testSend", null);
+__decorate([
+    (0, common_1.Get)('quotes/:id/preview'),
+    __param(0, (0, core_1.Ctx)()),
+    __param(1, (0, common_1.Res)()),
+    __param(2, (0, common_1.Param)('id')),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [core_1.RequestContext, Object, String]),
+    __metadata("design:returntype", Promise)
+], QuotationController.prototype, "preview", null);
+__decorate([
+    (0, common_1.Post)('quotes/:id/extend'),
+    __param(0, (0, core_1.Ctx)()),
+    __param(1, (0, common_1.Res)()),
+    __param(2, (0, common_1.Param)('id')),
+    __param(3, (0, common_1.Body)()),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [core_1.RequestContext, Object, String, Object]),
+    __metadata("design:returntype", Promise)
+], QuotationController.prototype, "extend", null);
+__decorate([
+    (0, common_1.Post)('quotes/:id/comment'),
+    __param(0, (0, core_1.Ctx)()),
+    __param(1, (0, common_1.Res)()),
+    __param(2, (0, common_1.Param)('id')),
+    __param(3, (0, common_1.Body)()),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [core_1.RequestContext, Object, String, Object]),
+    __metadata("design:returntype", Promise)
+], QuotationController.prototype, "comment", null);
 __decorate([
     (0, common_1.Get)('variants/search'),
     __param(0, (0, core_1.Ctx)()),

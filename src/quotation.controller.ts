@@ -228,6 +228,61 @@ export class QuotationController {
         return res.json(await this.service.stats(channelId ? Number(channelId) : null));
     }
 
+    @Get('staff/search')
+    async staff(@Ctx() ctx: RequestContext, @Res() res: Response, @Query('q') q?: string) {
+        if (denyUnlessAdmin(ctx, res, false)) return;
+        return res.json(await this.service.searchStaff(String(q || '')));
+    }
+
+    /** The signed-in administrator — default identity for "send as". */
+    @Get('staff/me')
+    async staffMe(@Ctx() ctx: RequestContext, @Res() res: Response) {
+        if (denyUnlessAdmin(ctx, res, false)) return;
+        const me = ctx.activeUserId ? await this.service.staffForUser(Number(ctx.activeUserId)) : null;
+        return res.json(me || {});
+    }
+
+    @Get('customers/search')
+    async customers(@Ctx() ctx: RequestContext, @Res() res: Response, @Query('q') q?: string) {
+        if (denyUnlessAdmin(ctx, res, false)) return;
+        return res.json(await this.service.searchCustomers(String(q || '')));
+    }
+
+    /** Send the quote email to a staff address for checking. Premium-gated
+     *  like real sending (it exercises the same SMTP path). */
+    @Post('quotes/:id/test-send')
+    async testSend(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string, @Body() body: any) {
+        if (denyUnlessAdmin(ctx, res, true)) return;
+        if (denyUnlessPremium(res)) return;
+        const to = String(body?.to || '').trim();
+        if (!/.+@.+\..+/.test(to)) return res.status(400).json({ ok: false, reason: 'A valid email address is required' });
+        const result = await this.service.testSend(Number(id), to);
+        return res.status(result.ok ? 200 : 400).json(result);
+    }
+
+    /** Rendered customer email for the preview pane. */
+    @Get('quotes/:id/preview')
+    async preview(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string) {
+        if (denyUnlessAdmin(ctx, res, false)) return;
+        const result = await this.service.previewEmail(Number(id));
+        if (!result.ok) return res.status(404).json(result);
+        return res.type('html').send(result.html);
+    }
+
+    @Post('quotes/:id/extend')
+    async extend(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string, @Body() body: any) {
+        if (denyUnlessAdmin(ctx, res, true)) return;
+        try { return res.json(await this.service.extendValidity(Number(id), Number(body?.days) || 30, this.actor(ctx))); }
+        catch (e: any) { return res.status(400).json({ error: e.message }); }
+    }
+
+    @Post('quotes/:id/comment')
+    async comment(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string, @Body() body: any) {
+        if (denyUnlessAdmin(ctx, res, true)) return;
+        try { return res.json(await this.service.addComment(Number(id), String(body?.text || ''), this.actor(ctx))); }
+        catch (e: any) { return res.status(400).json({ error: e.message }); }
+    }
+
     @Get('variants/search')
     async variants(@Ctx() ctx: RequestContext, @Res() res: Response, @Query('channelId') channelId?: string, @Query('q') q?: string) {
         if (denyUnlessAdmin(ctx, res, false)) return;

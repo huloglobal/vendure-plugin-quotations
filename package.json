@@ -1,7 +1,7 @@
 {
   "name": "@huloglobal/vendure-plugin-quotations",
-  "version": "0.1.0",
-  "description": "End-to-end quotation engine for Vendure: build, send, track, chase and convert quotes to orders — with signatures, expiry, VAT and multi-channel branding.",
+  "version": "0.2.0",
+  "description": "End-to-end quotation engine for Vendure: build, send, track, chase and convert quotes to orders \u2014 with signatures, expiry, VAT and multi-channel branding.",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
   "license": "SEE LICENSE IN LICENSE",
@@ -12,7 +12,9 @@
     "ui",
     "README.md",
     "CHANGELOG.md",
-    "LICENSE"
+    "LICENSE",
+    "logo.svg",
+    "hulo-global-logo.svg"
   ],
   "scripts": {
     "build": "tsc -p tsconfig.json",
@@ -35,5 +37,13 @@
     "vitest": "^2.0.0",
     "@types/nodemailer": "^6.4.0"
   },
-  "keywords": ["vendure", "vendure-plugin", "quotation", "quote", "b2b", "sales", "estimates"]
+  "keywords": [
+    "vendure",
+    "vendure-plugin",
+    "quotation",
+    "quote",
+    "b2b",
+    "sales",
+    "estimates"
+  ]
 }

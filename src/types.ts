@@ -38,6 +38,9 @@ export interface QuoteInput {
     discountValue?: number;
     currency?: string;
     validityDays?: number;
+    /** member of staff the quote is sent as (From display name + Reply-To) */
+    preparedByName?: string;
+    preparedByEmail?: string;
     lines: QuoteLineInput[];
 }
 
@@ -65,6 +68,8 @@ export interface QuoteChannelConfig {
     expiryReminderDays: number;
     emailSubject: string;
     emailBody: string;
+    /** email the staff/notify address when the customer first opens the quote */
+    notifyOnView: boolean;
 }
 
 export const DEFAULT_CONFIG: Omit<QuoteChannelConfig, 'channelId' | 'channelCode'> = {
@@ -88,7 +93,8 @@ export const DEFAULT_CONFIG: Omit<QuoteChannelConfig, 'channelId' | 'channelCode
         'Hi {{customerName}},\n\nThank you for your enquiry. Your quotation {{reference}} for {{total}} is ready — ' +
         'view it, and accept or decline online, at the link below:\n\n{{quoteUrl}}\n\n' +
         'The quotation is valid until {{validUntil}}. If anything needs adjusting, just reply to this email.\n\n' +
-        'Best regards,\n{{businessName}}',
+        'Best regards,\n{{staffName}}\n{{businessName}}',
+    notifyOnView: false,
 };
 
 export interface QuotationsPluginOptions {

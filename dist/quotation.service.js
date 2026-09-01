@@ -138,6 +138,9 @@ let QuotationService = class QuotationService {
                 INDEX idx_q_reference (reference),
                 INDEX idx_q_email (customerEmail)
             )`);
+        await this.db.query(`ALTER TABLE quotation ADD COLUMN IF NOT EXISTS preparedByName VARCHAR(190) NOT NULL DEFAULT ''`);
+        await this.db.query(`ALTER TABLE quotation ADD COLUMN IF NOT EXISTS preparedByEmail VARCHAR(190) NOT NULL DEFAULT ''`);
+        await this.db.query(`ALTER TABLE quotation_config ADD COLUMN IF NOT EXISTS notifyOnView TINYINT NOT NULL DEFAULT 0`);
         await this.db.query(`
             CREATE TABLE IF NOT EXISTS quotation_line (
                 id INT AUTO_INCREMENT PRIMARY KEY,
@@ -165,7 +168,7 @@ let QuotationService = class QuotationService {
     }
     // ── Config ──────────────────────────────────────────────────────────
     rowToConfig(row, code) {
-        var _a, _b, _c, _d, _e, _f, _g, _h, _j, _k, _l, _o, _p, _q;
+        var _a, _b, _c, _d, _e, _f, _g, _h, _j, _k, _l, _o, _p, _q, _r;
         return {
             channelId: row.channelId,
             channelCode: code,
@@ -185,6 +188,7 @@ let QuotationService = class QuotationService {
             expiryReminderDays: Number((_q = row.expiryReminderDays) !== null && _q !== void 0 ? _q : 3),
             emailSubject: row.emailSubject || types_1.DEFAULT_CONFIG.emailSubject,
             emailBody: row.emailBody || types_1.DEFAULT_CONFIG.emailBody,
+            notifyOnView: !!Number((_r = row.notifyOnView) !== null && _r !== void 0 ? _r : 0),
         };
     }
     async getConfig(channelId) {
@@ -203,17 +207,18 @@ let QuotationService = class QuotationService {
     async saveConfig(c) {
         await this.db.query(`INSERT INTO quotation_config (channelId, numberPrefix, nextNumber, defaultValidityDays, defaultVatRate, defaultTerms,
                 businessName, replyTo, notifyEmail, currency, logoUrl, accentColor, chaserEnabled, chaserAfterDays,
-                expiryReminderDays, emailSubject, emailBody)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                expiryReminderDays, emailSubject, emailBody, notifyOnView)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON DUPLICATE KEY UPDATE numberPrefix=VALUES(numberPrefix), defaultValidityDays=VALUES(defaultValidityDays),
                 defaultVatRate=VALUES(defaultVatRate), defaultTerms=VALUES(defaultTerms), businessName=VALUES(businessName),
                 replyTo=VALUES(replyTo), notifyEmail=VALUES(notifyEmail), currency=VALUES(currency), logoUrl=VALUES(logoUrl),
                 accentColor=VALUES(accentColor), chaserEnabled=VALUES(chaserEnabled), chaserAfterDays=VALUES(chaserAfterDays),
-                expiryReminderDays=VALUES(expiryReminderDays), emailSubject=VALUES(emailSubject), emailBody=VALUES(emailBody)`, [c.channelId, c.numberPrefix || 'Q-', Math.max(1, Number(c.nextNumber) || 1),
+                expiryReminderDays=VALUES(expiryReminderDays), emailSubject=VALUES(emailSubject), emailBody=VALUES(emailBody),
+                notifyOnView=VALUES(notifyOnView)`, [c.channelId, c.numberPrefix || 'Q-', Math.max(1, Number(c.nextNumber) || 1),
             Math.max(1, Number(c.defaultValidityDays) || 30), Number(c.defaultVatRate) || 0, c.defaultTerms || '',
             c.businessName || '', c.replyTo || '', c.notifyEmail || '', (c.currency || 'GBP').toUpperCase().slice(0, 3),
             c.logoUrl || '', c.accentColor || '#1d4ed8', c.chaserEnabled ? 1 : 0, Math.max(1, Number(c.chaserAfterDays) || 3),
-            Math.max(0, Number(c.expiryReminderDays) || 0), c.emailSubject || '', c.emailBody || ''], { conflictColumns: ['channelId'] });
+            Math.max(0, Number(c.expiryReminderDays) || 0), c.emailSubject || '', c.emailBody || '', c.notifyOnView ? 1 : 0], { conflictColumns: ['channelId'] });
     }
     // ── Reference numbering ─────────────────────────────────────────────
     /** Atomically claims the next quote number for a channel. */
@@ -258,13 +263,15 @@ let QuotationService = class QuotationService {
         const validityDays = Math.max(1, Number(input.validityDays) || cfg.defaultValidityDays);
         const res = await this.db.query(`INSERT INTO quotation (channelId, reference, status, token, customerId, customerName, customerEmail,
                 customerCompany, customerPhone, notes, internalNotes, terms, vatRate, discountType, discountValue,
-                currency, validUntil, subTotalPence, discountPence, vatPence, totalPence, createdBy, createdAt, updatedAt)
-             VALUES (?, ?, 'draft', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, DATE_ADD(NOW(), INTERVAL ? DAY), ?, ?, ?, ?, ?, NOW(), NOW())`, [channelId, reference, token, input.customerId || null,
+                currency, validUntil, subTotalPence, discountPence, vatPence, totalPence, createdBy,
+                preparedByName, preparedByEmail, createdAt, updatedAt)
+             VALUES (?, ?, 'draft', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, DATE_ADD(NOW(), INTERVAL ? DAY), ?, ?, ?, ?, ?, ?, ?, NOW(), NOW())`, [channelId, reference, token, input.customerId || null,
             String(input.customerName || '').slice(0, 190), String(input.customerEmail || '').toLowerCase().slice(0, 190),
             String(input.customerCompany || '').slice(0, 190), String(input.customerPhone || '').slice(0, 64),
             String(input.notes || ''), String(input.internalNotes || ''), (_b = input.terms) !== null && _b !== void 0 ? _b : cfg.defaultTerms, vatRate, discountType, discountValue, (input.currency || cfg.currency || 'GBP').toUpperCase().slice(0, 3),
             validityDays, totals.subTotalPence, totals.discountPence, totals.vatPence, totals.totalPence,
-            actor.slice(0, 190)], { needInsertId: true });
+            actor.slice(0, 190),
+            String(input.preparedByName || '').slice(0, 190), String(input.preparedByEmail || '').toLowerCase().slice(0, 190)], { needInsertId: true });
         const quoteId = Number(res.insertId);
         await this.replaceLines(quoteId, lines);
         await this.logEvent(quoteId, 'created', `Quote ${reference} created`, actor);
@@ -297,13 +304,16 @@ let QuotationService = class QuotationService {
         await this.db.query(`UPDATE quotation SET customerId=?, customerName=?, customerEmail=?, customerCompany=?, customerPhone=?,
                 notes=?, internalNotes=?, terms=?, vatRate=?, discountType=?, discountValue=?, currency=?,
                 validUntil=DATE_ADD(NOW(), INTERVAL ? DAY),
-                subTotalPence=?, discountPence=?, vatPence=?, totalPence=?, updatedAt=NOW()
+                subTotalPence=?, discountPence=?, vatPence=?, totalPence=?,
+                preparedByName=?, preparedByEmail=?, updatedAt=NOW()
              WHERE id = ?`, [input.customerId || null, String(input.customerName || '').slice(0, 190),
             String(input.customerEmail || '').toLowerCase().slice(0, 190), String(input.customerCompany || '').slice(0, 190),
             String(input.customerPhone || '').slice(0, 64), String(input.notes || ''), String(input.internalNotes || ''), (_b = input.terms) !== null && _b !== void 0 ? _b : existing.terms, vatRate, discountType, discountValue,
             (input.currency || existing.currency).toUpperCase().slice(0, 3),
             Math.max(1, Number(input.validityDays) || 30),
-            totals.subTotalPence, totals.discountPence, totals.vatPence, totals.totalPence, quoteId]);
+            totals.subTotalPence, totals.discountPence, totals.vatPence, totals.totalPence,
+            String(input.preparedByName || '').slice(0, 190), String(input.preparedByEmail || '').toLowerCase().slice(0, 190),
+            quoteId]);
         await this.replaceLines(quoteId, lines);
         await this.logEvent(quoteId, 'updated', 'Quote updated', actor);
         return this.getQuote(quoteId);
@@ -431,7 +441,7 @@ let QuotationService = class QuotationService {
         await this.logEvent(quoteId, 'sent', `Sent to ${q.customerEmail}`, actor);
         return { ok: true };
     }
-    async deliverEmail(q, cfg, kind) {
+    async deliverEmail(q, cfg, kind, overrideTo) {
         const smtp = this.smtpSettings();
         if (!smtp)
             return { ok: false, reason: 'SMTP is not configured (SMTP_SERVER / SMTP_USER env or plugin options)' };
@@ -440,6 +450,7 @@ let QuotationService = class QuotationService {
             reference: q.reference,
             customerName: q.customerName || 'there',
             businessName: cfg.businessName || 'our team',
+            staffName: q.preparedByName || cfg.businessName || 'our team',
             total: (0, pricing_1.formatMoney)(q.totalPence, q.currency),
             validUntil: q.validUntil ? new Date(q.validUntil).toISOString().slice(0, 10) : '',
             quoteUrl: url,
@@ -460,11 +471,16 @@ let QuotationService = class QuotationService {
                 host: smtp.host, port: smtp.port, secure: smtp.port === 465,
                 auth: { user: smtp.user, pass: smtp.pass },
             });
+            // Send as the member of staff who prepared the quote: their name
+            // fronts the From header and replies go straight to them.
+            const senderName = q.preparedByName
+                ? (cfg.businessName ? `${q.preparedByName} — ${cfg.businessName}` : q.preparedByName)
+                : (cfg.businessName || '');
             await transporter.sendMail({
-                from: cfg.businessName ? `"${cfg.businessName}" <${smtp.from}>` : smtp.from,
-                to: q.customerEmail,
-                replyTo: cfg.replyTo || undefined,
-                subject: render(subject),
+                from: senderName ? `"${senderName.replace(/"/g, "'")}" <${smtp.from}>` : smtp.from,
+                to: overrideTo || q.customerEmail,
+                replyTo: q.preparedByEmail || cfg.replyTo || undefined,
+                subject: (overrideTo ? '[TEST] ' : '') + render(subject),
                 text: (0, templates_1.renderQuoteEmailText)(render(body)),
                 html: (0, templates_1.renderQuoteEmailHtml)(render(body), q, cfg, url),
             });
@@ -477,7 +493,10 @@ let QuotationService = class QuotationService {
     /** Fire-and-forget notification to the merchant on accept/decline. */
     async notifyMerchant(q, cfg, subject, text) {
         const smtp = this.smtpSettings();
-        const to = cfg.notifyEmail || cfg.replyTo;
+        // The preparing member of staff always hears about it; the channel
+        // notify address is copied in when it differs.
+        const targets = [...new Set([q.preparedByEmail, cfg.notifyEmail || cfg.replyTo].filter(Boolean))];
+        const to = targets.join(', ');
         if (!smtp || !to)
             return;
         try {
@@ -500,6 +519,10 @@ let QuotationService = class QuotationService {
             await this.db.query(`UPDATE quotation SET status='viewed', viewedAt=COALESCE(viewedAt, NOW()), updatedAt=NOW() WHERE id = ?`, [q.id]);
             await this.logEvent(q.id, 'viewed', 'Opened by the customer', q.customerEmail);
             q.status = 'viewed';
+            const cfg = await this.getConfig(q.channelId);
+            if (cfg.notifyOnView) {
+                await this.notifyMerchant(q, cfg, `Quote ${q.reference} was just opened`, `${q.customerName} <${q.customerEmail}> opened quote ${q.reference} (${(0, pricing_1.formatMoney)(q.totalPence, q.currency)}) for the first time — a good moment to follow up.`);
+            }
         }
         return q;
     }
@@ -585,6 +608,82 @@ let QuotationService = class QuotationService {
              JOIN product_variant_price pvp ON pvp.variantId = pv.id AND pvp.channelId = ?
              WHERE pv.deletedAt IS NULL AND pv.enabled = 1 AND (pvt.name LIKE ? OR pv.sku LIKE ?)
              ORDER BY pvt.name ASC LIMIT 20`, [channelId, like, like]).catch(() => []);
+    }
+    /** Administrators for the "send as" picker. */
+    async searchStaff(term) {
+        const like = `%${String(term || '').slice(0, 80)}%`;
+        return this.db.query(`SELECT a.firstName, a.lastName, a.emailAddress, u.id AS userId
+             FROM administrator a JOIN \`user\` u ON u.id = a.userId
+             WHERE a.deletedAt IS NULL AND (a.firstName LIKE ? OR a.lastName LIKE ? OR a.emailAddress LIKE ?)
+             ORDER BY a.firstName ASC LIMIT 20`, [like, like, like]).catch(() => []);
+    }
+    /** The signed-in administrator, for defaulting the "send as" picker. */
+    async staffForUser(userId) {
+        const [row] = await this.db.query(`SELECT a.firstName, a.lastName, a.emailAddress FROM administrator a WHERE a.userId = ? AND a.deletedAt IS NULL LIMIT 1`, [userId]).catch(() => []);
+        if (!row)
+            return null;
+        return { name: [row.firstName, row.lastName].filter(Boolean).join(' '), email: row.emailAddress };
+    }
+    /** Existing Vendure customers for the editor's customer picker. */
+    async searchCustomers(term) {
+        const like = `%${String(term || '').slice(0, 80)}%`;
+        return this.db.query(`SELECT id AS customerId, firstName, lastName, emailAddress, phoneNumber,
+                    (SELECT company FROM address WHERE customerId = customer.id AND company <> '' LIMIT 1) AS company
+             FROM customer
+             WHERE deletedAt IS NULL AND (firstName LIKE ? OR lastName LIKE ? OR emailAddress LIKE ?)
+             ORDER BY lastName ASC LIMIT 20`, [like, like, like]).catch(() => []);
+    }
+    /** Send the real quote email to a staff address instead of the customer. */
+    async testSend(quoteId, to) {
+        const q = await this.getQuote(quoteId);
+        if (!q)
+            return { ok: false, reason: 'Quote not found' };
+        const cfg = await this.getConfig(q.channelId);
+        return this.deliverEmail(q, cfg, 'quote', to);
+    }
+    /** The customer email, rendered for preview. */
+    async previewEmail(quoteId) {
+        const q = await this.getQuote(quoteId);
+        if (!q)
+            return { ok: false, reason: 'Quote not found' };
+        const cfg = await this.getConfig(q.channelId);
+        const url = this.quoteUrl(q.token);
+        const vars = {
+            reference: q.reference, customerName: q.customerName || 'there',
+            businessName: cfg.businessName || 'our team',
+            staffName: q.preparedByName || cfg.businessName || 'our team',
+            total: (0, pricing_1.formatMoney)(q.totalPence, q.currency),
+            validUntil: q.validUntil ? new Date(q.validUntil).toISOString().slice(0, 10) : '',
+            quoteUrl: url,
+        };
+        const render = (t) => t.replace(/\{\{(\w+)\}\}/g, (_m, k) => { var _a; return (_a = vars[k]) !== null && _a !== void 0 ? _a : ''; });
+        return { ok: true, html: (0, templates_1.renderQuoteEmailHtml)(render(cfg.emailBody || types_1.DEFAULT_CONFIG.emailBody), q, cfg, url) };
+    }
+    /** Extend an open (or expired) quote's validity; expired quotes revive. */
+    async extendValidity(quoteId, days, actor) {
+        const q = await this.getQuote(quoteId);
+        if (!q)
+            throw new Error('Quote not found');
+        if (!['sent', 'viewed', 'expired', 'draft'].includes(q.status)) {
+            throw new Error(`A ${q.status} quote cannot be extended`);
+        }
+        const d = Math.min(365, Math.max(1, Math.floor(Number(days) || 30)));
+        const revived = q.status === 'expired';
+        await this.db.query(`UPDATE quotation SET validUntil = DATE_ADD(NOW(), INTERVAL ? DAY),
+                status = ?, expiryReminderSentAt = NULL, updatedAt = NOW() WHERE id = ?`, [d, revived ? 'sent' : q.status, quoteId]);
+        await this.logEvent(quoteId, 'updated', `Validity extended by ${d} day(s)${revived ? ' — expired quote revived' : ''}`, actor);
+        return this.getQuote(quoteId);
+    }
+    /** Internal staff comment on the activity trail (never customer-visible). */
+    async addComment(quoteId, text, actor) {
+        const q = await this.getQuote(quoteId);
+        if (!q)
+            throw new Error('Quote not found');
+        const clean = String(text || '').trim().slice(0, 1000);
+        if (!clean)
+            throw new Error('Comment is empty');
+        await this.logEvent(quoteId, 'comment', clean, actor);
+        return this.getQuote(quoteId);
     }
     // ── Crons ───────────────────────────────────────────────────────────
     async expireOverdue() {

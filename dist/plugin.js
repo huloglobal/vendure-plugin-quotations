@@ -163,6 +163,7 @@ QuotationsPlugin.uiExtensions = {
     extensionPath: __dirname + '/../ui',
     ngModules: [
         { type: 'lazy', route: 'quotations', ngModuleFileName: 'quotations.module.ts', ngModuleName: 'QuotationsModule' },
+        { type: 'shared', ngModuleFileName: 'quotations-nav.module.ts', ngModuleName: 'QuotationsNavModule' },
     ],
 };
 exports.QuotationsPlugin = QuotationsPlugin = QuotationsPlugin_1 = __decorate([

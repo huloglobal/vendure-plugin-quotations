@@ -30,6 +30,17 @@ export declare class QuotationController {
     /** Convert an accepted quote to a draft order. Premium-gated. */
     convert(ctx: RequestContext, res: Response, id: string): Promise<Response<any, Record<string, any>> | undefined>;
     stats(ctx: RequestContext, res: Response, channelId?: string): Promise<Response<any, Record<string, any>> | undefined>;
+    staff(ctx: RequestContext, res: Response, q?: string): Promise<Response<any, Record<string, any>> | undefined>;
+    /** The signed-in administrator — default identity for "send as". */
+    staffMe(ctx: RequestContext, res: Response): Promise<Response<any, Record<string, any>> | undefined>;
+    customers(ctx: RequestContext, res: Response, q?: string): Promise<Response<any, Record<string, any>> | undefined>;
+    /** Send the quote email to a staff address for checking. Premium-gated
+     *  like real sending (it exercises the same SMTP path). */
+    testSend(ctx: RequestContext, res: Response, id: string, body: any): Promise<Response<any, Record<string, any>> | undefined>;
+    /** Rendered customer email for the preview pane. */
+    preview(ctx: RequestContext, res: Response, id: string): Promise<Response<any, Record<string, any>> | undefined>;
+    extend(ctx: RequestContext, res: Response, id: string, body: any): Promise<Response<any, Record<string, any>> | undefined>;
+    comment(ctx: RequestContext, res: Response, id: string, body: any): Promise<Response<any, Record<string, any>> | undefined>;
     variants(ctx: RequestContext, res: Response, channelId?: string, q?: string): Promise<Response<any, Record<string, any>> | undefined>;
     private actor;
 }
