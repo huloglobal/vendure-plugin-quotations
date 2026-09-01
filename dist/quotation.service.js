@@ -1,0 +1,676 @@
+"use strict";
+var __createBinding = (this && this.__createBinding) || (Object.create ? (function(o, m, k, k2) {
+    if (k2 === undefined) k2 = k;
+    var desc = Object.getOwnPropertyDescriptor(m, k);
+    if (!desc || ("get" in desc ? !m.__esModule : desc.writable || desc.configurable)) {
+      desc = { enumerable: true, get: function() { return m[k]; } };
+    }
+    Object.defineProperty(o, k2, desc);
+}) : (function(o, m, k, k2) {
+    if (k2 === undefined) k2 = k;
+    o[k2] = m[k];
+}));
+var __setModuleDefault = (this && this.__setModuleDefault) || (Object.create ? (function(o, v) {
+    Object.defineProperty(o, "default", { enumerable: true, value: v });
+}) : function(o, v) {
+    o["default"] = v;
+});
+var __decorate = (this && this.__decorate) || function (decorators, target, key, desc) {
+    var c = arguments.length, r = c < 3 ? target : desc === null ? desc = Object.getOwnPropertyDescriptor(target, key) : desc, d;
+    if (typeof Reflect === "object" && typeof Reflect.decorate === "function") r = Reflect.decorate(decorators, target, key, desc);
+    else for (var i = decorators.length - 1; i >= 0; i--) if (d = decorators[i]) r = (c < 3 ? d(r) : c > 3 ? d(target, key, r) : d(target, key)) || r;
+    return c > 3 && r && Object.defineProperty(target, key, r), r;
+};
+var __importStar = (this && this.__importStar) || (function () {
+    var ownKeys = function(o) {
+        ownKeys = Object.getOwnPropertyNames || function (o) {
+            var ar = [];
+            for (var k in o) if (Object.prototype.hasOwnProperty.call(o, k)) ar[ar.length] = k;
+            return ar;
+        };
+        return ownKeys(o);
+    };
+    return function (mod) {
+        if (mod && mod.__esModule) return mod;
+        var result = {};
+        if (mod != null) for (var k = ownKeys(mod), i = 0; i < k.length; i++) if (k[i] !== "default") __createBinding(result, mod, k[i]);
+        __setModuleDefault(result, mod);
+        return result;
+    };
+})();
+var __metadata = (this && this.__metadata) || function (k, v) {
+    if (typeof Reflect === "object" && typeof Reflect.metadata === "function") return Reflect.metadata(k, v);
+};
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.QuotationService = void 0;
+const common_1 = require("@nestjs/common");
+const core_1 = require("@vendure/core");
+const crypto = __importStar(require("crypto"));
+const nodemailer = __importStar(require("nodemailer"));
+const vendure_licence_sdk_1 = require("@huloglobal/vendure-licence-sdk");
+const pricing_1 = require("./pricing");
+const templates_1 = require("./templates");
+const types_1 = require("./types");
+const loggerCtx = 'Quotations';
+const PLUGIN_ID = 'vendure-plugin-quotations';
+/** statuses a customer can still respond from */
+const OPEN_STATUSES = ['sent', 'viewed'];
+/** statuses an admin can still edit */
+const EDITABLE_STATUSES = ['draft', 'sent', 'viewed'];
+let QuotationService = class QuotationService {
+    constructor(connection, channelService, orderService) {
+        this.connection = connection;
+        this.channelService = channelService;
+        this.orderService = orderService;
+        this.options = {};
+        this.licenceStore = new vendure_licence_sdk_1.LicenceStore((sql, params, opts) => (0, vendure_licence_sdk_1.adapterFor)(this.connection.rawConnection).query(sql, params, opts));
+    }
+    get db() { return (0, vendure_licence_sdk_1.adapterFor)(this.connection.rawConnection); }
+    setOptions(o) { this.options = o || {}; }
+    getOptions() { return this.options; }
+    async onModuleInit() {
+        await this.ensureSchema();
+        await this.licenceStore.ensureTable();
+    }
+    async loadStoredLicenceKey() { return this.licenceStore.load(PLUGIN_ID); }
+    async storeLicenceKey(key) { return this.licenceStore.save(PLUGIN_ID, key); }
+    async clearStoredLicenceKey() { return this.licenceStore.clear(PLUGIN_ID); }
+    // ── Schema ──────────────────────────────────────────────────────────
+    async ensureSchema() {
+        await this.db.query(`
+            CREATE TABLE IF NOT EXISTS quotation_config (
+                channelId INT PRIMARY KEY,
+                numberPrefix VARCHAR(12) NOT NULL DEFAULT 'Q-',
+                nextNumber INT NOT NULL DEFAULT 1,
+                defaultValidityDays INT NOT NULL DEFAULT 30,
+                defaultVatRate DECIMAL(5,2) NOT NULL DEFAULT 20,
+                defaultTerms TEXT,
+                businessName VARCHAR(190) NOT NULL DEFAULT '',
+                replyTo VARCHAR(190) NOT NULL DEFAULT '',
+                notifyEmail VARCHAR(190) NOT NULL DEFAULT '',
+                currency VARCHAR(3) NOT NULL DEFAULT 'GBP',
+                logoUrl VARCHAR(500) NOT NULL DEFAULT '',
+                accentColor VARCHAR(16) NOT NULL DEFAULT '#1d4ed8',
+                chaserEnabled TINYINT NOT NULL DEFAULT 1,
+                chaserAfterDays INT NOT NULL DEFAULT 3,
+                expiryReminderDays INT NOT NULL DEFAULT 3,
+                emailSubject VARCHAR(255) NOT NULL DEFAULT '',
+                emailBody TEXT
+            )`);
+        await this.db.query(`
+            CREATE TABLE IF NOT EXISTS quotation (
+                id INT AUTO_INCREMENT PRIMARY KEY,
+                channelId INT NOT NULL,
+                reference VARCHAR(32) NOT NULL,
+                status VARCHAR(16) NOT NULL DEFAULT 'draft',
+                token VARCHAR(64) NOT NULL,
+                customerId INT NULL,
+                customerName VARCHAR(190) NOT NULL DEFAULT '',
+                customerEmail VARCHAR(190) NOT NULL DEFAULT '',
+                customerCompany VARCHAR(190) NOT NULL DEFAULT '',
+                customerPhone VARCHAR(64) NOT NULL DEFAULT '',
+                notes TEXT,
+                internalNotes TEXT,
+                terms TEXT,
+                vatRate DECIMAL(5,2) NOT NULL DEFAULT 20,
+                discountType VARCHAR(8) NOT NULL DEFAULT 'none',
+                discountValue DECIMAL(12,2) NOT NULL DEFAULT 0,
+                currency VARCHAR(3) NOT NULL DEFAULT 'GBP',
+                validUntil DATETIME NULL,
+                subTotalPence INT NOT NULL DEFAULT 0,
+                discountPence INT NOT NULL DEFAULT 0,
+                vatPence INT NOT NULL DEFAULT 0,
+                totalPence INT NOT NULL DEFAULT 0,
+                sentAt DATETIME NULL,
+                viewedAt DATETIME NULL,
+                respondedAt DATETIME NULL,
+                acceptedBy VARCHAR(190) NOT NULL DEFAULT '',
+                responseComment VARCHAR(1000) NOT NULL DEFAULT '',
+                chaserSentAt DATETIME NULL,
+                expiryReminderSentAt DATETIME NULL,
+                convertedOrderId INT NULL,
+                revisionOf INT NULL,
+                createdBy VARCHAR(190) NOT NULL DEFAULT '',
+                createdAt DATETIME NOT NULL,
+                updatedAt DATETIME NOT NULL,
+                INDEX idx_q_channel_status (channelId, status),
+                INDEX idx_q_token (token),
+                INDEX idx_q_reference (reference),
+                INDEX idx_q_email (customerEmail)
+            )`);
+        await this.db.query(`
+            CREATE TABLE IF NOT EXISTS quotation_line (
+                id INT AUTO_INCREMENT PRIMARY KEY,
+                quoteId INT NOT NULL,
+                position INT NOT NULL DEFAULT 0,
+                productVariantId INT NULL,
+                sku VARCHAR(64) NOT NULL DEFAULT '',
+                description VARCHAR(500) NOT NULL DEFAULT '',
+                quantity INT NOT NULL DEFAULT 1,
+                unitPricePence INT NOT NULL DEFAULT 0,
+                lineDiscountPercent DECIMAL(5,2) NOT NULL DEFAULT 0,
+                totalPence INT NOT NULL DEFAULT 0,
+                INDEX idx_ql_quote (quoteId)
+            )`);
+        await this.db.query(`
+            CREATE TABLE IF NOT EXISTS quotation_event (
+                id INT AUTO_INCREMENT PRIMARY KEY,
+                quoteId INT NOT NULL,
+                type VARCHAR(24) NOT NULL,
+                detail VARCHAR(1000) NOT NULL DEFAULT '',
+                actor VARCHAR(190) NOT NULL DEFAULT '',
+                createdAt DATETIME NOT NULL,
+                INDEX idx_qe_quote (quoteId, createdAt)
+            )`);
+    }
+    // ── Config ──────────────────────────────────────────────────────────
+    rowToConfig(row, code) {
+        var _a, _b, _c, _d, _e, _f, _g, _h, _j, _k, _l, _o, _p, _q;
+        return {
+            channelId: row.channelId,
+            channelCode: code,
+            numberPrefix: (_a = row.numberPrefix) !== null && _a !== void 0 ? _a : types_1.DEFAULT_CONFIG.numberPrefix,
+            nextNumber: Number((_b = row.nextNumber) !== null && _b !== void 0 ? _b : 1),
+            defaultValidityDays: Number((_c = row.defaultValidityDays) !== null && _c !== void 0 ? _c : types_1.DEFAULT_CONFIG.defaultValidityDays),
+            defaultVatRate: Number((_d = row.defaultVatRate) !== null && _d !== void 0 ? _d : types_1.DEFAULT_CONFIG.defaultVatRate),
+            defaultTerms: (_e = row.defaultTerms) !== null && _e !== void 0 ? _e : types_1.DEFAULT_CONFIG.defaultTerms,
+            businessName: (_f = row.businessName) !== null && _f !== void 0 ? _f : '',
+            replyTo: (_g = row.replyTo) !== null && _g !== void 0 ? _g : '',
+            notifyEmail: (_h = row.notifyEmail) !== null && _h !== void 0 ? _h : '',
+            currency: (_j = row.currency) !== null && _j !== void 0 ? _j : 'GBP',
+            logoUrl: (_k = row.logoUrl) !== null && _k !== void 0 ? _k : '',
+            accentColor: (_l = row.accentColor) !== null && _l !== void 0 ? _l : types_1.DEFAULT_CONFIG.accentColor,
+            chaserEnabled: !!Number((_o = row.chaserEnabled) !== null && _o !== void 0 ? _o : 1),
+            chaserAfterDays: Number((_p = row.chaserAfterDays) !== null && _p !== void 0 ? _p : 3),
+            expiryReminderDays: Number((_q = row.expiryReminderDays) !== null && _q !== void 0 ? _q : 3),
+            emailSubject: row.emailSubject || types_1.DEFAULT_CONFIG.emailSubject,
+            emailBody: row.emailBody || types_1.DEFAULT_CONFIG.emailBody,
+        };
+    }
+    async getConfig(channelId) {
+        const rows = await this.db.query(`SELECT * FROM quotation_config WHERE channelId = ?`, [channelId]).catch(() => []);
+        return rows.length ? this.rowToConfig(rows[0]) : { ...types_1.DEFAULT_CONFIG, channelId };
+    }
+    async getAllConfigs() {
+        const channels = await this.db.query(`SELECT id AS channelId, code AS channelCode FROM channel ORDER BY id`);
+        const rows = await this.db.query(`SELECT * FROM quotation_config`).catch(() => []);
+        return channels.map((ch) => {
+            const existing = rows.find((r) => r.channelId === ch.channelId);
+            return existing ? this.rowToConfig(existing, ch.channelCode)
+                : { ...types_1.DEFAULT_CONFIG, channelId: ch.channelId, channelCode: ch.channelCode };
+        });
+    }
+    async saveConfig(c) {
+        await this.db.query(`INSERT INTO quotation_config (channelId, numberPrefix, nextNumber, defaultValidityDays, defaultVatRate, defaultTerms,
+                businessName, replyTo, notifyEmail, currency, logoUrl, accentColor, chaserEnabled, chaserAfterDays,
+                expiryReminderDays, emailSubject, emailBody)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON DUPLICATE KEY UPDATE numberPrefix=VALUES(numberPrefix), defaultValidityDays=VALUES(defaultValidityDays),
+                defaultVatRate=VALUES(defaultVatRate), defaultTerms=VALUES(defaultTerms), businessName=VALUES(businessName),
+                replyTo=VALUES(replyTo), notifyEmail=VALUES(notifyEmail), currency=VALUES(currency), logoUrl=VALUES(logoUrl),
+                accentColor=VALUES(accentColor), chaserEnabled=VALUES(chaserEnabled), chaserAfterDays=VALUES(chaserAfterDays),
+                expiryReminderDays=VALUES(expiryReminderDays), emailSubject=VALUES(emailSubject), emailBody=VALUES(emailBody)`, [c.channelId, c.numberPrefix || 'Q-', Math.max(1, Number(c.nextNumber) || 1),
+            Math.max(1, Number(c.defaultValidityDays) || 30), Number(c.defaultVatRate) || 0, c.defaultTerms || '',
+            c.businessName || '', c.replyTo || '', c.notifyEmail || '', (c.currency || 'GBP').toUpperCase().slice(0, 3),
+            c.logoUrl || '', c.accentColor || '#1d4ed8', c.chaserEnabled ? 1 : 0, Math.max(1, Number(c.chaserAfterDays) || 3),
+            Math.max(0, Number(c.expiryReminderDays) || 0), c.emailSubject || '', c.emailBody || ''], { conflictColumns: ['channelId'] });
+    }
+    // ── Reference numbering ─────────────────────────────────────────────
+    /** Atomically claims the next quote number for a channel. */
+    async nextReference(channelId) {
+        var _a;
+        const cfg = await this.getConfig(channelId);
+        // Ensure the row exists, then bump atomically.
+        await this.db.query(`INSERT INTO quotation_config (channelId, nextNumber) VALUES (?, ?)
+             ON DUPLICATE KEY UPDATE nextNumber = nextNumber + 1`, [channelId, cfg.nextNumber + 1], { conflictColumns: ['channelId'] });
+        const [row] = await this.db.query(`SELECT numberPrefix, nextNumber FROM quotation_config WHERE channelId = ?`, [channelId]);
+        const n = Number((_a = row === null || row === void 0 ? void 0 : row.nextNumber) !== null && _a !== void 0 ? _a : cfg.nextNumber + 1) - 1;
+        const prefix = (row === null || row === void 0 ? void 0 : row.numberPrefix) || cfg.numberPrefix || 'Q-';
+        const year = new Date().getFullYear();
+        return `${prefix}${year}-${String(n).padStart(4, '0')}`;
+    }
+    // ── CRUD ────────────────────────────────────────────────────────────
+    sanitizeLines(lines) {
+        return (lines || [])
+            .filter(l => l && (l.description || l.productVariantId))
+            .slice(0, 200)
+            .map(l => ({
+            productVariantId: l.productVariantId ? Number(l.productVariantId) : null,
+            sku: String(l.sku || '').slice(0, 64),
+            description: String(l.description || '').slice(0, 500),
+            quantity: Math.max(1, Math.min(100000, Math.floor(Number(l.quantity) || 1))),
+            unitPricePence: Math.max(0, Math.floor(Number(l.unitPricePence) || 0)),
+            lineDiscountPercent: Math.min(100, Math.max(0, Number(l.lineDiscountPercent) || 0)),
+        }));
+    }
+    async createQuote(channelId, input, actor) {
+        var _a, _b;
+        const cfg = await this.getConfig(channelId);
+        const lines = this.sanitizeLines(input.lines);
+        if (!lines.length)
+            throw new Error('A quote needs at least one line');
+        const vatRate = (_a = input.vatRate) !== null && _a !== void 0 ? _a : cfg.defaultVatRate;
+        const discountType = input.discountType || 'none';
+        const discountValue = Number(input.discountValue || 0);
+        const totals = (0, pricing_1.quoteTotals)(lines, discountType, discountValue, vatRate);
+        const reference = await this.nextReference(channelId);
+        const token = crypto.randomBytes(24).toString('hex');
+        const validityDays = Math.max(1, Number(input.validityDays) || cfg.defaultValidityDays);
+        const res = await this.db.query(`INSERT INTO quotation (channelId, reference, status, token, customerId, customerName, customerEmail,
+                customerCompany, customerPhone, notes, internalNotes, terms, vatRate, discountType, discountValue,
+                currency, validUntil, subTotalPence, discountPence, vatPence, totalPence, createdBy, createdAt, updatedAt)
+             VALUES (?, ?, 'draft', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, DATE_ADD(NOW(), INTERVAL ? DAY), ?, ?, ?, ?, ?, NOW(), NOW())`, [channelId, reference, token, input.customerId || null,
+            String(input.customerName || '').slice(0, 190), String(input.customerEmail || '').toLowerCase().slice(0, 190),
+            String(input.customerCompany || '').slice(0, 190), String(input.customerPhone || '').slice(0, 64),
+            String(input.notes || ''), String(input.internalNotes || ''), (_b = input.terms) !== null && _b !== void 0 ? _b : cfg.defaultTerms, vatRate, discountType, discountValue, (input.currency || cfg.currency || 'GBP').toUpperCase().slice(0, 3),
+            validityDays, totals.subTotalPence, totals.discountPence, totals.vatPence, totals.totalPence,
+            actor.slice(0, 190)], { needInsertId: true });
+        const quoteId = Number(res.insertId);
+        await this.replaceLines(quoteId, lines);
+        await this.logEvent(quoteId, 'created', `Quote ${reference} created`, actor);
+        return this.getQuote(quoteId);
+    }
+    async replaceLines(quoteId, lines) {
+        await this.db.query(`DELETE FROM quotation_line WHERE quoteId = ?`, [quoteId]);
+        let pos = 0;
+        for (const l of lines) {
+            await this.db.query(`INSERT INTO quotation_line (quoteId, position, productVariantId, sku, description, quantity, unitPricePence, lineDiscountPercent, totalPence)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`, [quoteId, pos++, l.productVariantId || null, l.sku || '', l.description, l.quantity,
+                l.unitPricePence, l.lineDiscountPercent || 0, (0, pricing_1.lineTotal)(l)]);
+        }
+    }
+    async updateQuote(quoteId, input, actor) {
+        var _a, _b;
+        const existing = await this.getQuote(quoteId);
+        if (!existing)
+            throw new Error('Quote not found');
+        if (!EDITABLE_STATUSES.includes(existing.status)) {
+            throw new Error(`A ${existing.status} quote can no longer be edited — create a revision instead`);
+        }
+        const lines = this.sanitizeLines(input.lines);
+        if (!lines.length)
+            throw new Error('A quote needs at least one line');
+        const vatRate = (_a = input.vatRate) !== null && _a !== void 0 ? _a : existing.vatRate;
+        const discountType = input.discountType || 'none';
+        const discountValue = Number(input.discountValue || 0);
+        const totals = (0, pricing_1.quoteTotals)(lines, discountType, discountValue, vatRate);
+        await this.db.query(`UPDATE quotation SET customerId=?, customerName=?, customerEmail=?, customerCompany=?, customerPhone=?,
+                notes=?, internalNotes=?, terms=?, vatRate=?, discountType=?, discountValue=?, currency=?,
+                validUntil=DATE_ADD(NOW(), INTERVAL ? DAY),
+                subTotalPence=?, discountPence=?, vatPence=?, totalPence=?, updatedAt=NOW()
+             WHERE id = ?`, [input.customerId || null, String(input.customerName || '').slice(0, 190),
+            String(input.customerEmail || '').toLowerCase().slice(0, 190), String(input.customerCompany || '').slice(0, 190),
+            String(input.customerPhone || '').slice(0, 64), String(input.notes || ''), String(input.internalNotes || ''), (_b = input.terms) !== null && _b !== void 0 ? _b : existing.terms, vatRate, discountType, discountValue,
+            (input.currency || existing.currency).toUpperCase().slice(0, 3),
+            Math.max(1, Number(input.validityDays) || 30),
+            totals.subTotalPence, totals.discountPence, totals.vatPence, totals.totalPence, quoteId]);
+        await this.replaceLines(quoteId, lines);
+        await this.logEvent(quoteId, 'updated', 'Quote updated', actor);
+        return this.getQuote(quoteId);
+    }
+    async deleteQuote(quoteId) {
+        const q = await this.getQuote(quoteId);
+        if (!q)
+            return;
+        if (q.status !== 'draft')
+            throw new Error('Only draft quotes can be deleted — cancel instead');
+        await this.db.query(`DELETE FROM quotation_line WHERE quoteId = ?`, [quoteId]);
+        await this.db.query(`DELETE FROM quotation_event WHERE quoteId = ?`, [quoteId]);
+        await this.db.query(`DELETE FROM quotation WHERE id = ?`, [quoteId]);
+    }
+    async cancelQuote(quoteId, actor) {
+        const q = await this.getQuote(quoteId);
+        if (!q)
+            throw new Error('Quote not found');
+        if (['accepted', 'converted'].includes(q.status))
+            throw new Error(`Cannot cancel an ${q.status} quote`);
+        await this.db.query(`UPDATE quotation SET status='cancelled', updatedAt=NOW() WHERE id = ?`, [quoteId]);
+        await this.logEvent(quoteId, 'cancelled', 'Quote cancelled', actor);
+        return this.getQuote(quoteId);
+    }
+    async duplicateQuote(quoteId, actor, asRevision = false) {
+        const q = await this.getQuote(quoteId);
+        if (!q)
+            throw new Error('Quote not found');
+        const created = await this.createQuote(q.channelId, {
+            customerId: q.customerId, customerName: q.customerName, customerEmail: q.customerEmail,
+            customerCompany: q.customerCompany, customerPhone: q.customerPhone,
+            notes: q.notes, internalNotes: q.internalNotes, terms: q.terms,
+            vatRate: q.vatRate, discountType: q.discountType, discountValue: q.discountValue,
+            currency: q.currency, validityDays: 30,
+            lines: q.lines.map((l) => ({
+                productVariantId: l.productVariantId, sku: l.sku, description: l.description,
+                quantity: l.quantity, unitPricePence: l.unitPricePence, lineDiscountPercent: l.lineDiscountPercent,
+            })),
+        }, actor);
+        if (asRevision) {
+            await this.db.query(`UPDATE quotation SET revisionOf = ? WHERE id = ?`, [quoteId, created.id]);
+            await this.logEvent(quoteId, 'duplicated', `Revision ${created.reference} created`, actor);
+        }
+        else {
+            await this.logEvent(quoteId, 'duplicated', `Duplicated as ${created.reference}`, actor);
+        }
+        return this.getQuote(created.id);
+    }
+    async getQuote(quoteId) {
+        const [q] = await this.db.query(`SELECT * FROM quotation WHERE id = ?`, [quoteId]).catch(() => []);
+        if (!q)
+            return null;
+        q.lines = await this.db.query(`SELECT * FROM quotation_line WHERE quoteId = ? ORDER BY position`, [quoteId]);
+        q.events = await this.db.query(`SELECT type, detail, actor, createdAt FROM quotation_event WHERE quoteId = ? ORDER BY createdAt DESC, id DESC LIMIT 50`, [quoteId]);
+        return q;
+    }
+    async getQuoteByToken(token) {
+        if (!/^[a-f0-9]{48}$/.test(token))
+            return null;
+        const [q] = await this.db.query(`SELECT * FROM quotation WHERE token = ? LIMIT 1`, [token]).catch(() => []);
+        if (!q)
+            return null;
+        q.lines = await this.db.query(`SELECT * FROM quotation_line WHERE quoteId = ? ORDER BY position`, [q.id]);
+        return q;
+    }
+    async listQuotes(channelId, opts) {
+        const where = [];
+        const params = [];
+        if (channelId) {
+            where.push('channelId = ?');
+            params.push(channelId);
+        }
+        if (opts.status && opts.status !== 'all') {
+            where.push('status = ?');
+            params.push(opts.status);
+        }
+        if (opts.search) {
+            where.push('(reference LIKE ? OR customerName LIKE ? OR customerEmail LIKE ? OR customerCompany LIKE ?)');
+            const like = `%${opts.search.slice(0, 100)}%`;
+            params.push(like, like, like, like);
+        }
+        const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
+        const perPage = Math.min(100, Math.max(5, Number(opts.perPage) || 25));
+        const page = Math.max(1, Number(opts.page) || 1);
+        const [count] = await this.db.query(`SELECT COUNT(*) AS n FROM quotation ${whereSql}`, params);
+        const items = await this.db.query(`SELECT id, channelId, reference, status, customerName, customerEmail, customerCompany, totalPence, currency,
+                    validUntil, sentAt, viewedAt, respondedAt, convertedOrderId, createdAt, updatedAt
+             FROM quotation ${whereSql} ORDER BY id DESC LIMIT ${perPage} OFFSET ${(page - 1) * perPage}`, params);
+        return { items, totalItems: Number((count === null || count === void 0 ? void 0 : count.n) || 0), page, perPage };
+    }
+    async logEvent(quoteId, type, detail, actor = '') {
+        await this.db.query(`INSERT INTO quotation_event (quoteId, type, detail, actor, createdAt) VALUES (?, ?, ?, ?, NOW())`, [quoteId, type.slice(0, 24), detail.slice(0, 1000), actor.slice(0, 190)]).catch(() => undefined);
+    }
+    // ── Sending ─────────────────────────────────────────────────────────
+    quoteUrl(token) {
+        const base = (this.options.publicBaseUrl || '').replace(/\/$/, '');
+        return `${base}/quotations/quote/${token}`;
+    }
+    smtpSettings() {
+        if (this.options.smtp)
+            return this.options.smtp;
+        if (process.env.SMTP_SERVER && process.env.SMTP_USER) {
+            return {
+                host: process.env.SMTP_SERVER, port: Number(process.env.SMTP_PORT || 587),
+                user: process.env.SMTP_USER, pass: process.env.SMTP_PASSWORD || '',
+                from: process.env.SMTP_FROM || process.env.SMTP_USER,
+            };
+        }
+        return null;
+    }
+    async sendQuote(quoteId, actor) {
+        const q = await this.getQuote(quoteId);
+        if (!q)
+            return { ok: false, reason: 'Quote not found' };
+        if (!q.customerEmail)
+            return { ok: false, reason: 'The quote has no customer email' };
+        if (['accepted', 'declined', 'converted', 'cancelled', 'expired'].includes(q.status)) {
+            return { ok: false, reason: `A ${q.status} quote cannot be sent` };
+        }
+        const cfg = await this.getConfig(q.channelId);
+        const res = await this.deliverEmail(q, cfg, 'quote');
+        if (!res.ok)
+            return res;
+        await this.db.query(`UPDATE quotation SET status='sent', sentAt=NOW(), updatedAt=NOW() WHERE id = ?`, [quoteId]);
+        await this.logEvent(quoteId, 'sent', `Sent to ${q.customerEmail}`, actor);
+        return { ok: true };
+    }
+    async deliverEmail(q, cfg, kind) {
+        const smtp = this.smtpSettings();
+        if (!smtp)
+            return { ok: false, reason: 'SMTP is not configured (SMTP_SERVER / SMTP_USER env or plugin options)' };
+        const url = this.quoteUrl(q.token);
+        const vars = {
+            reference: q.reference,
+            customerName: q.customerName || 'there',
+            businessName: cfg.businessName || 'our team',
+            total: (0, pricing_1.formatMoney)(q.totalPence, q.currency),
+            validUntil: q.validUntil ? new Date(q.validUntil).toISOString().slice(0, 10) : '',
+            quoteUrl: url,
+        };
+        let subject = cfg.emailSubject || types_1.DEFAULT_CONFIG.emailSubject;
+        let body = cfg.emailBody || types_1.DEFAULT_CONFIG.emailBody;
+        if (kind === 'chaser') {
+            subject = `Reminder: quotation {{reference}} from {{businessName}}`;
+            body = 'Hi {{customerName}},\n\nJust a gentle nudge — your quotation {{reference}} for {{total}} is waiting for you:\n\n{{quoteUrl}}\n\nIt stays valid until {{validUntil}}. Any questions, simply reply.\n\nBest regards,\n{{businessName}}';
+        }
+        else if (kind === 'expiry') {
+            subject = `Your quotation {{reference}} expires soon`;
+            body = 'Hi {{customerName}},\n\nA quick heads-up: quotation {{reference}} for {{total}} expires on {{validUntil}}.\n\nAccept it online here:\n\n{{quoteUrl}}\n\nIf the timing does not work, reply and we will extend it.\n\nBest regards,\n{{businessName}}';
+        }
+        const render = (t) => t.replace(/\{\{(\w+)\}\}/g, (_m, k) => { var _a; return (_a = vars[k]) !== null && _a !== void 0 ? _a : ''; });
+        try {
+            const transporter = nodemailer.createTransport({
+                host: smtp.host, port: smtp.port, secure: smtp.port === 465,
+                auth: { user: smtp.user, pass: smtp.pass },
+            });
+            await transporter.sendMail({
+                from: cfg.businessName ? `"${cfg.businessName}" <${smtp.from}>` : smtp.from,
+                to: q.customerEmail,
+                replyTo: cfg.replyTo || undefined,
+                subject: render(subject),
+                text: (0, templates_1.renderQuoteEmailText)(render(body)),
+                html: (0, templates_1.renderQuoteEmailHtml)(render(body), q, cfg, url),
+            });
+            return { ok: true };
+        }
+        catch (e) {
+            return { ok: false, reason: e.message };
+        }
+    }
+    /** Fire-and-forget notification to the merchant on accept/decline. */
+    async notifyMerchant(q, cfg, subject, text) {
+        const smtp = this.smtpSettings();
+        const to = cfg.notifyEmail || cfg.replyTo;
+        if (!smtp || !to)
+            return;
+        try {
+            const transporter = nodemailer.createTransport({
+                host: smtp.host, port: smtp.port, secure: smtp.port === 465,
+                auth: { user: smtp.user, pass: smtp.pass },
+            });
+            await transporter.sendMail({ from: smtp.from, to, subject, text });
+        }
+        catch (e) {
+            core_1.Logger.warn(`merchant notification failed: ${e.message}`, loggerCtx);
+        }
+    }
+    // ── Customer actions ────────────────────────────────────────────────
+    async markViewed(token) {
+        const q = await this.getQuoteByToken(token);
+        if (!q)
+            return null;
+        if (q.status === 'sent') {
+            await this.db.query(`UPDATE quotation SET status='viewed', viewedAt=COALESCE(viewedAt, NOW()), updatedAt=NOW() WHERE id = ?`, [q.id]);
+            await this.logEvent(q.id, 'viewed', 'Opened by the customer', q.customerEmail);
+            q.status = 'viewed';
+        }
+        return q;
+    }
+    async respond(token, action, name, comment) {
+        const q = await this.getQuoteByToken(token);
+        if (!q)
+            return { ok: false, reason: 'Quote not found' };
+        if (!OPEN_STATUSES.includes(q.status))
+            return { ok: false, reason: `This quote is ${q.status} and can no longer be responded to` };
+        if (q.validUntil && new Date(q.validUntil) < new Date()) {
+            await this.db.query(`UPDATE quotation SET status='expired', updatedAt=NOW() WHERE id = ?`, [q.id]);
+            await this.logEvent(q.id, 'expired', 'Response attempted after expiry');
+            return { ok: false, reason: 'This quote has expired — contact us and we will refresh it' };
+        }
+        const cleanName = String(name || '').trim().slice(0, 190);
+        const cleanComment = String(comment || '').trim().slice(0, 1000);
+        if (action === 'accept' && !cleanName)
+            return { ok: false, reason: 'Please type your name to accept — it acts as your signature' };
+        const status = action === 'accept' ? 'accepted' : 'declined';
+        await this.db.query(`UPDATE quotation SET status=?, respondedAt=NOW(), acceptedBy=?, responseComment=?, updatedAt=NOW() WHERE id = ?`, [status, action === 'accept' ? cleanName : '', cleanComment, q.id]);
+        await this.logEvent(q.id, status, action === 'accept'
+            ? `Accepted by "${cleanName}"${cleanComment ? ` — ${cleanComment}` : ''}`
+            : `Declined${cleanComment ? ` — ${cleanComment}` : ''}`, q.customerEmail);
+        const cfg = await this.getConfig(q.channelId);
+        await this.notifyMerchant(q, cfg, `Quote ${q.reference} ${status} — ${(0, pricing_1.formatMoney)(q.totalPence, q.currency)}`, `${q.customerName} <${q.customerEmail}> ${status} quote ${q.reference} (${(0, pricing_1.formatMoney)(q.totalPence, q.currency)}).` +
+            (action === 'accept' ? `\nSigned: ${cleanName}` : '') +
+            (cleanComment ? `\nComment: ${cleanComment}` : '') +
+            `\n\nAdmin: open the Quotations page to ${action === 'accept' ? 'convert it to an order' : 'follow up'}.`);
+        return { ok: true, quote: await this.getQuote(q.id) };
+    }
+    // ── Conversion to a Vendure draft order ─────────────────────────────
+    /**
+     * Creates a draft Order from an accepted quote. Catalogue-linked lines
+     * are added as real order lines; the difference between catalogue and
+     * quoted pricing (plus any free-text lines) lands as a single
+     * "Quotation …" surcharge, so the draft order total equals the quote
+     * total exactly. The admin completes the draft as usual.
+     */
+    async convertToDraftOrder(ctx, quoteId, actor) {
+        const q = await this.getQuote(quoteId);
+        if (!q)
+            return { ok: false, reason: 'Quote not found' };
+        if (q.status !== 'accepted')
+            return { ok: false, reason: 'Only accepted quotes can be converted' };
+        try {
+            const draft = await this.orderService.createDraft(ctx);
+            let catalogueTotalWithTax = 0;
+            for (const line of q.lines) {
+                if (!line.productVariantId)
+                    continue;
+                const result = await this.orderService.addItemToOrder(ctx, draft.id, line.productVariantId, line.quantity);
+                if (result === null || result === void 0 ? void 0 : result.errorCode) {
+                    return { ok: false, reason: `Could not add "${line.description}": ${result.message || result.errorCode}` };
+                }
+            }
+            const fresh = await this.orderService.findOne(ctx, draft.id);
+            catalogueTotalWithTax = Number((fresh === null || fresh === void 0 ? void 0 : fresh.totalWithTax) || 0);
+            const delta = q.totalPence - catalogueTotalWithTax;
+            if (delta !== 0 || q.lines.some((l) => !l.productVariantId)) {
+                await this.orderService.addSurchargeToOrder(ctx, draft.id, {
+                    description: `Quotation ${q.reference} pricing`,
+                    listPrice: delta,
+                    listPriceIncludesTax: true,
+                    sku: q.reference,
+                    taxLines: [],
+                });
+            }
+            await this.db.query(`UPDATE quotation SET status='converted', convertedOrderId=?, updatedAt=NOW() WHERE id = ?`, [draft.id, quoteId]);
+            await this.logEvent(quoteId, 'converted', `Draft order ${(fresh === null || fresh === void 0 ? void 0 : fresh.code) || draft.id} created`, actor);
+            return { ok: true, orderId: Number(draft.id), orderCode: fresh === null || fresh === void 0 ? void 0 : fresh.code };
+        }
+        catch (e) {
+            core_1.Logger.error(`convert failed for quote ${quoteId}: ${e.message}`, loggerCtx);
+            return { ok: false, reason: e.message };
+        }
+    }
+    // ── Product search for the editor ───────────────────────────────────
+    async searchVariants(channelId, term) {
+        const like = `%${String(term || '').slice(0, 80)}%`;
+        return this.db.query(`SELECT pv.id AS productVariantId, pv.sku, pvt.name AS name, pvp.price AS pricePence
+             FROM product_variant pv
+             JOIN product_variant_translation pvt ON pvt.baseId = pv.id AND pvt.languageCode = 'en'
+             JOIN product_variant_price pvp ON pvp.variantId = pv.id AND pvp.channelId = ?
+             WHERE pv.deletedAt IS NULL AND pv.enabled = 1 AND (pvt.name LIKE ? OR pv.sku LIKE ?)
+             ORDER BY pvt.name ASC LIMIT 20`, [channelId, like, like]).catch(() => []);
+    }
+    // ── Crons ───────────────────────────────────────────────────────────
+    async expireOverdue() {
+        const res = await this.db.query(`UPDATE quotation SET status='expired', updatedAt=NOW()
+             WHERE status IN ('sent','viewed') AND validUntil IS NOT NULL AND validUntil < NOW()`, undefined, { needAffected: true });
+        const n = Number((res === null || res === void 0 ? void 0 : res.affectedRows) || 0);
+        if (n)
+            core_1.Logger.info(`marked ${n} quote(s) expired`, loggerCtx);
+        return n;
+    }
+    async runChasers() {
+        const out = { chasers: 0, expiryReminders: 0 };
+        const configs = await this.getAllConfigs();
+        for (const cfg of configs) {
+            if (cfg.chaserEnabled) {
+                const rows = await this.db.query(`SELECT id FROM quotation
+                     WHERE channelId = ? AND status = 'sent' AND chaserSentAt IS NULL
+                       AND sentAt IS NOT NULL AND sentAt < DATE_SUB(NOW(), INTERVAL ? DAY)
+                       AND (validUntil IS NULL OR validUntil > NOW()) LIMIT 25`, [cfg.channelId, cfg.chaserAfterDays]);
+                for (const r of rows) {
+                    const q = await this.getQuote(r.id);
+                    const res = await this.deliverEmail(q, cfg, 'chaser');
+                    if (res.ok) {
+                        await this.db.query(`UPDATE quotation SET chaserSentAt=NOW() WHERE id = ?`, [r.id]);
+                        await this.logEvent(r.id, 'chaser_sent', 'Unopened-quote reminder emailed');
+                        out.chasers++;
+                    }
+                }
+            }
+            if (cfg.expiryReminderDays > 0) {
+                const rows = await this.db.query(`SELECT id FROM quotation
+                     WHERE channelId = ? AND status IN ('sent','viewed') AND expiryReminderSentAt IS NULL
+                       AND validUntil IS NOT NULL AND validUntil > NOW()
+                       AND validUntil < DATE_ADD(NOW(), INTERVAL ? DAY) LIMIT 25`, [cfg.channelId, cfg.expiryReminderDays]);
+                for (const r of rows) {
+                    const q = await this.getQuote(r.id);
+                    const res = await this.deliverEmail(q, cfg, 'expiry');
+                    if (res.ok) {
+                        await this.db.query(`UPDATE quotation SET expiryReminderSentAt=NOW() WHERE id = ?`, [r.id]);
+                        await this.logEvent(r.id, 'expiry_reminder_sent', 'Expiry reminder emailed');
+                        out.expiryReminders++;
+                    }
+                }
+            }
+        }
+        return out;
+    }
+    // ── Stats ───────────────────────────────────────────────────────────
+    async stats(channelId) {
+        const where = channelId ? 'WHERE channelId = ?' : '';
+        const params = channelId ? [channelId] : [];
+        const byStatus = await this.db.query(`SELECT status, COUNT(*) AS n, SUM(totalPence) AS value FROM quotation ${where} GROUP BY status`, params);
+        const [resp] = await this.db.query(`SELECT COUNT(*) AS n, AVG(TIMESTAMPDIFF(SECOND, sentAt, respondedAt)) AS avgSeconds
+             FROM quotation ${where ? where + ' AND' : 'WHERE'} respondedAt IS NOT NULL AND sentAt IS NOT NULL`, params);
+        const [last30] = await this.db.query(`SELECT COUNT(*) AS sent, SUM(CASE WHEN status IN ('accepted','converted') THEN 1 ELSE 0 END) AS won
+             FROM quotation ${where ? where + ' AND' : 'WHERE'} sentAt > DATE_SUB(NOW(), INTERVAL 30 DAY)`, params);
+        const sent30 = Number((last30 === null || last30 === void 0 ? void 0 : last30.sent) || 0);
+        return {
+            byStatus,
+            avgResponseHours: (resp === null || resp === void 0 ? void 0 : resp.avgSeconds) ? Math.round(Number(resp.avgSeconds) / 360) / 10 : null,
+            last30: { sent: sent30, won: Number((last30 === null || last30 === void 0 ? void 0 : last30.won) || 0), winRate: sent30 ? Math.round((Number((last30 === null || last30 === void 0 ? void 0 : last30.won) || 0) / sent30) * 100) : null },
+        };
+    }
+    /** Anonymous aggregates for evaluation-reminder emails. Numbers only. */
+    async evalStats() {
+        try {
+            const [row] = await this.db.query(`SELECT COUNT(*) AS quotes,
+                        SUM(CASE WHEN status IN ('accepted','converted') THEN 1 ELSE 0 END) AS accepted,
+                        SUM(CASE WHEN status IN ('accepted','converted') THEN totalPence ELSE 0 END) AS wonPence
+                 FROM quotation`);
+            return {
+                quotes_created: Number((row === null || row === void 0 ? void 0 : row.quotes) || 0),
+                quotes_accepted: Number((row === null || row === void 0 ? void 0 : row.accepted) || 0),
+                value_won_pence: Number((row === null || row === void 0 ? void 0 : row.wonPence) || 0),
+            };
+        }
+        catch {
+            return {};
+        }
+    }
+};
+exports.QuotationService = QuotationService;
+exports.QuotationService = QuotationService = __decorate([
+    (0, common_1.Injectable)(),
+    __metadata("design:paramtypes", [core_1.TransactionalConnection,
+        core_1.ChannelService,
+        core_1.OrderService])
+], QuotationService);
+//# sourceMappingURL=quotation.service.js.map

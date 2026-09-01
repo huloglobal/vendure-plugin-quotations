@@ -1,0 +1,36 @@
+import type { Response } from 'express';
+import { RequestContext } from '@vendure/core';
+import { QuotationService } from './quotation.service';
+export declare class QuotationController {
+    private service;
+    constructor(service: QuotationService);
+    publicQuote(token: string, res: Response): Promise<Response<any, Record<string, any>>>;
+    publicRespond(token: string, body: any, res: Response): Promise<Response<any, Record<string, any>>>;
+    private notFoundHtml;
+    meta(ctx: RequestContext, res: Response): Promise<Response<any, Record<string, any>> | undefined>;
+    licenceStatus(ctx: RequestContext, res: Response): Promise<Response<any, Record<string, any>> | undefined>;
+    /** Admin-UI licence activation: verify + persist a key at runtime. */
+    licenceActivate(ctx: RequestContext, res: Response, body: any): Promise<Response<any, Record<string, any>> | undefined>;
+    licenceDeactivate(ctx: RequestContext, res: Response): Promise<Response<any, Record<string, any>> | undefined>;
+    /** One-click in-app update (installs a registry-verified version). */
+    updateRun(ctx: RequestContext, res: Response, body: any): Promise<Response<any, Record<string, any>> | undefined>;
+    /** Opt-in evaluation reminder lead — forwarded to the licence server. */
+    evalRemindMe(ctx: RequestContext, res: Response, body: any): Promise<Response<any, Record<string, any>> | undefined>;
+    getConfig(ctx: RequestContext, res: Response): Promise<Response<any, Record<string, any>> | undefined>;
+    saveConfig(ctx: RequestContext, res: Response, body: any): Promise<Response<any, Record<string, any>> | undefined>;
+    list(ctx: RequestContext, res: Response, query: any): Promise<Response<any, Record<string, any>> | undefined>;
+    get(ctx: RequestContext, res: Response, id: string): Promise<Response<any, Record<string, any>> | undefined>;
+    create(ctx: RequestContext, res: Response, body: any): Promise<Response<any, Record<string, any>> | undefined>;
+    update(ctx: RequestContext, res: Response, id: string, body: any): Promise<Response<any, Record<string, any>> | undefined>;
+    remove(ctx: RequestContext, res: Response, id: string): Promise<Response<any, Record<string, any>> | undefined>;
+    cancel(ctx: RequestContext, res: Response, id: string): Promise<Response<any, Record<string, any>> | undefined>;
+    duplicate(ctx: RequestContext, res: Response, id: string, body: any): Promise<Response<any, Record<string, any>> | undefined>;
+    /** Send (or re-send) the quote email. Premium-gated. */
+    send(ctx: RequestContext, res: Response, id: string): Promise<Response<any, Record<string, any>> | undefined>;
+    /** Convert an accepted quote to a draft order. Premium-gated. */
+    convert(ctx: RequestContext, res: Response, id: string): Promise<Response<any, Record<string, any>> | undefined>;
+    stats(ctx: RequestContext, res: Response, channelId?: string): Promise<Response<any, Record<string, any>> | undefined>;
+    variants(ctx: RequestContext, res: Response, channelId?: string, q?: string): Promise<Response<any, Record<string, any>> | undefined>;
+    private actor;
+}
+//# sourceMappingURL=quotation.controller.d.ts.map

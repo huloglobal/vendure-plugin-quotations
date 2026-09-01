@@ -1,0 +1,79 @@
+import { OnModuleInit } from '@nestjs/common';
+import { ChannelService, OrderService, RequestContext, TransactionalConnection } from '@vendure/core';
+import { QuoteChannelConfig, QuoteInput, QuotationsPluginOptions } from './types';
+export declare class QuotationService implements OnModuleInit {
+    private connection;
+    private channelService;
+    private orderService;
+    private options;
+    private licenceStore;
+    constructor(connection: TransactionalConnection, channelService: ChannelService, orderService: OrderService);
+    private get db();
+    setOptions(o: QuotationsPluginOptions): void;
+    getOptions(): QuotationsPluginOptions;
+    onModuleInit(): Promise<void>;
+    loadStoredLicenceKey(): Promise<string | null>;
+    storeLicenceKey(key: string): Promise<void>;
+    clearStoredLicenceKey(): Promise<void>;
+    ensureSchema(): Promise<void>;
+    private rowToConfig;
+    getConfig(channelId: number): Promise<QuoteChannelConfig>;
+    getAllConfigs(): Promise<QuoteChannelConfig[]>;
+    saveConfig(c: QuoteChannelConfig): Promise<void>;
+    /** Atomically claims the next quote number for a channel. */
+    private nextReference;
+    private sanitizeLines;
+    createQuote(channelId: number, input: QuoteInput, actor: string): Promise<any>;
+    private replaceLines;
+    updateQuote(quoteId: number, input: QuoteInput, actor: string): Promise<any>;
+    deleteQuote(quoteId: number): Promise<void>;
+    cancelQuote(quoteId: number, actor: string): Promise<any>;
+    duplicateQuote(quoteId: number, actor: string, asRevision?: boolean): Promise<any>;
+    getQuote(quoteId: number): Promise<any | null>;
+    getQuoteByToken(token: string): Promise<any | null>;
+    listQuotes(channelId: number | null, opts: {
+        status?: string;
+        search?: string;
+        page?: number;
+        perPage?: number;
+    }): Promise<any>;
+    private logEvent;
+    quoteUrl(token: string): string;
+    private smtpSettings;
+    sendQuote(quoteId: number, actor: string): Promise<{
+        ok: boolean;
+        reason?: string;
+    }>;
+    private deliverEmail;
+    /** Fire-and-forget notification to the merchant on accept/decline. */
+    private notifyMerchant;
+    markViewed(token: string): Promise<any | null>;
+    respond(token: string, action: 'accept' | 'decline', name: string, comment: string): Promise<{
+        ok: boolean;
+        reason?: string;
+        quote?: any;
+    }>;
+    /**
+     * Creates a draft Order from an accepted quote. Catalogue-linked lines
+     * are added as real order lines; the difference between catalogue and
+     * quoted pricing (plus any free-text lines) lands as a single
+     * "Quotation …" surcharge, so the draft order total equals the quote
+     * total exactly. The admin completes the draft as usual.
+     */
+    convertToDraftOrder(ctx: RequestContext, quoteId: number, actor: string): Promise<{
+        ok: boolean;
+        reason?: string;
+        orderId?: number;
+        orderCode?: string;
+    }>;
+    searchVariants(channelId: number, term: string): Promise<any[]>;
+    expireOverdue(): Promise<number>;
+    runChasers(): Promise<{
+        chasers: number;
+        expiryReminders: number;
+    }>;
+    stats(channelId: number | null): Promise<any>;
+    /** Anonymous aggregates for evaluation-reminder emails. Numbers only. */
+    evalStats(): Promise<Record<string, number>>;
+}
+//# sourceMappingURL=quotation.service.d.ts.map

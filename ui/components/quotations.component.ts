@@ -1,0 +1,804 @@
+import { Component, OnInit, ChangeDetectorRef } from '@angular/core';
+import { HttpClient } from '@angular/common/http';
+import { NotificationService } from '@vendure/admin-ui/core';
+
+type Tab = 'quotes' | 'editor' | 'settings';
+
+interface QuoteLine {
+    productVariantId?: number | null; sku?: string; description: string;
+    quantity: number; unitPricePence: number; lineDiscountPercent: number;
+}
+
+@Component({
+    selector: 'ees-quotations',
+    standalone: false,
+    template: `
+        <vdr-page-block>
+            <div class="hulo-hero">
+                <div class="hulo-hero-logo" aria-hidden="true">
+                    <svg viewBox="0 0 64 64" xmlns="http://www.w3.org/2000/svg">
+                        <rect width="64" height="64" rx="14" fill="#0f1419"/>
+                        <rect x="15" y="12" width="34" height="40" rx="4" fill="none" stroke="#fff" stroke-width="2.4"/>
+                        <path d="M21 22 h22 M21 29 h22 M21 36 h12" stroke="#fff" stroke-width="2.4" stroke-linecap="round"/>
+                        <circle cx="44" cy="44" r="11" fill="#0f1419"/>
+                        <path d="M39 44 l3.5 3.5 L50 40" fill="none" stroke="#f59e0b" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/>
+                    </svg>
+                </div>
+                <div class="hulo-hero-text">
+                    <h2 class="hulo-hero-title">Quotations</h2>
+                    <p class="hulo-hero-sub">Build quotes from your catalogue, email a signed accept/decline link, chase automatically, and convert wins to draft orders at the exact quoted total.</p>
+                </div>
+                <div class="hulo-hero-actions">
+                    <button class="gbtn gbtn-hero" (click)="newQuote()"><clr-icon shape="plus"></clr-icon> New quote</button>
+                    <button class="gbtn gbtn-hero" (click)="reloadAll()" [disabled]="loading"><clr-icon shape="refresh"></clr-icon> Refresh</button>
+                </div>
+            </div>
+        </vdr-page-block>
+
+        <vdr-page-block *ngIf="meta?.update?.updateAvailable && !updateDismissed">
+            <div class="update-banner">
+                <div>
+                    <strong>⬆️ Update available</strong> —
+                    <!--email_off-->v{{ meta.update.current }} → <strong>v{{ meta.update.latest }}</strong><!--/email_off-->.
+                    Run <code class="upd-cmd">npm install &#64;huloglobal/vendure-plugin-quotations&#64;{{ meta.update.latest }}</code> and restart.
+                </div>
+                <div class="actions">
+                    <button class="gbtn gbtn-primary gbtn-sm" *ngIf="meta?.selfUpdate?.allowed" (click)="runSelfUpdate()" [disabled]="updating">{{ updating ? updateProgress : 'Update now' }}</button>
+                    <button class="gbtn gbtn-outline gbtn-sm" (click)="copyUpdateCmd()">{{ cmdCopied ? 'Copied ✓' : 'Copy command' }}</button>
+                    <a href="https://huloglobal.com/vendure-plugins/quotations/changelog/" target="_blank" class="gbtn gbtn-outline gbtn-sm">What&rsquo;s new ↗</a>
+                    <button class="gbtn gbtn-outline gbtn-sm" (click)="updateDismissed = true">Dismiss</button>
+                </div>
+            </div>
+        </vdr-page-block>
+
+        <vdr-page-block *ngIf="meta && !meta.licensed">
+            <div class="update-banner major" *ngIf="meta.tier === 'trial'">
+                <div>
+                    <strong>⏳ Full-featured evaluation</strong> —
+                    <ng-container *ngIf="meta.eval?.daysRemaining != null; else evalNoClock">
+                        <strong>{{ meta.eval.daysRemaining }} day{{ meta.eval.daysRemaining === 1 ? '' : 's' }} left</strong> with everything enabled — sending, chasers and order conversion included.
+                    </ng-container>
+                    <ng-template #evalNoClock>everything is enabled — sending, chasers and order conversion included.</ng-template>
+                    Afterwards the plugin drops to the free tier (draft + preview only).
+                </div>
+                <div class="actions eval-actions">
+                    <ng-container *ngIf="!remindMeSent">
+                        <input class="eval-email" type="email" placeholder="you@company.com" [(ngModel)]="remindEmail" [disabled]="remindMeSending">
+                        <button class="gbtn gbtn-outline gbtn-sm" (click)="sendRemindMe()" [disabled]="remindMeSending || !remindEmail">{{ remindMeSending ? 'Saving…' : 'Email me before it ends' }}</button>
+                    </ng-container>
+                    <span *ngIf="remindMeSent" class="eval-ok">✓ We'll email you before it ends</span>
+                    <a href="https://huloglobal.com/vendure-plugins/quotations/" target="_blank" class="gbtn gbtn-primary gbtn-sm">Keep it — get a licence ↗</a>
+                </div>
+            </div>
+            <div class="update-banner major" *ngIf="meta.tier !== 'trial'">
+                <div><strong>🔓 Free tier</strong> — your evaluation has ended. Drafting, pricing and previews stay active; sending, chasers and order conversion need a licence. Everything you built is saved and reactivates instantly with a key.</div>
+                <div class="actions"><a href="https://huloglobal.com/vendure-plugins/quotations/" target="_blank" class="gbtn gbtn-primary gbtn-sm">Get a licence ↗</a></div>
+            </div>
+            <div class="update-banner" style="margin-top:8px">
+                <div><strong>🔑 Already have a licence key?</strong> Paste it from your purchase email to activate instantly — no .env edit, no redeploy.</div>
+                <div class="actions eval-actions">
+                    <input class="eval-email" style="min-width:280px" type="text" placeholder="eyJhbGciOi…" [(ngModel)]="licenceKeyInput" [disabled]="activating">
+                    <button class="gbtn gbtn-primary gbtn-sm" (click)="activateLicence()" [disabled]="activating || !licenceKeyInput">{{ activating ? 'Verifying…' : 'Activate' }}</button>
+                </div>
+            </div>
+        </vdr-page-block>
+
+        <vdr-page-block *ngIf="!loading">
+            <div class="card top-bar"><div class="card-block">
+                <div class="tabs" role="tablist">
+                    <button class="tab" role="tab" [class.active]="tab==='quotes'" (click)="go('quotes')">Quotes<span class="tab-count" *ngIf="list?.totalItems">{{ list.totalItems }}</span></button>
+                    <button class="tab" role="tab" [class.active]="tab==='editor'" (click)="go('editor')">{{ editing?.id ? 'Edit ' + editing.reference : 'New quote' }}</button>
+                    <button class="tab" role="tab" [class.active]="tab==='settings'" (click)="go('settings')">Settings</button>
+                </div>
+            </div></div>
+        </vdr-page-block>
+
+        <!-- QUOTES LIST -->
+        <ng-container *ngIf="!loading && tab==='quotes'">
+            <vdr-page-block>
+                <div class="kpi-row">
+                    <div class="kpi"><div class="kpi-label">Sent · 30d</div><div class="kpi-num">{{ stats?.last30?.sent || 0 }}</div><div class="kpi-sub">quotes emailed</div></div>
+                    <div class="kpi"><div class="kpi-label">Win rate · 30d</div><div class="kpi-num">{{ stats?.last30?.winRate == null ? '—' : stats.last30.winRate + '%' }}</div><div class="kpi-sub">{{ stats?.last30?.won || 0 }} accepted</div></div>
+                    <div class="kpi"><div class="kpi-label">Open pipeline</div><div class="kpi-num">{{ money(openPipeline()) }}</div><div class="kpi-sub">sent + viewed</div></div>
+                    <div class="kpi"><div class="kpi-label">Avg response</div><div class="kpi-num">{{ stats?.avgResponseHours == null ? '—' : stats.avgResponseHours + 'h' }}</div><div class="kpi-sub">send → decision</div></div>
+                </div>
+            </vdr-page-block>
+            <vdr-page-block>
+                <div class="card"><div class="card-block">
+                    <div class="row-between" style="margin-bottom:10px">
+                        <div class="picker">
+                            <select class="form-select" [(ngModel)]="filterStatus" (ngModelChange)="loadList()">
+                                <option value="all">All statuses</option>
+                                <option *ngFor="let s of statuses" [value]="s">{{ s }}</option>
+                            </select>
+                            <input class="form-input" style="min-width:240px" placeholder="Search ref / customer / company" [(ngModel)]="search" (keyup.enter)="loadList()">
+                            <button class="gbtn gbtn-outline gbtn-sm" (click)="loadList()">Search</button>
+                        </div>
+                        <button class="gbtn gbtn-primary gbtn-sm" (click)="newQuote()">+ New quote</button>
+                    </div>
+                    <table class="table" *ngIf="list?.items?.length; else noQuotes">
+                        <thead><tr><th>Ref</th><th>Customer</th><th>Total</th><th>Status</th><th>Valid until</th><th>Updated</th></tr></thead>
+                        <tbody>
+                            <tr *ngFor="let r of list.items" class="row-click" (click)="openQuote(r.id)">
+                                <td><strong>{{ r.reference }}</strong></td>
+                                <td>{{ r.customerName }}<span class="hint" *ngIf="r.customerCompany"> · {{ r.customerCompany }}</span><div class="hint">{{ r.customerEmail }}</div></td>
+                                <td>{{ money(r.totalPence, r.currency) }}</td>
+                                <td><span class="pill" [ngClass]="'st-' + r.status">{{ r.status }}</span></td>
+                                <td class="hint">{{ r.validUntil | date:'d MMM y' }}</td>
+                                <td class="hint">{{ r.updatedAt | date:'d MMM HH:mm' }}</td>
+                            </tr>
+                        </tbody>
+                    </table>
+                    <ng-template #noQuotes><p class="hint">No quotes yet — click <strong>New quote</strong> to build your first one.</p></ng-template>
+                    <div class="picker" *ngIf="list && list.totalItems > list.perPage" style="margin-top:10px">
+                        <button class="gbtn gbtn-outline gbtn-sm" (click)="page = page - 1; loadList()" [disabled]="page <= 1">‹ Prev</button>
+                        <span class="hint">page {{ page }} / {{ maxPage() }}</span>
+                        <button class="gbtn gbtn-outline gbtn-sm" (click)="page = page + 1; loadList()" [disabled]="page >= maxPage()">Next ›</button>
+                    </div>
+                </div></div>
+            </vdr-page-block>
+
+            <!-- DETAIL -->
+            <vdr-page-block *ngIf="detail">
+                <div class="card"><div class="card-block">
+                    <div class="row-between">
+                        <h3 class="step-title" style="margin:0">{{ detail.reference }} — {{ money(detail.totalPence, detail.currency) }} <span class="pill" [ngClass]="'st-' + detail.status" style="margin-left:8px">{{ detail.status }}</span></h3>
+                        <div class="picker">
+                            <button class="gbtn gbtn-primary gbtn-sm" *ngIf="canSend(detail)" (click)="send(detail)" [disabled]="busy">{{ detail.sentAt ? 'Re-send' : 'Send to customer' }}</button>
+                            <button class="gbtn gbtn-primary gbtn-sm" *ngIf="detail.status==='accepted'" (click)="convert(detail)" [disabled]="busy">Convert to order</button>
+                            <button class="gbtn gbtn-outline gbtn-sm" *ngIf="isEditable(detail)" (click)="edit(detail)">Edit</button>
+                            <button class="gbtn gbtn-outline gbtn-sm" (click)="duplicate(detail)" [disabled]="busy">Duplicate</button>
+                            <button class="gbtn gbtn-outline gbtn-sm" *ngIf="detail.status==='draft'" (click)="removeQuote(detail)" [disabled]="busy">Delete</button>
+                            <button class="gbtn gbtn-outline gbtn-sm" *ngIf="!['accepted','converted','cancelled','draft'].includes(detail.status)" (click)="cancel(detail)" [disabled]="busy">Withdraw</button>
+                            <button class="gbtn gbtn-outline gbtn-sm" (click)="detail = null">Close</button>
+                        </div>
+                    </div>
+                    <p class="hint" *ngIf="detail.status !== 'draft'">
+                        Customer link: <a [href]="detail.publicUrl" target="_blank">{{ detail.publicUrl }}</a>
+                        <button class="gbtn gbtn-outline gbtn-sm" style="margin-left:6px" (click)="copyLink(detail)">{{ linkCopied ? 'Copied ✓' : 'Copy' }}</button>
+                    </p>
+                    <p class="hint" *ngIf="detail.convertedOrderId">Converted to draft order <a [routerLink]="['/orders', 'draft', detail.convertedOrderId]">#{{ detail.convertedOrderId }}</a> — open it in Orders to complete.</p>
+                    <table class="table">
+                        <thead><tr><th>Item</th><th class="num">Qty</th><th class="num">Unit</th><th class="num">Disc.</th><th class="num">Total</th></tr></thead>
+                        <tbody>
+                            <tr *ngFor="let l of detail.lines">
+                                <td>{{ l.description }}<div class="hint" *ngIf="l.sku">{{ l.sku }}</div></td>
+                                <td class="num">{{ l.quantity }}</td>
+                                <td class="num">{{ money(l.unitPricePence, detail.currency) }}</td>
+                                <td class="num">{{ l.lineDiscountPercent > 0 ? l.lineDiscountPercent + '%' : '—' }}</td>
+                                <td class="num">{{ money(l.totalPence, detail.currency) }}</td>
+                            </tr>
+                            <tr><td colspan="4" class="num hint">Subtotal</td><td class="num">{{ money(detail.subTotalPence, detail.currency) }}</td></tr>
+                            <tr *ngIf="detail.discountPence > 0"><td colspan="4" class="num hint">Discount</td><td class="num">−{{ money(detail.discountPence, detail.currency) }}</td></tr>
+                            <tr><td colspan="4" class="num hint">VAT ({{ detail.vatRate }}%)</td><td class="num">{{ money(detail.vatPence, detail.currency) }}</td></tr>
+                            <tr><td colspan="4" class="num"><strong>Total</strong></td><td class="num"><strong>{{ money(detail.totalPence, detail.currency) }}</strong></td></tr>
+                        </tbody>
+                    </table>
+                    <div *ngIf="detail.acceptedBy" class="hint" style="margin-top:8px">Signed: <strong>{{ detail.acceptedBy }}</strong><span *ngIf="detail.responseComment"> — “{{ detail.responseComment }}”</span></div>
+                    <h4 class="step-title" style="margin-top:16px">Activity</h4>
+                    <table class="table">
+                        <tbody><tr *ngFor="let e of detail.events">
+                            <td class="hint" style="white-space:nowrap">{{ e.createdAt | date:'d MMM HH:mm' }}</td>
+                            <td><span class="pill" [ngClass]="'st-' + e.type">{{ e.type }}</span></td>
+                            <td>{{ e.detail }}<span class="hint" *ngIf="e.actor"> · {{ e.actor }}</span></td>
+                        </tr></tbody>
+                    </table>
+                </div></div>
+            </vdr-page-block>
+        </ng-container>
+
+        <!-- EDITOR -->
+        <ng-container *ngIf="!loading && tab==='editor'">
+            <vdr-page-block>
+                <div class="card"><div class="card-block">
+                    <h3 class="step-title">{{ editing.id ? 'Edit ' + editing.reference : 'New quote' }}</h3>
+                    <div class="form-grid">
+                        <div class="form-row" *ngIf="configs.length > 1"><label>Channel</label>
+                            <select class="form-select" [(ngModel)]="editing.channelId" [disabled]="!!editing.id">
+                                <option *ngFor="let c of configs" [ngValue]="c.channelId">{{ c.channelCode }}</option>
+                            </select></div>
+                        <div class="form-row"><label>Customer name *</label><input class="form-input" [(ngModel)]="editing.customerName" placeholder="Jane Smith"></div>
+                        <div class="form-row"><label>Customer email *</label><input class="form-input" [(ngModel)]="editing.customerEmail" placeholder="jane@company.com"></div>
+                        <div class="form-row"><label>Company</label><input class="form-input" [(ngModel)]="editing.customerCompany"></div>
+                        <div class="form-row"><label>Phone</label><input class="form-input" [(ngModel)]="editing.customerPhone"></div>
+                    </div>
+
+                    <h4 class="step-title" style="margin-top:14px">Lines</h4>
+                    <div class="picker" style="position:relative">
+                        <input class="form-input" style="min-width:320px" placeholder="Search catalogue by name or SKU…" [(ngModel)]="variantSearch" (ngModelChange)="searchVariants()">
+                        <button class="gbtn gbtn-outline gbtn-sm" (click)="addCustomLine()">+ Custom line</button>
+                        <div class="dropdown" *ngIf="variantResults.length">
+                            <div class="dropdown-item" *ngFor="let v of variantResults" (click)="addVariantLine(v)">
+                                {{ v.name }} <span class="hint">{{ v.sku }} · {{ money(v.pricePence) }}</span>
+                            </div>
+                        </div>
+                    </div>
+                    <table class="table" *ngIf="editing.lines.length">
+                        <thead><tr><th style="min-width:260px">Description</th><th>Qty</th><th>Unit £ (ex VAT)</th><th>Disc %</th><th class="num">Total</th><th></th></tr></thead>
+                        <tbody>
+                            <tr *ngFor="let l of editing.lines; let i = index">
+                                <td><input class="form-input" [(ngModel)]="l.description"><div class="hint" *ngIf="l.sku">{{ l.sku }}</div></td>
+                                <td><input class="form-input num-in" type="number" min="1" [(ngModel)]="l.quantity"></td>
+                                <td><input class="form-input num-in" type="number" min="0" step="0.01" [ngModel]="l.unitPricePence / 100" (ngModelChange)="l.unitPricePence = toPence($event)"></td>
+                                <td><input class="form-input num-in" type="number" min="0" max="100" [(ngModel)]="l.lineDiscountPercent"></td>
+                                <td class="num">{{ money(lineTotal(l)) }}</td>
+                                <td><button class="gbtn gbtn-outline gbtn-sm" (click)="editing.lines.splice(i, 1)">✕</button></td>
+                            </tr>
+                        </tbody>
+                    </table>
+                    <p class="hint" *ngIf="!editing.lines.length">Search the catalogue above, or add a custom line.</p>
+
+                    <div class="form-grid" style="margin-top:12px">
+                        <div class="form-row"><label>Quote discount</label>
+                            <div class="picker">
+                                <select class="form-select" [(ngModel)]="editing.discountType">
+                                    <option value="none">None</option><option value="percent">Percent</option><option value="fixed">Fixed £</option>
+                                </select>
+                                <input class="form-input num-in" type="number" min="0" [disabled]="editing.discountType==='none'"
+                                    [ngModel]="editing.discountType==='fixed' ? editing.discountValue / 100 : editing.discountValue"
+                                    (ngModelChange)="editing.discountValue = editing.discountType==='fixed' ? toPence($event) : $event">
+                            </div></div>
+                        <div class="form-row"><label>VAT rate %</label><input class="form-input num-in" type="number" min="0" max="100" [(ngModel)]="editing.vatRate"></div>
+                        <div class="form-row"><label>Valid for (days)</label><input class="form-input num-in" type="number" min="1" [(ngModel)]="editing.validityDays"></div>
+                    </div>
+                    <div class="totals-preview">
+                        <span>Subtotal {{ money(preview().subTotalPence) }}</span>
+                        <span *ngIf="preview().discountPence">− {{ money(preview().discountPence) }}</span>
+                        <span>VAT {{ money(preview().vatPence) }}</span>
+                        <strong>Total {{ money(preview().totalPence) }}</strong>
+                    </div>
+
+                    <div class="form-grid" style="margin-top:12px">
+                        <div class="form-row wide"><label>Notes (customer-visible)</label><textarea class="form-input" rows="2" [(ngModel)]="editing.notes"></textarea></div>
+                        <div class="form-row wide"><label>Terms</label><textarea class="form-input" rows="3" [(ngModel)]="editing.terms"></textarea></div>
+                        <div class="form-row wide"><label>Internal notes (never shown to the customer)</label><textarea class="form-input" rows="2" [(ngModel)]="editing.internalNotes"></textarea></div>
+                    </div>
+                    <div class="picker" style="margin-top:14px">
+                        <button class="gbtn gbtn-primary" (click)="save(false)" [disabled]="busy || !valid()">{{ busy ? 'Saving…' : 'Save draft' }}</button>
+                        <button class="gbtn gbtn-primary" (click)="save(true)" [disabled]="busy || !valid()">Save &amp; send</button>
+                        <button class="gbtn gbtn-outline" (click)="go('quotes')">Cancel</button>
+                    </div>
+                </div></div>
+            </vdr-page-block>
+        </ng-container>
+
+        <!-- SETTINGS -->
+        <ng-container *ngIf="!loading && tab==='settings' && cfg">
+            <vdr-page-block>
+                <div class="card"><div class="card-block">
+                    <div class="chan-row" *ngIf="configs.length > 1">
+                        <label class="lbl">Channel</label>
+                        <select class="form-select" [(ngModel)]="cfgIdx" (ngModelChange)="cfg = configs[cfgIdx]">
+                            <option *ngFor="let c of configs; let i = index" [ngValue]="i">{{ c.channelCode }}</option>
+                        </select>
+                    </div>
+                    <h3 class="step-title">Branding &amp; contact</h3>
+                    <div class="form-grid">
+                        <div class="form-row"><label>Business name</label><input class="form-input" [(ngModel)]="cfg.businessName" placeholder="ELITE"></div>
+                        <div class="form-row"><label>Reply-to email</label><input class="form-input" [(ngModel)]="cfg.replyTo" placeholder="sales@company.com"></div>
+                        <div class="form-row"><label>Notify on accept/decline</label><input class="form-input" [(ngModel)]="cfg.notifyEmail" placeholder="sales@company.com"></div>
+                        <div class="form-row"><label>Logo URL</label><input class="form-input" [(ngModel)]="cfg.logoUrl" placeholder="https://…/logo.png"></div>
+                        <div class="form-row"><label>Accent colour</label><input class="form-input" [(ngModel)]="cfg.accentColor" placeholder="#1d4ed8"></div>
+                        <div class="form-row"><label>Currency</label><input class="form-input" [(ngModel)]="cfg.currency" placeholder="GBP"></div>
+                    </div>
+                    <h3 class="step-title" style="margin-top:14px">Defaults &amp; numbering</h3>
+                    <div class="form-grid">
+                        <div class="form-row"><label>Reference prefix</label><input class="form-input" [(ngModel)]="cfg.numberPrefix" placeholder="Q-"></div>
+                        <div class="form-row"><label>Default validity (days)</label><input class="form-input num-in" type="number" min="1" [(ngModel)]="cfg.defaultValidityDays"></div>
+                        <div class="form-row"><label>Default VAT rate %</label><input class="form-input num-in" type="number" min="0" [(ngModel)]="cfg.defaultVatRate"></div>
+                        <div class="form-row wide"><label>Default terms</label><textarea class="form-input" rows="3" [(ngModel)]="cfg.defaultTerms"></textarea></div>
+                    </div>
+                    <h3 class="step-title" style="margin-top:14px">Follow-ups</h3>
+                    <div class="form-grid">
+                        <div class="form-row"><label>Chase unopened quotes</label>
+                            <span class="gb-switch-group">
+                                <button class="gb-switch" role="switch" [attr.aria-checked]="cfg.chaserEnabled" [class.on]="cfg.chaserEnabled" (click)="cfg.chaserEnabled = !cfg.chaserEnabled"><span class="gb-switch-knob"></span></button>
+                                <span class="gb-switch-label">{{ cfg.chaserEnabled ? 'One reminder if unopened' : 'Off' }}</span>
+                            </span></div>
+                        <div class="form-row"><label>Chase after (days)</label><input class="form-input num-in" type="number" min="1" [(ngModel)]="cfg.chaserAfterDays" [disabled]="!cfg.chaserEnabled"></div>
+                        <div class="form-row"><label>Expiry reminder (days before, 0 = off)</label><input class="form-input num-in" type="number" min="0" [(ngModel)]="cfg.expiryReminderDays"></div>
+                    </div>
+                    <h3 class="step-title" style="margin-top:14px">Quote email</h3>
+                    <div class="form-grid">
+                        <div class="form-row wide"><label>Subject</label><input class="form-input" [(ngModel)]="cfg.emailSubject"></div>
+                        <div class="form-row wide"><label>Body</label><textarea class="form-input" rows="7" [(ngModel)]="cfg.emailBody"></textarea>
+                            <div class="hint" style="margin-top:4px">Variables: {{ '{' }}{{ '{' }}reference{{ '}' }}{{ '}' }}, {{ '{' }}{{ '{' }}customerName{{ '}' }}{{ '}' }}, {{ '{' }}{{ '{' }}businessName{{ '}' }}{{ '}' }}, {{ '{' }}{{ '{' }}total{{ '}' }}{{ '}' }}, {{ '{' }}{{ '{' }}validUntil{{ '}' }}{{ '}' }}, {{ '{' }}{{ '{' }}quoteUrl{{ '}' }}{{ '}' }}</div></div>
+                    </div>
+                    <div class="picker" style="margin-top:14px">
+                        <button class="gbtn gbtn-primary" (click)="saveConfig()" [disabled]="busy">{{ busy ? 'Saving…' : 'Save settings' }}</button>
+                    </div>
+                </div></div>
+            </vdr-page-block>
+        </ng-container>
+
+        <vdr-page-block *ngIf="loading"><div class="card"><div class="card-block"><p class="hint">Loading…</p></div></div></vdr-page-block>
+    `,
+    styles: [`        :host { display:block; color:var(--gb-strong); }
+        :host {
+            --gb-surface:var(--color-component-bg-100,#fafafa); --gb-surface-2:var(--color-component-bg-200,#f2f3f5);
+            --gb-line:var(--color-component-border-200,#d5d8de); --gb-line-soft:var(--color-component-border-100,#e8eaee);
+            --gb-strong:#3d4147; --gb-muted:#5d6470; --gb-ui-border:#79818f;
+            --gb-amber:#f59e0b; --gb-amber-hover:#e18f06; --gb-amber-edge:#b45309; --gb-amber-ink:#231602;
+            --gb-danger-ink:#b91c1c; --gb-ok:#10b981; --gb-warn:#f59e0b; --gb-bad:#ef4444; --gb-info:#3b82f6;
+            --gb-tint-ok:color-mix(in srgb,var(--gb-ok) 10%,var(--gb-surface)); --gb-tint-warn:color-mix(in srgb,var(--gb-warn) 12%,var(--gb-surface));
+            --gb-tint-bad:color-mix(in srgb,var(--gb-bad) 10%,var(--gb-surface)); --gb-tint-info:color-mix(in srgb,var(--gb-info) 10%,var(--gb-surface));
+            --gb-line-ok:color-mix(in srgb,var(--gb-ok) 45%,transparent); --gb-line-warn:color-mix(in srgb,var(--gb-warn) 50%,transparent);
+            --gb-line-bad:color-mix(in srgb,var(--gb-bad) 45%,transparent); --gb-line-info:color-mix(in srgb,var(--gb-info) 45%,transparent);
+            --gb-shadow-1:0 1px 2px rgba(15,23,42,.06);
+        }
+        :host-context([data-theme='dark']) { --gb-strong:var(--color-text-100,hsl(210,16%,93%)); --gb-muted:hsl(205,14%,74%); --gb-ui-border:hsl(203,12%,50%); --gb-amber-edge:#f59e0b; --gb-danger-ink:#f87171; --gb-shadow-1:0 1px 2px rgba(0,0,0,.35); }
+        .gbtn { display:inline-flex; align-items:center; justify-content:center; gap:6px; min-height:36px; padding:0 16px; border-radius:8px; font-size:13px; font-weight:600; border:1px solid transparent; background:none; cursor:pointer; color:var(--gb-strong); text-decoration:none; transition:background .12s,border-color .12s,color .12s; }
+        .gbtn:disabled { opacity:.45; cursor:not-allowed; }
+        .gbtn-sm { min-height:30px; padding:0 12px; font-size:12px; }
+        .gbtn-primary { background:var(--gb-amber); border-color:var(--gb-amber-edge); color:var(--gb-amber-ink); box-shadow:var(--gb-shadow-1); }
+        .gbtn-primary:hover:not(:disabled){ background:var(--gb-amber-hover); }
+        .gbtn-outline { border-color:var(--gb-ui-border); background:var(--gb-surface); }
+        .gbtn-outline:hover:not(:disabled){ border-color:var(--gb-amber-edge); background:var(--gb-surface-2); }
+        .gbtn-ghost { color:var(--gb-muted); } .gbtn-ghost:hover:not(:disabled){ color:var(--gb-strong); background:var(--gb-surface-2); }
+        .gbtn-hero { color:#e2e8f0; } .gbtn-hero:hover:not(:disabled){ color:#fff; background:rgba(255,255,255,.12); }
+        .hulo-hero { display:flex; align-items:center; gap:18px; padding:20px 22px; border-radius:14px; background:linear-gradient(135deg,#0f1419,#1e293b); color:#fff; box-shadow:0 1px 3px rgba(15,23,42,.15),0 8px 24px rgba(15,23,42,.08); }
+        .hulo-hero-logo { flex:0 0 auto; width:56px; height:56px; } .hulo-hero-logo svg { width:100%; height:100%; display:block; }
+        .hulo-hero-text { flex:1; min-width:0; } .hulo-hero-title { color:#fff; font-size:22px; font-weight:700; margin:0; }
+        .hulo-hero-sub { color:#cbd5e1; font-size:13px; line-height:1.5; margin:4px 0 0; max-width:720px; }
+        .hulo-hero-actions { display:flex; gap:6px; }
+        .card { background:var(--gb-surface); border:1px solid var(--gb-line); border-radius:12px; box-shadow:var(--gb-shadow-1); margin-bottom:16px; }
+        .card-block { padding:18px 20px; }
+        .row-between { display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap; margin-bottom:8px; }
+        .step-title { font-size:15px; font-weight:700; color:var(--gb-strong); margin:0 0 4px; } .step-title small { font-weight:500; font-size:12px; color:var(--gb-muted); }
+        .subsection-title { margin:20px 0 10px; font-size:11px; font-weight:700; letter-spacing:.06em; text-transform:uppercase; color:var(--gb-muted); }
+        .hint { font-size:12px; color:var(--gb-muted); margin:2px 0 12px; } .hint.inline { display:inline; margin:0; }
+        .mono { font-family:ui-monospace,monospace; }
+        .top-bar { border-left:4px solid var(--gb-amber); }
+        .chan-row { display:flex; gap:12px; align-items:center; flex-wrap:wrap; }
+        .lbl { font-size:11px; font-weight:700; letter-spacing:.06em; text-transform:uppercase; color:var(--gb-muted); }
+        .form-select, .form-input { padding:7px 10px; border-radius:8px; min-height:36px; border:1px solid var(--gb-ui-border); background:var(--gb-surface); color:var(--gb-strong); font-size:13px; }
+        .form-select:focus, .form-input:focus { outline:none; border-color:var(--gb-amber-edge); box-shadow:0 0 0 3px color-mix(in srgb,var(--gb-amber) 30%,transparent); }
+        .form-select { min-width:180px; }
+        .gb-switch-group { display:inline-flex; align-items:center; gap:8px; }
+        .gb-switch { position:relative; width:44px; height:24px; border-radius:999px; border:1px solid transparent; padding:0; background:var(--gb-ui-border); cursor:pointer; }
+        .gb-switch.on { background:var(--gb-amber); border-color:var(--gb-amber-edge); }
+        .gb-switch-knob { position:absolute; top:2px; left:2px; width:18px; height:18px; border-radius:50%; background:#fff; box-shadow:0 1px 2px rgba(15,23,42,.35); transition:transform .15s; }
+        .gb-switch.on .gb-switch-knob { transform:translateX(20px); }
+        .gb-switch-label { font-size:13px; font-weight:700; }
+        .dirty-flag { font-size:12px; font-weight:700; color:var(--gb-amber-edge); }
+        .status-sentence { margin:12px 0 0; padding:10px 14px; border-radius:8px; font-size:13px; line-height:1.5; background:var(--gb-tint-ok); border:1px solid var(--gb-line-ok); border-left-width:4px; }
+        .status-sentence.status-off { background:var(--gb-surface-2); border-color:var(--gb-line); color:var(--gb-muted); }
+        .tabs { display:flex; gap:4px; margin-top:14px; flex-wrap:wrap; border-top:1px solid var(--gb-line-soft); padding-top:12px; }
+        .tab { display:inline-flex; align-items:center; gap:6px; padding:7px 14px; min-height:34px; border-radius:999px; border:1px solid transparent; background:none; cursor:pointer; font-size:13px; font-weight:600; color:var(--gb-muted); }
+        .tab:hover { color:var(--gb-strong); background:var(--gb-surface-2); } .tab.active { background:var(--gb-amber); border-color:var(--gb-amber-edge); color:var(--gb-amber-ink); }
+        .tab-count { font-size:10px; font-weight:800; min-width:16px; height:16px; padding:0 4px; border-radius:999px; display:inline-grid; place-items:center; background:color-mix(in srgb,currentColor 18%,transparent); }
+        .kpi-row { display:grid; grid-template-columns:repeat(auto-fit,minmax(160px,1fr)); gap:12px; }
+        .kpi { background:var(--gb-surface); border:1px solid var(--gb-line); border-radius:12px; padding:16px 18px; }
+        .kpi-alert { border-color:var(--gb-line-warn); border-left:4px solid var(--gb-amber); }
+        .kpi-label { font-size:11px; font-weight:700; letter-spacing:.06em; text-transform:uppercase; color:var(--gb-muted); }
+        .kpi-num { margin-top:6px; font-size:26px; font-weight:700; color:var(--gb-strong); font-variant-numeric:tabular-nums; }
+        .kpi-sub { margin-top:4px; font-size:12px; color:var(--gb-muted); }
+        .form-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(240px,1fr)); gap:12px 18px; }
+        .form-row label { display:block; font-size:12px; font-weight:700; color:var(--gb-strong); margin-bottom:4px; } .form-row label small { font-weight:500; color:var(--gb-muted); }
+        .form-row .form-input, .form-row .form-select { width:100%; }
+        .rating-box { display:flex; align-items:center; gap:16px; flex-wrap:wrap; }
+        .stars { font-size:22px; letter-spacing:2px; } .star { color:#dcdce6; } .star.on { color:#00b67a; }
+        .table { width:100%; border-collapse:collapse; font-size:13px; }
+        .table th { text-align:left; font-size:11px; font-weight:700; letter-spacing:.05em; text-transform:uppercase; color:var(--gb-muted); padding:8px 10px; border-bottom:1px solid var(--gb-line); }
+        .table td { padding:9px 10px; border-bottom:1px solid var(--gb-line-soft); color:var(--gb-strong); }
+        .table .num-col { text-align:right; }
+        .pill { font-size:11px; font-weight:700; padding:2px 9px; border-radius:999px; border:1px solid var(--gb-line); background:var(--gb-surface-2); }
+        .st-sent { background:var(--gb-tint-ok); border-color:var(--gb-line-ok); } .st-skipped { background:var(--gb-tint-info); border-color:var(--gb-line-info); } .st-failed { background:var(--gb-tint-bad); border-color:var(--gb-line-bad); }
+        .picker { display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin-bottom:12px; }
+        .form-row { margin-bottom:14px; }
+        .mini-chip { font-size:11px; font-weight:600; padding:2px 7px; border-radius:5px; background:var(--gb-surface); border:1px solid var(--gb-line-warn); color:var(--gb-strong); }
+        .mini-chip.custom { border-color:var(--gb-line-info); }
+        .chip-x { display:inline-grid; place-items:center; min-width:22px; min-height:22px; border-radius:999px; background:none; border:0; cursor:pointer; font-size:15px; color:var(--gb-muted); }
+        .chip-x:hover { color:var(--gb-danger-ink); background:var(--gb-tint-bad); }
+        .rte { border:1px solid var(--gb-line); border-radius:10px; overflow:hidden; background:var(--gb-surface); }
+        .rte-head { display:flex; align-items:center; justify-content:space-between; gap:8px; padding:6px 8px; background:var(--gb-surface-2); border-bottom:1px solid var(--gb-line); flex-wrap:wrap; }
+        .rte-toolbar { display:flex; gap:2px; flex-wrap:wrap; }
+        .rte-btn { min-width:30px; height:30px; padding:0 8px; border:1px solid transparent; background:none; border-radius:6px; cursor:pointer; color:var(--gb-strong); font-size:14px; }
+        .rte-btn:hover { background:var(--gb-surface); border-color:var(--gb-line); }
+        .rte-viewtoggle { display:inline-flex; border:1px solid var(--gb-ui-border); border-radius:999px; overflow:hidden; }
+        .rte-tab { padding:4px 12px; border:0; background:none; cursor:pointer; font-size:11px; font-weight:700; color:var(--gb-muted); }
+        .rte-tab.active { background:var(--gb-amber); color:var(--gb-amber-ink); }
+        .rte-vars { display:flex; align-items:center; gap:6px; flex-wrap:wrap; padding:8px 10px; border-bottom:1px solid var(--gb-line-soft); background:var(--gb-surface); }
+        .rte-varlabel { font-size:11px; font-weight:700; color:var(--gb-muted); text-transform:uppercase; letter-spacing:.05em; }
+        .rte-chip { font-size:12px; font-weight:600; padding:3px 10px; border-radius:999px; background:var(--gb-tint-info); border:1px solid var(--gb-line-info); color:var(--gb-strong); cursor:grab; user-select:none; }
+        .rte-chip:hover { border-color:var(--gb-amber-edge); }
+        .rte-editor { min-height:240px; max-height:520px; overflow:auto; margin:12px; padding:16px 18px; background:#fff; color:#0f172a; caret-color:#0f172a; border-radius:8px; box-shadow:0 1px 3px rgba(15,23,42,.14); font-family:Arial,Helvetica,sans-serif; font-size:14px; line-height:1.6; outline:none; }
+        :host-context([data-theme='dark']) .rte-editor { box-shadow:0 2px 14px rgba(0,0,0,.5); }
+        .rte-editor ::selection { background:#b3d4fc; color:#0f172a; }
+        .rte-editor:focus { box-shadow:inset 0 0 0 2px color-mix(in srgb,var(--gb-amber) 30%,transparent); }
+        .rte-editor p, .rte-editor li, .rte-editor h1, .rte-editor h2, .rte-editor h3, .rte-editor h4, .rte-editor div, .rte-editor span, .rte-editor strong, .rte-editor em, .rte-editor td, .rte-editor th, .rte-editor blockquote, .rte-editor ul, .rte-editor ol { color: inherit; }
+        .rte-editor img { max-width:100%; height:auto; }
+        .rte-editor blockquote { border-left:3px solid #cbd5e1; margin:0 0 12px; padding:2px 0 2px 14px; color:#475569; }
+        .rte-sep { display:inline-block; width:1px; height:20px; background:var(--gb-line); margin:0 3px; vertical-align:middle; }
+        .rte-select { height:30px; border:1px solid var(--gb-line); border-radius:6px; background:var(--gb-surface); color:var(--gb-strong); font-size:12px; padding:0 4px; cursor:pointer; }
+        .rte-color { position:relative; overflow:hidden; display:inline-grid; place-items:center; }
+        .rte-color input[type=color] { position:absolute; inset:0; width:100%; height:100%; opacity:0; cursor:pointer; border:0; padding:0; }
+        .rte-editor h2 { font-size:18px; margin:0 0 8px; } .rte-editor a { color:#00b67a; }
+        .rte-source { width:100%; border:0; padding:14px 16px; background:var(--gb-surface); color:var(--gb-strong); font-family:ui-monospace,monospace; font-size:12px; line-height:1.5; outline:none; resize:vertical; }
+        .tpl-preview { margin-top:14px; padding:16px 18px; border-radius:10px; border:1px dashed var(--gb-ui-border); background:#fff; color:#0f172a; font-size:13px; }
+        .tpl-preview-subject { font-weight:700; margin-bottom:10px; padding-bottom:8px; border-bottom:1px solid var(--gb-line); }
+        .save-bar { position:sticky; bottom:12px; z-index:5; display:flex; align-items:center; gap:10px; padding:12px 16px; border-radius:12px; background:var(--gb-surface); border:1px solid var(--gb-line); box-shadow:var(--gb-shadow-1); }
+        .save-bar.is-dirty { border-color:var(--gb-amber-edge); box-shadow:0 8px 24px rgba(15,23,42,.18); }
+        .save-msg { display:inline-flex; align-items:center; gap:8px; font-size:13px; font-weight:600; } .save-msg.quiet { color:var(--gb-muted); font-weight:500; }
+        .save-dot { width:8px; height:8px; border-radius:50%; background:var(--gb-amber); box-shadow:0 0 0 3px color-mix(in srgb,var(--gb-amber) 25%,transparent); }
+        .save-spacer { flex:1; }
+        .cust-results { border:1px solid var(--gb-line); border-radius:10px; overflow:hidden; margin-bottom:12px; }
+        .cust-row { display:flex; align-items:center; gap:12px; padding:10px 14px; }
+        .cust-row + .cust-row { border-top:1px solid var(--gb-line-soft); }
+        .cust-row:hover { background:var(--gb-surface-2); }
+        .cust-info { flex:1; display:flex; flex-direction:column; gap:2px; min-width:0; }
+        .cust-info strong { font-size:13px; } .cust-info .hint { margin:0; }
+        .update-banner { display:flex; gap:12px; align-items:center; justify-content:space-between; flex-wrap:wrap; padding:12px 16px; border-radius:10px; font-size:13px; background:var(--gb-tint-warn); border:1px solid var(--gb-line-warn); }
+        .update-banner .actions { display:flex; gap:6px; }
+        .upd-cmd { font-family: monospace; font-size: 12px; background: rgba(0,0,0,.06); padding: 2px 6px; border-radius: 5px; }
+        :host-context([data-theme='dark']) .upd-cmd { background: rgba(255,255,255,.1); }
+        .eval-actions { align-items:center; }
+        .eval-email { padding:5px 9px; border:1px solid var(--gb-ui-border); border-radius:7px; font-size:12.5px; min-width:190px; background:#fff; color:#0f172a; }
+        .eval-ok { font-size:12.5px; color:var(--gb-strong); font-weight:600; }
+
+    .row-click { cursor: pointer; }
+    .row-click:hover td { background: var(--color-component-bg-200, #f8fafc); }
+    .num { text-align: right; white-space: nowrap; }
+    .num-in { max-width: 110px; }
+    .form-row.wide { grid-column: 1 / -1; }
+    .dropdown { position: absolute; top: 100%; left: 0; z-index: 30; min-width: 380px; background: var(--color-component-bg-100, #fff); border: 1px solid var(--color-component-border-200, #e5e7eb); border-radius: 8px; box-shadow: 0 8px 22px rgba(15,20,25,.12); max-height: 300px; overflow-y: auto; }
+    .dropdown-item { padding: 9px 13px; cursor: pointer; }
+    .dropdown-item:hover { background: var(--color-component-bg-200, #f1f5f9); }
+    .totals-preview { display: flex; gap: 18px; justify-content: flex-end; align-items: baseline; padding: 10px 4px; font-size: 14px; }
+    .totals-preview strong { font-size: 17px; }
+    .st-accepted, .st-converted { background: #ecfdf5; color: #047857; }
+    .st-sent, .st-viewed { background: #eff6ff; color: #1d4ed8; }
+    .st-draft { background: #f1f5f9; color: #475569; }
+    .st-declined, .st-expired, .st-cancelled { background: #fef2f2; color: #b91c1c; }
+    `],
+})
+export class QuotationsComponent implements OnInit {
+    loading = true;
+    busy = false;
+    meta: any = null;
+    tab: Tab = 'quotes';
+
+    configs: any[] = [];
+    cfg: any = null;
+    cfgIdx = 0;
+
+    list: any = null;
+    stats: any = null;
+    detail: any = null;
+    filterStatus = 'all';
+    search = '';
+    page = 1;
+    statuses = ['draft', 'sent', 'viewed', 'accepted', 'declined', 'expired', 'converted', 'cancelled'];
+
+    editing: any = this.blankQuote();
+    variantSearch = '';
+    variantResults: any[] = [];
+    private searchTimer: any = null;
+
+    updateDismissed = false;
+    updating = false;
+    updateProgress = 'Updating…';
+    cmdCopied = false;
+    linkCopied = false;
+    remindEmail = '';
+    remindMeSending = false;
+    remindMeSent = false;
+    licenceKeyInput = '';
+    activating = false;
+
+    constructor(private http: HttpClient, private notify: NotificationService, private cdr: ChangeDetectorRef) {}
+
+    ngOnInit() { this.reloadAll(); }
+
+    reloadAll() {
+        this.loading = true;
+        this.http.get<any>('/quotations/meta').subscribe({ next: m => { this.meta = m; this.cdr.markForCheck(); }, error: () => undefined });
+        this.http.get<any[]>('/quotations/config').subscribe({
+            next: cs => {
+                this.configs = cs || [];
+                this.cfg = this.configs[this.cfgIdx] || this.configs[0] || null;
+                this.loading = false;
+                this.loadList();
+                this.loadStats();
+                this.cdr.markForCheck();
+            },
+            error: () => { this.loading = false; this.notify.error('Could not load quotation config'); this.cdr.markForCheck(); },
+        });
+    }
+
+    go(t: Tab) { this.tab = t; }
+
+    // ── list / detail ───────────────────────────────────────────────────
+    loadList() {
+        const params: any = { status: this.filterStatus, page: this.page };
+        if (this.search) params.q = this.search;
+        this.http.get<any>('/quotations/quotes', { params }).subscribe({
+            next: l => { this.list = l; this.cdr.markForCheck(); },
+            error: () => undefined,
+        });
+    }
+
+    loadStats() {
+        this.http.get<any>('/quotations/stats').subscribe({ next: s => { this.stats = s; this.cdr.markForCheck(); }, error: () => undefined });
+    }
+
+    maxPage() { return this.list ? Math.max(1, Math.ceil(this.list.totalItems / this.list.perPage)) : 1; }
+
+    openPipeline(): number {
+        const rows = this.stats?.byStatus || [];
+        return rows.filter((r: any) => r.status === 'sent' || r.status === 'viewed')
+            .reduce((s: number, r: any) => s + Number(r.value || 0), 0);
+    }
+
+    openQuote(id: number) {
+        this.http.get<any>(`/quotations/quotes/${id}`).subscribe({
+            next: q => { this.detail = q; this.cdr.markForCheck(); },
+            error: () => this.notify.error('Could not load the quote'),
+        });
+    }
+
+    isEditable(q: any) { return ['draft', 'sent', 'viewed'].includes(q.status); }
+    canSend(q: any) { return ['draft', 'sent', 'viewed'].includes(q.status) && q.customerEmail; }
+
+    send(q: any) {
+        this.busy = true;
+        this.http.post<any>(`/quotations/quotes/${q.id}/send`, {}).subscribe({
+            next: () => { this.busy = false; this.notify.success(`Quote ${q.reference} sent to ${q.customerEmail}`); this.openQuote(q.id); this.loadList(); },
+            error: e => { this.busy = false; this.notify.error(e?.error?.message || e?.error?.reason || 'Send failed'); this.cdr.markForCheck(); },
+        });
+    }
+
+    convert(q: any) {
+        this.busy = true;
+        this.http.post<any>(`/quotations/quotes/${q.id}/convert`, {}).subscribe({
+            next: r => { this.busy = false; this.notify.success(`Draft order ${r.orderCode || r.orderId} created`); this.openQuote(q.id); this.loadList(); },
+            error: e => { this.busy = false; this.notify.error(e?.error?.message || e?.error?.reason || 'Conversion failed'); this.cdr.markForCheck(); },
+        });
+    }
+
+    cancel(q: any) {
+        if (!confirm(`Withdraw quote ${q.reference}? The customer link stops working.`)) return;
+        this.busy = true;
+        this.http.post<any>(`/quotations/quotes/${q.id}/cancel`, {}).subscribe({
+            next: () => { this.busy = false; this.openQuote(q.id); this.loadList(); },
+            error: e => { this.busy = false; this.notify.error(e?.error?.error || 'Could not withdraw'); },
+        });
+    }
+
+    removeQuote(q: any) {
+        if (!confirm(`Delete draft ${q.reference}? This cannot be undone.`)) return;
+        this.busy = true;
+        this.http.delete<any>(`/quotations/quotes/${q.id}`).subscribe({
+            next: () => { this.busy = false; this.detail = null; this.loadList(); },
+            error: e => { this.busy = false; this.notify.error(e?.error?.error || 'Could not delete'); },
+        });
+    }
+
+    duplicate(q: any) {
+        this.busy = true;
+        this.http.post<any>(`/quotations/quotes/${q.id}/duplicate`, {}).subscribe({
+            next: d => { this.busy = false; this.notify.success(`Duplicated as ${d.reference}`); this.loadList(); this.openQuote(d.id); },
+            error: () => { this.busy = false; this.notify.error('Could not duplicate'); },
+        });
+    }
+
+    copyLink(q: any) {
+        navigator.clipboard?.writeText(q.publicUrl).then(() => {
+            this.linkCopied = true; this.cdr.markForCheck();
+            setTimeout(() => { this.linkCopied = false; this.cdr.markForCheck(); }, 2000);
+        });
+    }
+
+    // ── editor ──────────────────────────────────────────────────────────
+    blankQuote(): any {
+        return {
+            channelId: 1, customerName: '', customerEmail: '', customerCompany: '', customerPhone: '',
+            notes: '', internalNotes: '', terms: '', vatRate: 20, discountType: 'none', discountValue: 0,
+            validityDays: 30, lines: [] as QuoteLine[],
+        };
+    }
+
+    newQuote() {
+        this.editing = this.blankQuote();
+        const c = this.cfg || this.configs[0];
+        if (c) {
+            this.editing.channelId = c.channelId;
+            this.editing.vatRate = c.defaultVatRate;
+            this.editing.terms = c.defaultTerms;
+            this.editing.validityDays = c.defaultValidityDays;
+        }
+        this.tab = 'editor';
+    }
+
+    edit(q: any) {
+        this.editing = {
+            id: q.id, reference: q.reference, channelId: q.channelId,
+            customerName: q.customerName, customerEmail: q.customerEmail,
+            customerCompany: q.customerCompany, customerPhone: q.customerPhone,
+            notes: q.notes || '', internalNotes: q.internalNotes || '', terms: q.terms || '',
+            vatRate: Number(q.vatRate), discountType: q.discountType, discountValue: Number(q.discountValue),
+            validityDays: 30,
+            lines: (q.lines || []).map((l: any) => ({
+                productVariantId: l.productVariantId, sku: l.sku, description: l.description,
+                quantity: l.quantity, unitPricePence: l.unitPricePence, lineDiscountPercent: Number(l.lineDiscountPercent),
+            })),
+        };
+        this.tab = 'editor';
+    }
+
+    searchVariants() {
+        clearTimeout(this.searchTimer);
+        if (!this.variantSearch || this.variantSearch.length < 2) { this.variantResults = []; return; }
+        this.searchTimer = setTimeout(() => {
+            this.http.get<any[]>('/quotations/variants/search', { params: { channelId: this.editing.channelId, q: this.variantSearch } })
+                .subscribe({ next: r => { this.variantResults = r || []; this.cdr.markForCheck(); }, error: () => undefined });
+        }, 250);
+    }
+
+    addVariantLine(v: any) {
+        this.editing.lines.push({
+            productVariantId: v.productVariantId, sku: v.sku, description: v.name,
+            quantity: 1, unitPricePence: Number(v.pricePence) || 0, lineDiscountPercent: 0,
+        });
+        this.variantSearch = '';
+        this.variantResults = [];
+    }
+
+    addCustomLine() {
+        this.editing.lines.push({ productVariantId: null, sku: '', description: '', quantity: 1, unitPricePence: 0, lineDiscountPercent: 0 });
+    }
+
+    toPence(v: any): number { return Math.max(0, Math.round(Number(v || 0) * 100)); }
+
+    lineTotal(l: QuoteLine): number {
+        const disc = Math.min(100, Math.max(0, Number(l.lineDiscountPercent || 0)));
+        return Math.round(Math.max(0, l.quantity) * Math.max(0, l.unitPricePence) * (1 - disc / 100));
+    }
+
+    preview() {
+        const sub = this.editing.lines.reduce((s: number, l: QuoteLine) => s + this.lineTotal(l), 0);
+        let disc = 0;
+        if (this.editing.discountType === 'percent') disc = Math.round((sub * Math.min(100, Math.max(0, this.editing.discountValue))) / 100);
+        if (this.editing.discountType === 'fixed') disc = Math.min(sub, Math.max(0, Math.floor(this.editing.discountValue)));
+        const vat = Math.round(((sub - disc) * Math.min(100, Math.max(0, this.editing.vatRate))) / 100);
+        return { subTotalPence: sub, discountPence: disc, vatPence: vat, totalPence: sub - disc + vat };
+    }
+
+    valid(): boolean {
+        return !!(this.editing.customerName && /.+@.+\..+/.test(this.editing.customerEmail || '') && this.editing.lines.length);
+    }
+
+    save(andSend: boolean) {
+        this.busy = true;
+        const req = this.editing.id
+            ? this.http.put<any>(`/quotations/quotes/${this.editing.id}`, this.editing)
+            : this.http.post<any>('/quotations/quotes', this.editing);
+        req.subscribe({
+            next: q => {
+                if (andSend) {
+                    this.http.post<any>(`/quotations/quotes/${q.id}/send`, {}).subscribe({
+                        next: () => { this.busy = false; this.notify.success(`Quote ${q.reference} sent`); this.finishEdit(q.id); },
+                        error: e => { this.busy = false; this.notify.error(e?.error?.message || e?.error?.reason || 'Saved, but sending failed'); this.finishEdit(q.id); },
+                    });
+                } else {
+                    this.busy = false;
+                    this.notify.success(`Quote ${q.reference} saved`);
+                    this.finishEdit(q.id);
+                }
+            },
+            error: e => { this.busy = false; this.notify.error(e?.error?.error || 'Save failed'); this.cdr.markForCheck(); },
+        });
+    }
+
+    private finishEdit(id: number) {
+        this.editing = this.blankQuote();
+        this.tab = 'quotes';
+        this.loadList();
+        this.loadStats();
+        this.openQuote(id);
+        this.cdr.markForCheck();
+    }
+
+    // ── settings ────────────────────────────────────────────────────────
+    saveConfig() {
+        if (!this.cfg) return;
+        this.busy = true;
+        this.http.post<any>('/quotations/config', this.cfg).subscribe({
+            next: () => { this.busy = false; this.notify.success('Settings saved'); this.cdr.markForCheck(); },
+            error: () => { this.busy = false; this.notify.error('Could not save settings'); this.cdr.markForCheck(); },
+        });
+    }
+
+    // ── shared helpers ──────────────────────────────────────────────────
+    money(pence: number, currency = 'GBP'): string {
+        const sym: any = { GBP: '£', USD: '$', EUR: '€', AUD: 'A$', CAD: 'C$' };
+        return `${sym[currency] ?? currency + ' '}${((Number(pence) || 0) / 100).toFixed(2)}`;
+    }
+
+    copyUpdateCmd() {
+        const cmd = `npm install @huloglobal/vendure-plugin-quotations@${this.meta?.update?.latest || 'latest'}`;
+        navigator.clipboard?.writeText(cmd).then(() => {
+            this.cmdCopied = true; this.cdr.markForCheck();
+            setTimeout(() => { this.cmdCopied = false; this.cdr.markForCheck(); }, 2000);
+        });
+    }
+
+    runSelfUpdate() {
+        const target = this.meta?.update?.latest;
+        if (!target || this.updating) return;
+        this.updating = true;
+        this.updateProgress = 'Installing…';
+        this.cdr.markForCheck();
+        this.http.post<any>('/quotations/update/run', { version: target }).subscribe({
+            next: r => {
+                if (r?.restartScheduled) {
+                    this.updateProgress = 'Restarting…';
+                    this.notify.success(r.message || 'Updated — server restarting');
+                    this.pollAfterRestart(target);
+                } else {
+                    this.updating = false;
+                    this.notify.success(r?.message || 'Installed — restart the server to load it');
+                }
+                this.cdr.markForCheck();
+            },
+            error: e => {
+                this.updating = false;
+                this.notify.error(e?.error?.message || 'Update failed — nothing was changed');
+                this.cdr.markForCheck();
+            },
+        });
+    }
+
+    private pollAfterRestart(target: string, attempt = 0) {
+        if (attempt > 40) {
+            this.updating = false;
+            this.notify.error('The server has not come back yet — check your process manager');
+            this.cdr.markForCheck();
+            return;
+        }
+        setTimeout(() => {
+            this.http.get<any>('/quotations/meta').subscribe({
+                next: m => {
+                    const v = m?.version || m?.update?.current;
+                    if (v === target) {
+                        this.updating = false;
+                        this.meta = m;
+                        this.notify.success(`Now running v${target}`);
+                        this.cdr.markForCheck();
+                    } else {
+                        this.pollAfterRestart(target, attempt + 1);
+                    }
+                },
+                error: () => this.pollAfterRestart(target, attempt + 1),
+            });
+        }, 3000);
+    }
+
+    sendRemindMe() {
+        if (!this.remindEmail) return;
+        this.remindMeSending = true;
+        this.http.post<any>('/quotations/eval/remind-me', { email: this.remindEmail }).subscribe({
+            next: () => { this.remindMeSending = false; this.remindMeSent = true; this.cdr.markForCheck(); },
+            error: () => { this.remindMeSending = false; this.notify.error('Could not save the reminder — try again'); this.cdr.markForCheck(); },
+        });
+    }
+
+    activateLicence() {
+        const key = (this.licenceKeyInput || '').trim();
+        if (!key) return;
+        this.activating = true;
+        this.http.post<any>('/quotations/licence/activate', { key }).subscribe({
+            next: r => {
+                this.activating = false;
+                this.notify.success(r?.message || 'Licence activated');
+                this.licenceKeyInput = '';
+                this.reloadAll();
+            },
+            error: e => {
+                this.activating = false;
+                this.notify.error(e?.error?.message || 'That key could not be verified');
+                this.cdr.markForCheck();
+            },
+        });
+    }
+}

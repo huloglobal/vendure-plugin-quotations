@@ -1,0 +1,240 @@
+import { Body, Controller, Delete, Get, Param, Post, Put, Query, Req, Res } from '@nestjs/common';
+import type { Request, Response } from 'express';
+import { Ctx, Permission, RequestContext } from '@vendure/core';
+import { performSelfUpdate, selfUpdateEnv } from '@huloglobal/vendure-licence-sdk';
+
+import { QuotationService } from './quotation.service';
+import { QuotationsPlugin } from './plugin';
+import { renderQuotePage } from './templates';
+
+function denyUnlessAdmin(ctx: RequestContext, res: Response, write: boolean): boolean {
+    const needed = write ? [Permission.UpdateSettings] : [Permission.ReadSettings];
+    if (!ctx.userHasPermissions(needed)) { res.status(403).json({ error: 'forbidden' }); return true; }
+    return false;
+}
+
+/** Premium = licensed OR inside the 14-day evaluation. */
+function denyUnlessPremium(res: Response): boolean {
+    if (QuotationsPlugin.hasPremiumAccess()) return false;
+    res.status(402).json({
+        error: 'licence-required',
+        message: 'Sending, chasers and order conversion need a licence (or the 14-day evaluation). Drafting and previewing stay free.',
+        buyUrl: 'https://huloglobal.com/vendure-plugins/quotations/',
+    });
+    return true;
+}
+
+@Controller('quotations')
+export class QuotationController {
+    constructor(private service: QuotationService) {}
+
+    // ── Public: the customer quote page ────────────────────────────────
+    @Get('quote/:token')
+    async publicQuote(@Param('token') token: string, @Res() res: Response) {
+        const q = await this.service.markViewed(String(token || ''));
+        if (!q || q.status === 'draft') return res.status(404).type('html').send(this.notFoundHtml());
+        const cfg = await this.service.getConfig(q.channelId);
+        return res.type('html').send(renderQuotePage(q, cfg));
+    }
+
+    @Post('quote/:token')
+    async publicRespond(@Param('token') token: string, @Body() body: any, @Res() res: Response) {
+        const action = body?.action === 'decline' ? 'decline' : 'accept';
+        const result = await this.service.respond(String(token || ''), action, String(body?.name || ''), String(body?.comment || ''));
+        const q = result.quote || (await this.service.getQuoteByToken(String(token || '')));
+        if (!q) return res.status(404).type('html').send(this.notFoundHtml());
+        const cfg = await this.service.getConfig(q.channelId);
+        return res.type('html').send(renderQuotePage(q, cfg, {
+            message: result.ok
+                ? (action === 'accept' ? 'Thank you — your acceptance has been recorded.' : 'Thanks for letting us know.')
+                : result.reason,
+            done: result.ok,
+        }));
+    }
+
+    private notFoundHtml(): string {
+        return `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<div style="font-family:Arial,sans-serif;max-width:520px;margin:60px auto;padding:24px;text-align:center;color:#0f172a">
+<h1 style="font-size:22px">Quotation not found</h1>
+<p style="color:#475569;line-height:1.6">This quotation link is invalid or has been withdrawn. Reply to the email it arrived in and we'll send a fresh one.</p></div>`;
+    }
+
+    // ── Admin: meta / licence / update ─────────────────────────────────
+    @Get('meta')
+    async meta(@Ctx() ctx: RequestContext, @Res() res: Response) {
+        if (denyUnlessAdmin(ctx, res, false)) return;
+        const updater = QuotationsPlugin.getUpdateChecker();
+        const licence = QuotationsPlugin.getLicenceStatus();
+        return res.json({
+            name: QuotationsPlugin.getPackageName(),
+            version: QuotationsPlugin.getPackageVersion(),
+            update: updater ? updater.getStatus() : null,
+            selfUpdate: selfUpdateEnv(),
+            licensed: !!licence?.valid,
+            licenceMessage: licence?.valid ? '' : (licence?.message || 'No licence key configured'),
+            tier: licence?.valid ? 'paid' : (QuotationsPlugin.getEvalState()?.active ? 'trial' : 'free'),
+            eval: QuotationsPlugin.getEvalState(),
+        });
+    }
+
+    @Get('licence/status')
+    async licenceStatus(@Ctx() ctx: RequestContext, @Res() res: Response) {
+        return this.meta(ctx, res);
+    }
+
+    /** Admin-UI licence activation: verify + persist a key at runtime. */
+    @Post('licence/activate')
+    async licenceActivate(@Ctx() ctx: RequestContext, @Res() res: Response, @Body() body: any) {
+        if (denyUnlessAdmin(ctx, res, true)) return;
+        const key = String(body?.key || '').trim();
+        if (!key) return res.status(400).json({ ok: false, message: 'Paste a licence key first' });
+        const status = QuotationsPlugin.activateRuntimeLicence(key);
+        if (!status.valid) return res.status(400).json({ ok: false, message: status.message });
+        await this.service.storeLicenceKey(key);
+        return res.json({ ok: true, message: status.message });
+    }
+
+    @Post('licence/deactivate')
+    async licenceDeactivate(@Ctx() ctx: RequestContext, @Res() res: Response) {
+        if (denyUnlessAdmin(ctx, res, true)) return;
+        await this.service.clearStoredLicenceKey();
+        QuotationsPlugin.deactivateRuntimeLicence();
+        return res.json({ ok: true });
+    }
+
+    /** One-click in-app update (installs a registry-verified version). */
+    @Post('update/run')
+    async updateRun(@Ctx() ctx: RequestContext, @Res() res: Response, @Body() body: any) {
+        if (denyUnlessAdmin(ctx, res, true)) return;
+        const updater = QuotationsPlugin.getUpdateChecker();
+        const target = String(body?.version || updater?.getStatus()?.latest || '').trim();
+        if (!target) return res.status(400).json({ ok: false, message: 'No target version known yet — the registry check runs daily; try again shortly.' });
+        const result = await performSelfUpdate({ packageName: QuotationsPlugin.getPackageName(), targetVersion: target });
+        return res.status(result.ok ? 200 : 400).json(result);
+    }
+
+    /** Opt-in evaluation reminder lead — forwarded to the licence server. */
+    @Post('eval/remind-me')
+    async evalRemindMe(@Ctx() ctx: RequestContext, @Res() res: Response, @Body() body: any) {
+        if (denyUnlessAdmin(ctx, res, true)) return;
+        const email = String(body?.email || '').trim();
+        const instanceId = QuotationsPlugin.getEvalInstanceId();
+        if (!email || !instanceId) return res.status(400).json({ error: 'bad-request' });
+        try {
+            const base = (process.env.HULO_LICENCE_EVAL_URL || 'https://elite.charity/licence/eval/register').replace(/\/register$/, '');
+            const resp = await fetch(`${base}/lead`, {
+                method: 'POST',
+                headers: { 'content-type': 'application/json' },
+                body: JSON.stringify({ plugin: QuotationsPlugin.getPackageName(), instanceId, email }),
+            });
+            if (!resp.ok) return res.status(502).json({ error: 'upstream', status: resp.status });
+            return res.json({ ok: true });
+        } catch (e: any) {
+            return res.status(502).json({ error: e.message });
+        }
+    }
+
+    // ── Admin: config ──────────────────────────────────────────────────
+    @Get('config')
+    async getConfig(@Ctx() ctx: RequestContext, @Res() res: Response) {
+        if (denyUnlessAdmin(ctx, res, false)) return;
+        return res.json(await this.service.getAllConfigs());
+    }
+
+    @Post('config')
+    async saveConfig(@Ctx() ctx: RequestContext, @Res() res: Response, @Body() body: any) {
+        if (denyUnlessAdmin(ctx, res, true)) return;
+        if (!body?.channelId) return res.status(400).json({ error: 'channelId required' });
+        await this.service.saveConfig(body);
+        return res.json({ ok: true });
+    }
+
+    // ── Admin: quotes ──────────────────────────────────────────────────
+    @Get('quotes')
+    async list(@Ctx() ctx: RequestContext, @Res() res: Response, @Query() query: any) {
+        if (denyUnlessAdmin(ctx, res, false)) return;
+        return res.json(await this.service.listQuotes(
+            query.channelId ? Number(query.channelId) : null,
+            { status: query.status, search: query.q, page: Number(query.page) || 1, perPage: Number(query.perPage) || 25 },
+        ));
+    }
+
+    @Get('quotes/:id')
+    async get(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string) {
+        if (denyUnlessAdmin(ctx, res, false)) return;
+        const q = await this.service.getQuote(Number(id));
+        if (!q) return res.status(404).json({ error: 'not-found' });
+        return res.json({ ...q, publicUrl: this.service.quoteUrl(q.token) });
+    }
+
+    @Post('quotes')
+    async create(@Ctx() ctx: RequestContext, @Res() res: Response, @Body() body: any) {
+        if (denyUnlessAdmin(ctx, res, true)) return;
+        try {
+            const q = await this.service.createQuote(Number(body?.channelId) || 1, body, this.actor(ctx));
+            return res.json(q);
+        } catch (e: any) { return res.status(400).json({ error: e.message }); }
+    }
+
+    @Put('quotes/:id')
+    async update(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string, @Body() body: any) {
+        if (denyUnlessAdmin(ctx, res, true)) return;
+        try { return res.json(await this.service.updateQuote(Number(id), body, this.actor(ctx))); }
+        catch (e: any) { return res.status(400).json({ error: e.message }); }
+    }
+
+    @Delete('quotes/:id')
+    async remove(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string) {
+        if (denyUnlessAdmin(ctx, res, true)) return;
+        try { await this.service.deleteQuote(Number(id)); return res.json({ ok: true }); }
+        catch (e: any) { return res.status(400).json({ error: e.message }); }
+    }
+
+    @Post('quotes/:id/cancel')
+    async cancel(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string) {
+        if (denyUnlessAdmin(ctx, res, true)) return;
+        try { return res.json(await this.service.cancelQuote(Number(id), this.actor(ctx))); }
+        catch (e: any) { return res.status(400).json({ error: e.message }); }
+    }
+
+    @Post('quotes/:id/duplicate')
+    async duplicate(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string, @Body() body: any) {
+        if (denyUnlessAdmin(ctx, res, true)) return;
+        try { return res.json(await this.service.duplicateQuote(Number(id), this.actor(ctx), !!body?.asRevision)); }
+        catch (e: any) { return res.status(400).json({ error: e.message }); }
+    }
+
+    /** Send (or re-send) the quote email. Premium-gated. */
+    @Post('quotes/:id/send')
+    async send(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string) {
+        if (denyUnlessAdmin(ctx, res, true)) return;
+        if (denyUnlessPremium(res)) return;
+        const result = await this.service.sendQuote(Number(id), this.actor(ctx));
+        return res.status(result.ok ? 200 : 400).json(result);
+    }
+
+    /** Convert an accepted quote to a draft order. Premium-gated. */
+    @Post('quotes/:id/convert')
+    async convert(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string) {
+        if (denyUnlessAdmin(ctx, res, true)) return;
+        if (denyUnlessPremium(res)) return;
+        const result = await this.service.convertToDraftOrder(ctx, Number(id), this.actor(ctx));
+        return res.status(result.ok ? 200 : 400).json(result);
+    }
+
+    @Get('stats')
+    async stats(@Ctx() ctx: RequestContext, @Res() res: Response, @Query('channelId') channelId?: string) {
+        if (denyUnlessAdmin(ctx, res, false)) return;
+        return res.json(await this.service.stats(channelId ? Number(channelId) : null));
+    }
+
+    @Get('variants/search')
+    async variants(@Ctx() ctx: RequestContext, @Res() res: Response, @Query('channelId') channelId?: string, @Query('q') q?: string) {
+        if (denyUnlessAdmin(ctx, res, false)) return;
+        return res.json(await this.service.searchVariants(Number(channelId) || 1, String(q || '')));
+    }
+
+    private actor(ctx: RequestContext): string {
+        return String(ctx.activeUserId || 'admin');
+    }
+}
