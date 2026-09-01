@@ -58,6 +58,11 @@ export interface QuoteChannelConfig {
     emailBody: string;
     /** email the staff/notify address when the customer first opens the quote */
     notifyOnView: boolean;
+    /** channel branding shown in email + quote-page footers */
+    websiteUrl: string;
+    phone: string;
+    addressText: string;
+    footerNote: string;
 }
 export declare const DEFAULT_CONFIG: Omit<QuoteChannelConfig, 'channelId' | 'channelCode'>;
 export interface QuotationsPluginOptions {

@@ -70,6 +70,11 @@ export interface QuoteChannelConfig {
     emailBody: string;
     /** email the staff/notify address when the customer first opens the quote */
     notifyOnView: boolean;
+    /** channel branding shown in email + quote-page footers */
+    websiteUrl: string;
+    phone: string;
+    addressText: string;
+    footerNote: string;
 }
 
 export const DEFAULT_CONFIG: Omit<QuoteChannelConfig, 'channelId' | 'channelCode'> = {
@@ -95,6 +100,10 @@ export const DEFAULT_CONFIG: Omit<QuoteChannelConfig, 'channelId' | 'channelCode
         'The quotation is valid until {{validUntil}}. If anything needs adjusting, just reply to this email.\n\n' +
         'Best regards,\n{{staffName}}\n{{businessName}}',
     notifyOnView: false,
+    websiteUrl: '',
+    phone: '',
+    addressText: '',
+    footerNote: '',
 };
 
 export interface QuotationsPluginOptions {

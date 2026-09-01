@@ -141,6 +141,10 @@ let QuotationService = class QuotationService {
         await this.db.query(`ALTER TABLE quotation ADD COLUMN IF NOT EXISTS preparedByName VARCHAR(190) NOT NULL DEFAULT ''`);
         await this.db.query(`ALTER TABLE quotation ADD COLUMN IF NOT EXISTS preparedByEmail VARCHAR(190) NOT NULL DEFAULT ''`);
         await this.db.query(`ALTER TABLE quotation_config ADD COLUMN IF NOT EXISTS notifyOnView TINYINT NOT NULL DEFAULT 0`);
+        await this.db.query(`ALTER TABLE quotation_config ADD COLUMN IF NOT EXISTS websiteUrl VARCHAR(300) NOT NULL DEFAULT ''`);
+        await this.db.query(`ALTER TABLE quotation_config ADD COLUMN IF NOT EXISTS phone VARCHAR(64) NOT NULL DEFAULT ''`);
+        await this.db.query(`ALTER TABLE quotation_config ADD COLUMN IF NOT EXISTS addressText VARCHAR(500) NOT NULL DEFAULT ''`);
+        await this.db.query(`ALTER TABLE quotation_config ADD COLUMN IF NOT EXISTS footerNote VARCHAR(500) NOT NULL DEFAULT ''`);
         await this.db.query(`
             CREATE TABLE IF NOT EXISTS quotation_line (
                 id INT AUTO_INCREMENT PRIMARY KEY,
@@ -168,7 +172,7 @@ let QuotationService = class QuotationService {
     }
     // ── Config ──────────────────────────────────────────────────────────
     rowToConfig(row, code) {
-        var _a, _b, _c, _d, _e, _f, _g, _h, _j, _k, _l, _o, _p, _q, _r;
+        var _a, _b, _c, _d, _e, _f, _g, _h, _j, _k, _l, _o, _p, _q, _r, _s, _t, _u, _v;
         return {
             channelId: row.channelId,
             channelCode: code,
@@ -189,6 +193,10 @@ let QuotationService = class QuotationService {
             emailSubject: row.emailSubject || types_1.DEFAULT_CONFIG.emailSubject,
             emailBody: row.emailBody || types_1.DEFAULT_CONFIG.emailBody,
             notifyOnView: !!Number((_r = row.notifyOnView) !== null && _r !== void 0 ? _r : 0),
+            websiteUrl: (_s = row.websiteUrl) !== null && _s !== void 0 ? _s : '',
+            phone: (_t = row.phone) !== null && _t !== void 0 ? _t : '',
+            addressText: (_u = row.addressText) !== null && _u !== void 0 ? _u : '',
+            footerNote: (_v = row.footerNote) !== null && _v !== void 0 ? _v : '',
         };
     }
     async getConfig(channelId) {
@@ -207,18 +215,21 @@ let QuotationService = class QuotationService {
     async saveConfig(c) {
         await this.db.query(`INSERT INTO quotation_config (channelId, numberPrefix, nextNumber, defaultValidityDays, defaultVatRate, defaultTerms,
                 businessName, replyTo, notifyEmail, currency, logoUrl, accentColor, chaserEnabled, chaserAfterDays,
-                expiryReminderDays, emailSubject, emailBody, notifyOnView)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                expiryReminderDays, emailSubject, emailBody, notifyOnView, websiteUrl, phone, addressText, footerNote)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON DUPLICATE KEY UPDATE numberPrefix=VALUES(numberPrefix), defaultValidityDays=VALUES(defaultValidityDays),
                 defaultVatRate=VALUES(defaultVatRate), defaultTerms=VALUES(defaultTerms), businessName=VALUES(businessName),
                 replyTo=VALUES(replyTo), notifyEmail=VALUES(notifyEmail), currency=VALUES(currency), logoUrl=VALUES(logoUrl),
                 accentColor=VALUES(accentColor), chaserEnabled=VALUES(chaserEnabled), chaserAfterDays=VALUES(chaserAfterDays),
                 expiryReminderDays=VALUES(expiryReminderDays), emailSubject=VALUES(emailSubject), emailBody=VALUES(emailBody),
-                notifyOnView=VALUES(notifyOnView)`, [c.channelId, c.numberPrefix || 'Q-', Math.max(1, Number(c.nextNumber) || 1),
+                notifyOnView=VALUES(notifyOnView), websiteUrl=VALUES(websiteUrl), phone=VALUES(phone),
+                addressText=VALUES(addressText), footerNote=VALUES(footerNote)`, [c.channelId, c.numberPrefix || 'Q-', Math.max(1, Number(c.nextNumber) || 1),
             Math.max(1, Number(c.defaultValidityDays) || 30), Number(c.defaultVatRate) || 0, c.defaultTerms || '',
             c.businessName || '', c.replyTo || '', c.notifyEmail || '', (c.currency || 'GBP').toUpperCase().slice(0, 3),
             c.logoUrl || '', c.accentColor || '#1d4ed8', c.chaserEnabled ? 1 : 0, Math.max(1, Number(c.chaserAfterDays) || 3),
-            Math.max(0, Number(c.expiryReminderDays) || 0), c.emailSubject || '', c.emailBody || '', c.notifyOnView ? 1 : 0], { conflictColumns: ['channelId'] });
+            Math.max(0, Number(c.expiryReminderDays) || 0), c.emailSubject || '', c.emailBody || '', c.notifyOnView ? 1 : 0,
+            String(c.websiteUrl || '').slice(0, 300), String(c.phone || '').slice(0, 64),
+            String(c.addressText || '').slice(0, 500), String(c.footerNote || '').slice(0, 500)], { conflictColumns: ['channelId'] });
     }
     // ── Reference numbering ─────────────────────────────────────────────
     /** Atomically claims the next quote number for a channel. */

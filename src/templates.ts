@@ -35,6 +35,12 @@ export function renderQuoteEmailHtml(body: string, q: any, cfg: QuoteChannelConf
     </td></tr></table>
     <p style="font-size:12px;color:#6b7280;margin:18px 0 0">Total: <strong>${esc(formatMoney(q.totalPence, q.currency))}</strong> inc. VAT · valid until ${esc(fmtDate(q.validUntil))}</p>
   </div>
+  <div style="border-top:1px solid #e5e7eb;background:#f8fafc;padding:16px 28px;font-size:11.5px;color:#94a3b8;line-height:1.7">
+    <strong style="color:#64748b">${esc(cfg.businessName || '')}</strong>
+    ${cfg.addressText ? `<br>${esc(cfg.addressText).replace(/\n/g, ', ')}` : ''}
+    ${cfg.phone || cfg.websiteUrl ? `<br>${[cfg.phone ? esc(cfg.phone) : '', cfg.websiteUrl ? `<a href="${esc(cfg.websiteUrl)}" style="color:#64748b">${esc(cfg.websiteUrl.replace(/^https?:\/\//, ''))}</a>` : ''].filter(Boolean).join(' · ')}` : ''}
+    ${cfg.footerNote ? `<br>${esc(cfg.footerNote)}` : ''}
+  </div>
 </div>
 </body></html>`;
 }
@@ -160,7 +166,11 @@ export function renderQuotePage(q: any, cfg: QuoteChannelConfig, opts: { message
       </div>` : ''}
     </div>
   </div>
-  <p style="text-align:center;font-size:12px;color:#9ca3af;margin:18px 0">Questions? Just reply to the email this quotation arrived in.</p>
+  <p style="text-align:center;font-size:12px;color:#9ca3af;margin:18px 0">
+    Questions? Just reply to the email this quotation arrived in.
+    ${cfg.businessName ? `<br>${esc(cfg.businessName)}${cfg.addressText ? ' · ' + esc(cfg.addressText).replace(/\n/g, ', ') : ''}` : ''}
+    ${cfg.phone || cfg.websiteUrl ? `<br>${[cfg.phone ? esc(cfg.phone) : '', cfg.websiteUrl ? `<a href="${esc(cfg.websiteUrl)}" style="color:#9ca3af">${esc(cfg.websiteUrl.replace(/^https?:\/\//, ''))}</a>` : ''].filter(Boolean).join(' · ')}` : ''}
+  </p>
 </div>
 </body>
 </html>`;

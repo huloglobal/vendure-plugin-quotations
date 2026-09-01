@@ -22,5 +22,9 @@ exports.DEFAULT_CONFIG = {
         'The quotation is valid until {{validUntil}}. If anything needs adjusting, just reply to this email.\n\n' +
         'Best regards,\n{{staffName}}\n{{businessName}}',
     notifyOnView: false,
+    websiteUrl: '',
+    phone: '',
+    addressText: '',
+    footerNote: '',
 };
 //# sourceMappingURL=types.js.map

@@ -5,6 +5,21 @@ documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) and this project
 adheres to [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] — 2026-09-01
+
+### Added
+- **Channel-branded emails, properly.** New per-channel branding fields —
+  website, phone, business address and a footer note (company/VAT
+  number) — rendered as a professional footer on both the quote email
+  and the customer quote page, alongside the existing logo, accent
+  colour and business name. Every channel sends fully in its own brand.
+- **Dropdowns everywhere sensible.** VAT rate (UK standard/reduced/
+  zero + custom), validity (7/14/30/60/90 days + custom) and currency
+  are now dropdowns in the editor; settings gained preset dropdowns for
+  default VAT/validity, chaser and expiry-reminder cadence, a currency
+  select, accent-colour swatches, and an "Insert variable…" picker for
+  the email template.
+
 ## [0.3.0] — 2026-09-01
 
 ### Changed

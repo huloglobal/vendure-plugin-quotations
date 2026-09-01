@@ -282,8 +282,24 @@ interface QuoteLine {
                                         [ngModel]="editing.discountType==='fixed' ? editing.discountValue / 100 : editing.discountValue"
                                         (ngModelChange)="editing.discountValue = editing.discountType==='fixed' ? toPence($event) : $event">
                                 </div></div>
-                            <div class="form-row"><label>VAT rate %</label><input class="form-input num-in" type="number" min="0" max="100" [(ngModel)]="editing.vatRate"></div>
-                            <div class="form-row"><label>Valid for (days)</label><input class="form-input num-in" type="number" min="1" [(ngModel)]="editing.validityDays"></div>
+                            <div class="form-row"><label>VAT rate</label>
+                                <div class="picker">
+                                    <select class="form-select" [ngModel]="vatChoice(editing.vatRate)" (ngModelChange)="setVat($event)">
+                                        <option *ngFor="let v of vatOptions" [ngValue]="v.value">{{ v.label }}</option>
+                                    </select>
+                                    <input *ngIf="vatCustom" class="form-input num-in" type="number" min="0" max="100" [(ngModel)]="editing.vatRate">
+                                </div></div>
+                            <div class="form-row"><label>Valid for</label>
+                                <div class="picker">
+                                    <select class="form-select" [ngModel]="daysChoice(editing.validityDays)" (ngModelChange)="setValidity($event)">
+                                        <option *ngFor="let d of validityOptions" [ngValue]="d.value">{{ d.label }}</option>
+                                    </select>
+                                    <input *ngIf="validityCustom" class="form-input num-in" type="number" min="1" [(ngModel)]="editing.validityDays">
+                                </div></div>
+                            <div class="form-row"><label>Currency</label>
+                                <select class="form-select" [(ngModel)]="editing.currency">
+                                    <option *ngFor="let c of currencyOptions" [value]="c">{{ c }}</option>
+                                </select></div>
                             <div class="form-row wide"><label>Note to the customer <small>(optional — shown on the quote)</small></label><textarea class="form-input" rows="2" [(ngModel)]="editing.notes"></textarea></div>
                             <div class="form-row wide"><label>Terms</label><textarea class="form-input" rows="3" [(ngModel)]="editing.terms"></textarea></div>
                             <div class="form-row wide"><label>Internal notes <small>(your team only — never shown to the customer)</small></label><textarea class="form-input" rows="2" [(ngModel)]="editing.internalNotes"></textarea></div>
@@ -343,14 +359,31 @@ interface QuoteLine {
                         <div class="form-row"><label>Reply-to email</label><input class="form-input" [(ngModel)]="cfg.replyTo" placeholder="sales@company.com"></div>
                         <div class="form-row"><label>Notify on accept/decline</label><input class="form-input" [(ngModel)]="cfg.notifyEmail" placeholder="sales@company.com"></div>
                         <div class="form-row"><label>Logo URL</label><input class="form-input" [(ngModel)]="cfg.logoUrl" placeholder="https://…/logo.png"></div>
-                        <div class="form-row"><label>Accent colour</label><input class="form-input" [(ngModel)]="cfg.accentColor" placeholder="#1d4ed8"></div>
-                        <div class="form-row"><label>Currency</label><input class="form-input" [(ngModel)]="cfg.currency" placeholder="GBP"></div>
+                        <div class="form-row"><label>Accent colour</label>
+                            <div class="picker">
+                                <button *ngFor="let a of accentSwatches" class="swatch" [style.background]="a" [class.on]="cfg.accentColor === a" (click)="cfg.accentColor = a" [attr.aria-label]="'Accent ' + a"></button>
+                                <input class="form-input" style="max-width:110px" [(ngModel)]="cfg.accentColor" placeholder="#1d4ed8">
+                            </div></div>
+                        <div class="form-row"><label>Currency</label>
+                            <select class="form-select" [(ngModel)]="cfg.currency">
+                                <option *ngFor="let c of currencyOptions" [value]="c">{{ c }}</option>
+                            </select></div>
+                        <div class="form-row"><label>Website</label><input class="form-input" [(ngModel)]="cfg.websiteUrl" placeholder="https://your-shop.com"></div>
+                        <div class="form-row"><label>Phone</label><input class="form-input" [(ngModel)]="cfg.phone" placeholder="+44 …"></div>
+                        <div class="form-row wide"><label>Business address <small>(shown in email + quote footers)</small></label><input class="form-input" [(ngModel)]="cfg.addressText"></div>
+                        <div class="form-row wide"><label>Footer note <small>(e.g. company number, VAT number)</small></label><input class="form-input" [(ngModel)]="cfg.footerNote"></div>
                     </div>
                     <h3 class="step-title" style="margin-top:14px">Defaults &amp; numbering</h3>
                     <div class="form-grid">
                         <div class="form-row"><label>Reference prefix</label><input class="form-input" [(ngModel)]="cfg.numberPrefix" placeholder="Q-"></div>
-                        <div class="form-row"><label>Default validity (days)</label><input class="form-input num-in" type="number" min="1" [(ngModel)]="cfg.defaultValidityDays"></div>
-                        <div class="form-row"><label>Default VAT rate %</label><input class="form-input num-in" type="number" min="0" [(ngModel)]="cfg.defaultVatRate"></div>
+                        <div class="form-row"><label>Default validity</label>
+                            <select class="form-select" [(ngModel)]="cfg.defaultValidityDays">
+                                <option *ngFor="let d of validityPresets" [ngValue]="d">{{ d }} days</option>
+                            </select></div>
+                        <div class="form-row"><label>Default VAT rate</label>
+                            <select class="form-select" [(ngModel)]="cfg.defaultVatRate">
+                                <option *ngFor="let v of vatPresets" [ngValue]="v">{{ v }}%</option>
+                            </select></div>
                         <div class="form-row wide"><label>Default terms</label><textarea class="form-input" rows="3" [(ngModel)]="cfg.defaultTerms"></textarea></div>
                     </div>
                     <h3 class="step-title" style="margin-top:14px">Follow-ups</h3>
@@ -360,8 +393,15 @@ interface QuoteLine {
                                 <button class="gb-switch" role="switch" [attr.aria-checked]="cfg.chaserEnabled" [class.on]="cfg.chaserEnabled" (click)="cfg.chaserEnabled = !cfg.chaserEnabled"><span class="gb-switch-knob"></span></button>
                                 <span class="gb-switch-label">{{ cfg.chaserEnabled ? 'One reminder if unopened' : 'Off' }}</span>
                             </span></div>
-                        <div class="form-row"><label>Chase after (days)</label><input class="form-input num-in" type="number" min="1" [(ngModel)]="cfg.chaserAfterDays" [disabled]="!cfg.chaserEnabled"></div>
-                        <div class="form-row"><label>Expiry reminder (days before, 0 = off)</label><input class="form-input num-in" type="number" min="0" [(ngModel)]="cfg.expiryReminderDays"></div>
+                        <div class="form-row"><label>Chase after</label>
+                            <select class="form-select" [(ngModel)]="cfg.chaserAfterDays" [disabled]="!cfg.chaserEnabled">
+                                <option *ngFor="let d of [1,2,3,4,5,7,10,14]" [ngValue]="d">{{ d }} day{{ d === 1 ? '' : 's' }}</option>
+                            </select></div>
+                        <div class="form-row"><label>Expiry reminder</label>
+                            <select class="form-select" [(ngModel)]="cfg.expiryReminderDays">
+                                <option [ngValue]="0">Off</option>
+                                <option *ngFor="let d of [1,2,3,5,7]" [ngValue]="d">{{ d }} day{{ d === 1 ? '' : 's' }} before</option>
+                            </select></div>
                         <div class="form-row"><label>Email me when a quote is first opened</label>
                             <span class="gb-switch-group">
                                 <button class="gb-switch" role="switch" [attr.aria-checked]="cfg.notifyOnView" [class.on]="cfg.notifyOnView" (click)="cfg.notifyOnView = !cfg.notifyOnView"><span class="gb-switch-knob"></span></button>
@@ -371,7 +411,12 @@ interface QuoteLine {
                     <h3 class="step-title" style="margin-top:14px">Quote email</h3>
                     <div class="form-grid">
                         <div class="form-row wide"><label>Subject</label><input class="form-input" [(ngModel)]="cfg.emailSubject"></div>
-                        <div class="form-row wide"><label>Body</label><textarea class="form-input" rows="7" [(ngModel)]="cfg.emailBody"></textarea>
+                        <div class="form-row wide"><label>Body
+                            <select class="form-select" style="margin-left:10px;max-width:220px" [ngModel]="''" (ngModelChange)="insertVar($event)">
+                                <option value="" disabled selected>Insert variable…</option>
+                                <option *ngFor="let v of templateVars" [value]="v">{{ v }}</option>
+                            </select></label>
+                            <textarea class="form-input" rows="7" [(ngModel)]="cfg.emailBody"></textarea>
                             <div class="hint" style="margin-top:4px">Variables: {{ '{' }}{{ '{' }}reference{{ '}' }}{{ '}' }}, {{ '{' }}{{ '{' }}customerName{{ '}' }}{{ '}' }}, {{ '{' }}{{ '{' }}businessName{{ '}' }}{{ '}' }}, {{ '{' }}{{ '{' }}total{{ '}' }}{{ '}' }}, {{ '{' }}{{ '{' }}validUntil{{ '}' }}{{ '}' }}, {{ '{' }}{{ '{' }}quoteUrl{{ '}' }}{{ '}' }}</div></div>
                     </div>
                     <div class="picker" style="margin-top:14px">
@@ -532,6 +577,8 @@ interface QuoteLine {
     .wiz-footer { display: flex; align-items: center; gap: 10px; margin-top: 18px; padding-top: 14px; border-top: 1px solid var(--color-component-border-100, #f1f5f9); }
     .review-card { border: 1px solid var(--color-component-border-200, #e2e8f0); border-radius: 12px; padding: 16px 18px; }
     .review-head { display: flex; justify-content: space-between; gap: 16px; margin-bottom: 10px; }
+    .swatch { width: 26px; height: 26px; border-radius: 8px; border: 2px solid transparent; cursor: pointer; padding: 0; }
+    .swatch.on { border-color: var(--color-primary-500, #1d4ed8); box-shadow: 0 0 0 2px rgba(29,78,216,.25); }
     `],
 })
 export class QuotationsComponent implements OnInit {
@@ -555,6 +602,38 @@ export class QuotationsComponent implements OnInit {
     editing: any = this.blankQuote();
     step = 1;
     wizSteps = ['Customer', 'Items', 'Pricing', 'Review & send'];
+    vatOptions = [
+        { value: 20, label: '20% — UK standard' },
+        { value: 5, label: '5% — UK reduced' },
+        { value: 0, label: '0% — zero-rated / export' },
+        { value: -1, label: 'Custom…' },
+    ];
+    vatPresets = [0, 5, 20];
+    validityOptions = [
+        { value: 7, label: '7 days' }, { value: 14, label: '14 days' }, { value: 30, label: '30 days' },
+        { value: 60, label: '60 days' }, { value: 90, label: '90 days' }, { value: -1, label: 'Custom…' },
+    ];
+    validityPresets = [7, 14, 30, 60, 90];
+    currencyOptions = ['GBP', 'USD', 'EUR', 'AUD', 'CAD'];
+    accentSwatches = ['#1d4ed8', '#0f766e', '#b45309', '#be123c', '#6d28d9', '#0f1419'];
+    templateVars = ['{{customerName}}', '{{reference}}', '{{total}}', '{{validUntil}}', '{{quoteUrl}}', '{{staffName}}', '{{businessName}}'];
+    vatCustom = false;
+    validityCustom = false;
+
+    vatChoice(v: number) { return this.vatCustom ? -1 : (this.vatPresets.includes(Number(v)) ? Number(v) : -1); }
+    setVat(v: number) {
+        if (v === -1) { this.vatCustom = true; return; }
+        this.vatCustom = false; this.editing.vatRate = v;
+    }
+    daysChoice(v: number) { return this.validityCustom ? -1 : (this.validityPresets.includes(Number(v)) ? Number(v) : -1); }
+    setValidity(v: number) {
+        if (v === -1) { this.validityCustom = true; return; }
+        this.validityCustom = false; this.editing.validityDays = v;
+    }
+    insertVar(v: string) {
+        if (!v || !this.cfg) return;
+        this.cfg.emailBody = (this.cfg.emailBody || '') + (this.cfg.emailBody?.endsWith(' ') ? '' : ' ') + v;
+    }
     variantSearch = '';
     variantResults: any[] = [];
     customerSearch = '';
@@ -689,7 +768,8 @@ export class QuotationsComponent implements OnInit {
         return {
             channelId: 1, customerName: '', customerEmail: '', customerCompany: '', customerPhone: '',
             notes: '', internalNotes: '', terms: '', vatRate: 20, discountType: 'none', discountValue: 0,
-            validityDays: 30, preparedByName: this.me?.name || '', preparedByEmail: this.me?.email || '',
+            validityDays: 30, currency: this.cfg?.currency || 'GBP',
+            preparedByName: this.me?.name || '', preparedByEmail: this.me?.email || '',
             lines: [] as QuoteLine[],
         };
     }
@@ -713,6 +793,8 @@ export class QuotationsComponent implements OnInit {
 
     newQuote() {
         this.step = 1;
+        this.vatCustom = false;
+        this.validityCustom = false;
         this.editing = this.blankQuote();
         const c = this.cfg || this.configs[0];
         if (c) {
@@ -731,7 +813,8 @@ export class QuotationsComponent implements OnInit {
             customerCompany: q.customerCompany, customerPhone: q.customerPhone,
             notes: q.notes || '', internalNotes: q.internalNotes || '', terms: q.terms || '',
             vatRate: Number(q.vatRate), discountType: q.discountType, discountValue: Number(q.discountValue),
-            validityDays: 30, preparedByName: q.preparedByName || this.me?.name || '', preparedByEmail: q.preparedByEmail || this.me?.email || '',
+            validityDays: 30, currency: q.currency || 'GBP',
+            preparedByName: q.preparedByName || this.me?.name || '', preparedByEmail: q.preparedByEmail || this.me?.email || '',
             lines: (q.lines || []).map((l: any) => ({
                 productVariantId: l.productVariantId, sku: l.sku, description: l.description,
                 quantity: l.quantity, unitPricePence: l.unitPricePence, lineDiscountPercent: Number(l.lineDiscountPercent),
