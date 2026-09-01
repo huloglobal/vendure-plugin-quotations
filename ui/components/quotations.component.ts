@@ -195,91 +195,133 @@ interface QuoteLine {
             </vdr-page-block>
         </ng-container>
 
-        <!-- EDITOR -->
+        <!-- EDITOR (step-by-step wizard) -->
         <ng-container *ngIf="!loading && tab==='editor'">
             <vdr-page-block>
                 <div class="card"><div class="card-block">
-                    <h3 class="step-title">{{ editing.id ? 'Edit ' + editing.reference : 'New quote' }}</h3>
-                    <div class="form-grid">
-                        <div class="form-row" *ngIf="configs.length > 1"><label>Channel</label>
-                            <select class="form-select" [(ngModel)]="editing.channelId" [disabled]="!!editing.id">
-                                <option *ngFor="let c of configs" [ngValue]="c.channelId">{{ c.channelCode }}</option>
-                            </select></div>
-                        <div class="form-row wide" style="position:relative"><label>Find existing customer</label>
-                            <input class="form-input" placeholder="Search customers by name or email — or fill the fields below manually" [(ngModel)]="customerSearch" (ngModelChange)="searchCustomers()">
-                            <div class="dropdown" *ngIf="customerResults.length">
-                                <div class="dropdown-item" *ngFor="let c of customerResults" (click)="pickCustomer(c)">
-                                    {{ c.firstName }} {{ c.lastName }} <span class="hint">{{ c.emailAddress }}<span *ngIf="c.company"> · {{ c.company }}</span></span>
-                                </div>
-                            </div></div>
-                        <div class="form-row"><label>Customer name *</label><input class="form-input" [(ngModel)]="editing.customerName" placeholder="Jane Smith"></div>
-                        <div class="form-row"><label>Customer email *</label><input class="form-input" [(ngModel)]="editing.customerEmail" placeholder="jane@company.com"></div>
-                        <div class="form-row"><label>Company</label><input class="form-input" [(ngModel)]="editing.customerCompany"></div>
-                        <div class="form-row"><label>Phone</label><input class="form-input" [(ngModel)]="editing.customerPhone"></div>
-                        <div class="form-row" style="position:relative"><label>Send as (member of staff)</label>
-                            <input class="form-input" [(ngModel)]="staffSearch" (ngModelChange)="searchStaff()" [placeholder]="editing.preparedByName || 'Search staff…'">
-                            <div class="dropdown" *ngIf="staffResults.length">
-                                <div class="dropdown-item" *ngFor="let st of staffResults" (click)="pickStaff(st)">
-                                    {{ st.firstName }} {{ st.lastName }} <span class="hint">{{ st.emailAddress }}</span>
-                                </div>
-                            </div>
-                            <div class="hint" style="margin-top:4px" *ngIf="editing.preparedByName">Sending as <strong>{{ editing.preparedByName }}</strong> ({{ editing.preparedByEmail }}) — their name fronts the email and replies go to them.</div></div>
-                    </div>
-
-                    <h4 class="step-title" style="margin-top:14px">Lines</h4>
-                    <div class="picker" style="position:relative">
-                        <input class="form-input" style="min-width:320px" placeholder="Search catalogue by name or SKU…" [(ngModel)]="variantSearch" (ngModelChange)="searchVariants()">
-                        <button class="gbtn gbtn-outline gbtn-sm" (click)="addCustomLine()">+ Custom line</button>
-                        <div class="dropdown" *ngIf="variantResults.length">
-                            <div class="dropdown-item" *ngFor="let v of variantResults" (click)="addVariantLine(v)">
-                                {{ v.name }} <span class="hint">{{ v.sku }} · {{ money(v.pricePence) }}</span>
-                            </div>
+                    <div class="wiz-head">
+                        <h3 class="step-title" style="margin:0">{{ editing.id ? 'Edit ' + editing.reference : 'New quote' }}</h3>
+                        <div class="wiz-steps" role="tablist">
+                            <button *ngFor="let st of wizSteps; let i = index" class="wiz-step" role="tab"
+                                [class.active]="step === i + 1" [class.done]="step > i + 1" [class.locked]="!canJump(i + 1)"
+                                (click)="goStep(i + 1)">
+                                <span class="wiz-dot">{{ step > i + 1 ? '✓' : i + 1 }}</span>{{ st }}
+                            </button>
                         </div>
                     </div>
-                    <table class="table" *ngIf="editing.lines.length">
-                        <thead><tr><th style="min-width:260px">Description</th><th>Qty</th><th>Unit £ (ex VAT)</th><th>Disc %</th><th class="num">Total</th><th></th></tr></thead>
-                        <tbody>
-                            <tr *ngFor="let l of editing.lines; let i = index">
-                                <td><input class="form-input" [(ngModel)]="l.description"><div class="hint" *ngIf="l.sku">{{ l.sku }}</div></td>
-                                <td><input class="form-input num-in" type="number" min="1" [(ngModel)]="l.quantity"></td>
-                                <td><input class="form-input num-in" type="number" min="0" step="0.01" [ngModel]="l.unitPricePence / 100" (ngModelChange)="l.unitPricePence = toPence($event)"></td>
-                                <td><input class="form-input num-in" type="number" min="0" max="100" [(ngModel)]="l.lineDiscountPercent"></td>
-                                <td class="num">{{ money(lineTotal(l)) }}</td>
-                                <td><button class="gbtn gbtn-outline gbtn-sm" (click)="editing.lines.splice(i, 1)">✕</button></td>
-                            </tr>
-                        </tbody>
-                    </table>
-                    <p class="hint" *ngIf="!editing.lines.length">Search the catalogue above, or add a custom line.</p>
 
-                    <div class="form-grid" style="margin-top:12px">
-                        <div class="form-row"><label>Quote discount</label>
-                            <div class="picker">
-                                <select class="form-select" [(ngModel)]="editing.discountType">
-                                    <option value="none">None</option><option value="percent">Percent</option><option value="fixed">Fixed £</option>
-                                </select>
-                                <input class="form-input num-in" type="number" min="0" [disabled]="editing.discountType==='none'"
-                                    [ngModel]="editing.discountType==='fixed' ? editing.discountValue / 100 : editing.discountValue"
-                                    (ngModelChange)="editing.discountValue = editing.discountType==='fixed' ? toPence($event) : $event">
-                            </div></div>
-                        <div class="form-row"><label>VAT rate %</label><input class="form-input num-in" type="number" min="0" max="100" [(ngModel)]="editing.vatRate"></div>
-                        <div class="form-row"><label>Valid for (days)</label><input class="form-input num-in" type="number" min="1" [(ngModel)]="editing.validityDays"></div>
-                    </div>
-                    <div class="totals-preview">
-                        <span>Subtotal {{ money(preview().subTotalPence) }}</span>
-                        <span *ngIf="preview().discountPence">− {{ money(preview().discountPence) }}</span>
-                        <span>VAT {{ money(preview().vatPence) }}</span>
-                        <strong>Total {{ money(preview().totalPence) }}</strong>
+                    <!-- STEP 1 · Who is it for? -->
+                    <div *ngIf="step === 1">
+                        <p class="hint">Who is this quote for — and who is it from? Search your customers, or just type the details.</p>
+                        <div class="form-grid">
+                            <div class="form-row wide" style="position:relative"><label>Find an existing customer</label>
+                                <input class="form-input" placeholder="Start typing a name or email…" [(ngModel)]="customerSearch" (ngModelChange)="searchCustomers()">
+                                <div class="dropdown" *ngIf="customerResults.length">
+                                    <div class="dropdown-item" *ngFor="let c of customerResults" (click)="pickCustomer(c)">
+                                        {{ c.firstName }} {{ c.lastName }} <span class="hint">{{ c.emailAddress }}<span *ngIf="c.company"> · {{ c.company }}</span></span>
+                                    </div>
+                                </div></div>
+                            <div class="form-row"><label>Customer name *</label><input class="form-input" [(ngModel)]="editing.customerName" placeholder="Jane Smith"></div>
+                            <div class="form-row"><label>Customer email *</label><input class="form-input" [(ngModel)]="editing.customerEmail" placeholder="jane@company.com"></div>
+                            <div class="form-row"><label>Company <small>(optional)</small></label><input class="form-input" [(ngModel)]="editing.customerCompany"></div>
+                            <div class="form-row"><label>Phone <small>(optional)</small></label><input class="form-input" [(ngModel)]="editing.customerPhone"></div>
+                            <div class="form-row" *ngIf="configs.length > 1"><label>Sales channel</label>
+                                <select class="form-select" [(ngModel)]="editing.channelId" [disabled]="!!editing.id">
+                                    <option *ngFor="let c of configs" [ngValue]="c.channelId">{{ c.channelCode }}</option>
+                                </select></div>
+                            <div class="form-row" style="position:relative"><label>Send as</label>
+                                <input class="form-input" [(ngModel)]="staffSearch" (ngModelChange)="searchStaff()" [placeholder]="editing.preparedByName || 'Search staff…'">
+                                <div class="dropdown" *ngIf="staffResults.length">
+                                    <div class="dropdown-item" *ngFor="let st of staffResults" (click)="pickStaff(st)">
+                                        {{ st.firstName }} {{ st.lastName }} <span class="hint">{{ st.emailAddress }}</span>
+                                    </div>
+                                </div>
+                                <div class="hint" style="margin-top:4px" *ngIf="editing.preparedByName">From <strong>{{ editing.preparedByName }}</strong> — replies go to {{ editing.preparedByEmail }}</div></div>
+                        </div>
                     </div>
 
-                    <div class="form-grid" style="margin-top:12px">
-                        <div class="form-row wide"><label>Notes (customer-visible)</label><textarea class="form-input" rows="2" [(ngModel)]="editing.notes"></textarea></div>
-                        <div class="form-row wide"><label>Terms</label><textarea class="form-input" rows="3" [(ngModel)]="editing.terms"></textarea></div>
-                        <div class="form-row wide"><label>Internal notes (never shown to the customer)</label><textarea class="form-input" rows="2" [(ngModel)]="editing.internalNotes"></textarea></div>
+                    <!-- STEP 2 · What are you quoting? -->
+                    <div *ngIf="step === 2">
+                        <p class="hint">Search your catalogue — the current price fills in automatically — or add a custom line for services and one-offs.</p>
+                        <div class="picker" style="position:relative">
+                            <input class="form-input" style="min-width:320px" placeholder="Search products by name or SKU…" [(ngModel)]="variantSearch" (ngModelChange)="searchVariants()">
+                            <button class="gbtn gbtn-outline gbtn-sm" (click)="addCustomLine()">+ Custom line</button>
+                            <div class="dropdown" *ngIf="variantResults.length">
+                                <div class="dropdown-item" *ngFor="let v of variantResults" (click)="addVariantLine(v)">
+                                    {{ v.name }} <span class="hint">{{ v.sku }} · {{ money(v.pricePence) }}</span>
+                                </div>
+                            </div>
+                        </div>
+                        <table class="table" *ngIf="editing.lines.length">
+                            <thead><tr><th style="min-width:260px">Description</th><th>Qty</th><th>Unit £ (ex VAT)</th><th>Disc %</th><th class="num">Total</th><th></th></tr></thead>
+                            <tbody>
+                                <tr *ngFor="let l of editing.lines; let i = index">
+                                    <td><input class="form-input" [(ngModel)]="l.description"><div class="hint" *ngIf="l.sku">{{ l.sku }}</div></td>
+                                    <td><input class="form-input num-in" type="number" min="1" [(ngModel)]="l.quantity"></td>
+                                    <td><input class="form-input num-in" type="number" min="0" step="0.01" [ngModel]="l.unitPricePence / 100" (ngModelChange)="l.unitPricePence = toPence($event)"></td>
+                                    <td><input class="form-input num-in" type="number" min="0" max="100" [(ngModel)]="l.lineDiscountPercent"></td>
+                                    <td class="num">{{ money(lineTotal(l)) }}</td>
+                                    <td><button class="gbtn gbtn-outline gbtn-sm" (click)="editing.lines.splice(i, 1)">✕</button></td>
+                                </tr>
+                            </tbody>
+                        </table>
+                        <p class="hint" *ngIf="!editing.lines.length">Nothing added yet — search above or add a custom line.</p>
+                        <div class="totals-preview" *ngIf="editing.lines.length"><strong>Items total {{ money(preview().subTotalPence) }}</strong></div>
                     </div>
-                    <div class="picker" style="margin-top:14px">
-                        <button class="gbtn gbtn-primary" (click)="save(false)" [disabled]="busy || !valid()">{{ busy ? 'Saving…' : 'Save draft' }}</button>
-                        <button class="gbtn gbtn-primary" (click)="save(true)" [disabled]="busy || !valid()">Save &amp; send</button>
+
+                    <!-- STEP 3 · Pricing & terms -->
+                    <div *ngIf="step === 3">
+                        <p class="hint">Fine-tune the deal. The defaults come from your channel settings — most quotes need no changes here.</p>
+                        <div class="form-grid">
+                            <div class="form-row"><label>Quote discount</label>
+                                <div class="picker">
+                                    <select class="form-select" [(ngModel)]="editing.discountType">
+                                        <option value="none">None</option><option value="percent">Percent</option><option value="fixed">Fixed £</option>
+                                    </select>
+                                    <input class="form-input num-in" type="number" min="0" [disabled]="editing.discountType==='none'"
+                                        [ngModel]="editing.discountType==='fixed' ? editing.discountValue / 100 : editing.discountValue"
+                                        (ngModelChange)="editing.discountValue = editing.discountType==='fixed' ? toPence($event) : $event">
+                                </div></div>
+                            <div class="form-row"><label>VAT rate %</label><input class="form-input num-in" type="number" min="0" max="100" [(ngModel)]="editing.vatRate"></div>
+                            <div class="form-row"><label>Valid for (days)</label><input class="form-input num-in" type="number" min="1" [(ngModel)]="editing.validityDays"></div>
+                            <div class="form-row wide"><label>Note to the customer <small>(optional — shown on the quote)</small></label><textarea class="form-input" rows="2" [(ngModel)]="editing.notes"></textarea></div>
+                            <div class="form-row wide"><label>Terms</label><textarea class="form-input" rows="3" [(ngModel)]="editing.terms"></textarea></div>
+                            <div class="form-row wide"><label>Internal notes <small>(your team only — never shown to the customer)</small></label><textarea class="form-input" rows="2" [(ngModel)]="editing.internalNotes"></textarea></div>
+                        </div>
+                    </div>
+
+                    <!-- STEP 4 · Review & send -->
+                    <div *ngIf="step === 4">
+                        <p class="hint">This is what {{ editing.customerName || 'the customer' }} will see. Happy? Send it — or save it as a draft to finish later.</p>
+                        <div class="review-card">
+                            <div class="review-head">
+                                <span><strong>{{ editing.customerName }}</strong><span *ngIf="editing.customerCompany"> · {{ editing.customerCompany }}</span><br><span class="hint">{{ editing.customerEmail }}</span></span>
+                                <span class="hint" style="text-align:right">From {{ editing.preparedByName || '—' }}<br>Valid {{ editing.validityDays }} days</span>
+                            </div>
+                            <table class="table">
+                                <tbody>
+                                    <tr *ngFor="let l of editing.lines">
+                                        <td>{{ l.description }}</td>
+                                        <td class="num">{{ l.quantity }} × {{ money(l.unitPricePence) }}<span *ngIf="l.lineDiscountPercent > 0"> −{{ l.lineDiscountPercent }}%</span></td>
+                                        <td class="num">{{ money(lineTotal(l)) }}</td>
+                                    </tr>
+                                    <tr><td colspan="2" class="num hint">Subtotal</td><td class="num">{{ money(preview().subTotalPence) }}</td></tr>
+                                    <tr *ngIf="preview().discountPence"><td colspan="2" class="num hint">Discount</td><td class="num">−{{ money(preview().discountPence) }}</td></tr>
+                                    <tr><td colspan="2" class="num hint">VAT ({{ editing.vatRate }}%)</td><td class="num">{{ money(preview().vatPence) }}</td></tr>
+                                    <tr><td colspan="2" class="num"><strong>Total</strong></td><td class="num"><strong>{{ money(preview().totalPence) }}</strong></td></tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </div>
+
+                    <div class="wiz-footer">
+                        <button class="gbtn gbtn-outline" *ngIf="step > 1" (click)="step = step - 1">‹ Back</button>
+                        <span class="wiz-hint hint">{{ stepHint() }}</span>
+                        <span style="flex:1"></span>
                         <button class="gbtn gbtn-outline" (click)="go('quotes')">Cancel</button>
+                        <button class="gbtn gbtn-outline" *ngIf="step === 4" (click)="save(false)" [disabled]="busy || !valid()">{{ busy ? 'Saving…' : 'Save draft' }}</button>
+                        <button class="gbtn gbtn-primary" *ngIf="step < 4" (click)="nextStep()" [disabled]="!canNext()">Next ›</button>
+                        <button class="gbtn gbtn-primary" *ngIf="step === 4" (click)="save(true)" [disabled]="busy || !valid()">Send quote →</button>
                     </div>
                 </div></div>
             </vdr-page-block>
@@ -478,6 +520,18 @@ interface QuoteLine {
     .st-sent, .st-viewed { background: #eff6ff; color: #1d4ed8; }
     .st-draft { background: #f1f5f9; color: #475569; }
     .st-declined, .st-expired, .st-cancelled { background: #fef2f2; color: #b91c1c; }
+    .wiz-head { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; margin-bottom: 14px; }
+    .wiz-steps { display: flex; gap: 6px; flex-wrap: wrap; }
+    .wiz-step { display: inline-flex; align-items: center; gap: 7px; border: 1px solid var(--color-component-border-200, #e2e8f0); background: transparent; border-radius: 999px; padding: 6px 14px 6px 7px; cursor: pointer; font-size: 13px; color: var(--color-text-200, #475569); }
+    .wiz-step.active { border-color: var(--color-primary-500, #1d4ed8); color: var(--color-primary-600, #1d4ed8); font-weight: 600; }
+    .wiz-step.done { color: #047857; }
+    .wiz-step.locked { opacity: .45; cursor: not-allowed; }
+    .wiz-dot { display: inline-flex; align-items: center; justify-content: center; width: 22px; height: 22px; border-radius: 50%; background: var(--color-component-bg-200, #f1f5f9); font-size: 12px; font-weight: 700; }
+    .wiz-step.active .wiz-dot { background: var(--color-primary-500, #1d4ed8); color: #fff; }
+    .wiz-step.done .wiz-dot { background: #ecfdf5; color: #047857; }
+    .wiz-footer { display: flex; align-items: center; gap: 10px; margin-top: 18px; padding-top: 14px; border-top: 1px solid var(--color-component-border-100, #f1f5f9); }
+    .review-card { border: 1px solid var(--color-component-border-200, #e2e8f0); border-radius: 12px; padding: 16px 18px; }
+    .review-head { display: flex; justify-content: space-between; gap: 16px; margin-bottom: 10px; }
     `],
 })
 export class QuotationsComponent implements OnInit {
@@ -499,6 +553,8 @@ export class QuotationsComponent implements OnInit {
     statuses = ['draft', 'sent', 'viewed', 'accepted', 'declined', 'expired', 'converted', 'cancelled'];
 
     editing: any = this.blankQuote();
+    step = 1;
+    wizSteps = ['Customer', 'Items', 'Pricing', 'Review & send'];
     variantSearch = '';
     variantResults: any[] = [];
     customerSearch = '';
@@ -638,7 +694,25 @@ export class QuotationsComponent implements OnInit {
         };
     }
 
+    step1ok(): boolean { return !!(this.editing.customerName && /.+@.+\..+/.test(this.editing.customerEmail || '')); }
+    step2ok(): boolean { return this.editing.lines.length > 0; }
+    canNext(): boolean { return this.step === 1 ? this.step1ok() : this.step === 2 ? this.step2ok() : true; }
+    canJump(target: number): boolean {
+        if (target <= this.step) return true;
+        if (target >= 2 && !this.step1ok()) return false;
+        if (target >= 3 && !this.step2ok()) return false;
+        return true;
+    }
+    goStep(target: number) { if (this.canJump(target)) this.step = target; }
+    nextStep() { if (this.canNext() && this.step < 4) this.step++; }
+    stepHint(): string {
+        if (this.step === 1 && !this.step1ok()) return 'A name and a valid email unlock the next step';
+        if (this.step === 2 && !this.step2ok()) return 'Add at least one line to continue';
+        return '';
+    }
+
     newQuote() {
+        this.step = 1;
         this.editing = this.blankQuote();
         const c = this.cfg || this.configs[0];
         if (c) {
@@ -663,6 +737,7 @@ export class QuotationsComponent implements OnInit {
                 quantity: l.quantity, unitPricePence: l.unitPricePence, lineDiscountPercent: Number(l.lineDiscountPercent),
             })),
         };
+        this.step = 1;
         this.tab = 'editor';
     }
 
