@@ -22,6 +22,10 @@ export declare class QuotationController {
      *  key if it is ready. Installed claims are re-checked daily so a
      *  renewed subscription key lands automatically too. */
     licenceClaimStatus(ctx: RequestContext, res: Response, check?: string): Promise<Response<any, Record<string, any>> | undefined>;
+    /** Stripe billing portal (update card, cancel, switch plan) for the
+     *  subscription behind this install's licence. Ownership is proven by
+     *  the buy-from-admin claim or by the stored licence key itself. */
+    licencePortalLink(ctx: RequestContext, res: Response): Promise<Response<any, Record<string, any>> | undefined>;
     /** Buy-from-admin auto-install client (hooks live here so the service
      *  never has to import the plugin class). */
     private purchaseClaimClient;

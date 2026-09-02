@@ -83,6 +83,7 @@ let QuotationController = class QuotationController {
             update: updater ? updater.getStatus() : null,
             selfUpdate: (0, vendure_licence_sdk_1.selfUpdateEnv)(),
             licensed: !!(licence === null || licence === void 0 ? void 0 : licence.valid),
+            licence: (0, vendure_licence_sdk_1.describeLicence)(licence),
             licenceMessage: (licence === null || licence === void 0 ? void 0 : licence.valid) ? '' : ((licence === null || licence === void 0 ? void 0 : licence.message) || 'No licence key configured'),
             tier: (licence === null || licence === void 0 ? void 0 : licence.valid) ? 'paid' : (((_a = plugin_1.QuotationsPlugin.getEvalState()) === null || _a === void 0 ? void 0 : _a.active) ? 'trial' : 'free'),
             eval: plugin_1.QuotationsPlugin.getEvalState(),
@@ -138,12 +139,30 @@ let QuotationController = class QuotationController {
         const st = check ? await client.checkNow() : await client.status();
         return res.json({ ...st, licensed: plugin_1.QuotationsPlugin.isLicensed() });
     }
+    /** Stripe billing portal (update card, cancel, switch plan) for the
+     *  subscription behind this install's licence. Ownership is proven by
+     *  the buy-from-admin claim or by the stored licence key itself. */
+    async licencePortalLink(ctx, res) {
+        if (denyUnlessAdmin(ctx, res, true))
+            return;
+        let storedKey = null;
+        try {
+            storedKey = await this.service.loadStoredLicenceKey();
+        }
+        catch {
+            storedKey = null;
+        }
+        const url = await this.purchaseClaimClient().billingPortalUrl(storedKey);
+        if (!url)
+            return res.status(404).json({ message: 'No billing portal is available for this licence (lifetime and master licences have nothing to manage; for a key set via the environment, reply to your receipt email for a portal link).' });
+        return res.json({ url });
+    }
     /** Buy-from-admin auto-install client (hooks live here so the service
      *  never has to import the plugin class). */
     purchaseClaimClient() {
         return this.service.initPurchaseClaim({
             packageName: plugin_1.QuotationsPlugin.getPackageName(),
-            instanceId: () => plugin_1.QuotationsPlugin.getEvalInstanceId(),
+            instanceId: () => (0, vendure_licence_sdk_1.evalInstanceId)(),
             onLicence: async (key) => {
                 const status = plugin_1.QuotationsPlugin.activateRuntimeLicence(key);
                 if (!status.valid)
@@ -431,6 +450,14 @@ __decorate([
     __metadata("design:paramtypes", [core_1.RequestContext, Object, String]),
     __metadata("design:returntype", Promise)
 ], QuotationController.prototype, "licenceClaimStatus", null);
+__decorate([
+    (0, common_1.Post)('licence/portal-link'),
+    __param(0, (0, core_1.Ctx)()),
+    __param(1, (0, common_1.Res)()),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [core_1.RequestContext, Object]),
+    __metadata("design:returntype", Promise)
+], QuotationController.prototype, "licencePortalLink", null);
 __decorate([
     (0, common_1.Post)('update/run'),
     __param(0, (0, core_1.Ctx)()),
