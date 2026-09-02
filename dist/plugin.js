@@ -131,7 +131,7 @@ let QuotationsPlugin = QuotationsPlugin_1 = class QuotationsPlugin {
             publicKey: HULO_PUBLIC_KEY, revokedIds: QuotationsPlugin_1.revocation.getRevokedIds(),
         });
         if (!QuotationsPlugin_1.licenceStatus.valid) {
-            // Unlicensed: start the server-anchored 14-day full-featured
+            // Unlicensed: register the install (no premium is granted by this; the 14-day
             // evaluation. All premium paths stay enabled while it runs;
             // when it ends the plugin drops to the free tier (configure,
             // preview + test-send only).
@@ -140,7 +140,7 @@ let QuotationsPlugin = QuotationsPlugin_1 = class QuotationsPlugin {
                 QuotationsPlugin_1.evalClient.start();
             }
             // eslint-disable-next-line no-console
-            console.warn(`[${PKG_NAME}] ${QuotationsPlugin_1.licenceStatus.message} — running the 14-day FULL-FEATURED evaluation; afterwards the plugin drops to the free tier (draft + preview only — sending, chasers and order conversion pause). Keep it: https://huloglobal.com/vendure-plugins/quotations/`);
+            console.warn(`[${PKG_NAME}] ${QuotationsPlugin_1.licenceStatus.message} — running in the FREE tier — start the 14-day free trial (card required, nothing charged until day 15) from the plugin's admin page`);
         }
         if (!QuotationsPlugin_1.heartbeat) {
             QuotationsPlugin_1.heartbeat = new vendure_licence_sdk_1.Heartbeat({

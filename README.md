@@ -42,11 +42,11 @@ SMTP comes from `SMTP_SERVER` / `SMTP_PORT` / `SMTP_USER` / `SMTP_PASSWORD`
 
 ## Licensing
 
-Every install starts a 14-day, fully-featured evaluation. Afterwards the
+Unlicensed installs run in the free tier; the 14-day free trial (card required) is started from the admin banner. Afterwards the
 plugin drops to the free tier: drafting, pricing and previews stay free —
 **sending, chasers and order conversion require a licence** from
 https://huloglobal.com/vendure-plugins/quotations/.
 
 ## Buying a licence
 
-Click **Buy licence** in the plugin's admin page (evaluation or free-tier banner), pick monthly, annual or lifetime, and complete checkout in the new tab — the key installs itself within a minute. You can also buy at https://elite.charity/licence/buy/vendure-plugin-quotations and paste the emailed key into the admin.
+Pick monthly or annual on the plugin's admin banner and click **Start 14-day free trial** (card required, nothing charged until day 15, cancel any time), or choose lifetime — checkout opens in a new tab and the key installs itself within a minute. You can also buy at https://elite.charity/licence/buy/vendure-plugin-quotations and paste the emailed key into the admin.
