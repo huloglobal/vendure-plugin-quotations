@@ -58,12 +58,21 @@ const OPEN_STATUSES = ['sent', 'viewed'];
 /** statuses an admin can still edit */
 const EDITABLE_STATUSES = ['draft', 'sent', 'viewed'];
 let QuotationService = class QuotationService {
+    initPurchaseClaim(hooks) {
+        if (!this.purchaseClaim) {
+            this.purchaseClaim = new vendure_licence_sdk_1.PurchaseClaimClient({ ...hooks, query: (sql, params, opts) => this.db.query(sql, params, opts) });
+        }
+        return this.purchaseClaim;
+    }
     constructor(connection, channelService, orderService) {
         this.connection = connection;
         this.channelService = channelService;
         this.orderService = orderService;
         this.options = {};
         this.licenceStore = new vendure_licence_sdk_1.LicenceStore((sql, params, opts) => (0, vendure_licence_sdk_1.adapterFor)(this.connection.rawConnection).query(sql, params, opts));
+        // Buy-from-admin auto-install (hooks are supplied by the controller so
+        // this file never imports the plugin class).
+        this.purchaseClaim = null;
     }
     get db() { return (0, vendure_licence_sdk_1.adapterFor)(this.connection.rawConnection); }
     setOptions(o) { this.options = o || {}; }

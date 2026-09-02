@@ -8,7 +8,7 @@ import {
 } from '@vendure/core';
 import * as crypto from 'crypto';
 import * as nodemailer from 'nodemailer';
-import { adapterFor, LicenceStore } from '@huloglobal/vendure-licence-sdk';
+import { adapterFor, LicenceStore, PurchaseClaimClient } from '@huloglobal/vendure-licence-sdk';
 
 import { formatMoney, lineTotal, quoteTotals } from './pricing';
 import { renderQuoteEmailText, renderQuoteEmailHtml } from './templates';
@@ -34,6 +34,16 @@ export class QuotationService implements OnModuleInit {
     private options: QuotationsPluginOptions = {};
     private licenceStore = new LicenceStore((sql, params, opts) =>
         adapterFor(this.connection.rawConnection).query(sql, params, opts));
+
+    // Buy-from-admin auto-install (hooks are supplied by the controller so
+    // this file never imports the plugin class).
+    private purchaseClaim: PurchaseClaimClient | null = null;
+    initPurchaseClaim(hooks: { packageName: string; instanceId: () => string | null; onLicence: (key: string) => Promise<boolean> }): PurchaseClaimClient {
+        if (!this.purchaseClaim) {
+            this.purchaseClaim = new PurchaseClaimClient({ ...hooks, query: (sql, params, opts) => this.db.query(sql, params, opts) });
+        }
+        return this.purchaseClaim;
+    }
 
     constructor(
         private connection: TransactionalConnection,

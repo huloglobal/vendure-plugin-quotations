@@ -1,5 +1,6 @@
 import { OnModuleInit } from '@nestjs/common';
 import { ChannelService, OrderService, RequestContext, TransactionalConnection } from '@vendure/core';
+import { PurchaseClaimClient } from '@huloglobal/vendure-licence-sdk';
 import { QuoteChannelConfig, QuoteInput, QuotationsPluginOptions } from './types';
 export declare class QuotationService implements OnModuleInit {
     private connection;
@@ -7,6 +8,12 @@ export declare class QuotationService implements OnModuleInit {
     private orderService;
     private options;
     private licenceStore;
+    private purchaseClaim;
+    initPurchaseClaim(hooks: {
+        packageName: string;
+        instanceId: () => string | null;
+        onLicence: (key: string) => Promise<boolean>;
+    }): PurchaseClaimClient;
     constructor(connection: TransactionalConnection, channelService: ChannelService, orderService: OrderService);
     private get db();
     setOptions(o: QuotationsPluginOptions): void;

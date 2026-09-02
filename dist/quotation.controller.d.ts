@@ -12,6 +12,20 @@ export declare class QuotationController {
     /** Admin-UI licence activation: verify + persist a key at runtime. */
     licenceActivate(ctx: RequestContext, res: Response, body: any): Promise<Response<any, Record<string, any>> | undefined>;
     licenceDeactivate(ctx: RequestContext, res: Response): Promise<Response<any, Record<string, any>> | undefined>;
+    /** Buy-from-admin: mint a claim token and return the HULO buy-page
+     *  URL. Once checkout completes the licence server binds the claim to
+     *  the minted key and `licence/claim-status` installs it — no email
+     *  round-trip, no .env edit, no restart. */
+    licencePurchaseLink(ctx: RequestContext, res: Response, body: any): Promise<Response<any, Record<string, any>> | undefined>;
+    /** Poll target for the admin page while a purchase is pending; with
+     *  `?check=1` it asks the licence server right now and installs the
+     *  key if it is ready. Installed claims are re-checked daily so a
+     *  renewed subscription key lands automatically too. */
+    licenceClaimStatus(ctx: RequestContext, res: Response, check?: string): Promise<Response<any, Record<string, any>> | undefined>;
+    /** Buy-from-admin auto-install client (hooks live here so the service
+     *  never has to import the plugin class). */
+    private purchaseClaimClient;
+    onApplicationBootstrap(): Promise<void>;
     /** One-click in-app update (installs a registry-verified version). */
     updateRun(ctx: RequestContext, res: Response, body: any): Promise<Response<any, Record<string, any>> | undefined>;
     /** Opt-in evaluation reminder lead — forwarded to the licence server. */

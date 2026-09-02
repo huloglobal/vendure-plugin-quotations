@@ -111,6 +111,51 @@ let QuotationController = class QuotationController {
         plugin_1.QuotationsPlugin.deactivateRuntimeLicence();
         return res.json({ ok: true });
     }
+    /** Buy-from-admin: mint a claim token and return the HULO buy-page
+     *  URL. Once checkout completes the licence server binds the claim to
+     *  the minted key and `licence/claim-status` installs it — no email
+     *  round-trip, no .env edit, no restart. */
+    async licencePurchaseLink(ctx, res, body) {
+        if (denyUnlessAdmin(ctx, res, true))
+            return;
+        const plan = (['monthly', 'annual', 'lifetime'].includes(String(body === null || body === void 0 ? void 0 : body.plan)) ? String(body.plan) : 'annual');
+        try {
+            const r = await this.purchaseClaimClient().createPurchaseLink(plan, String((body === null || body === void 0 ? void 0 : body.email) || '').trim() || undefined);
+            return res.json({ url: r.url, state: 'pending' });
+        }
+        catch (e) {
+            return res.status(500).json({ message: (e === null || e === void 0 ? void 0 : e.message) || 'Could not start the purchase — try again shortly.' });
+        }
+    }
+    /** Poll target for the admin page while a purchase is pending; with
+     *  `?check=1` it asks the licence server right now and installs the
+     *  key if it is ready. Installed claims are re-checked daily so a
+     *  renewed subscription key lands automatically too. */
+    async licenceClaimStatus(ctx, res, check) {
+        if (denyUnlessAdmin(ctx, res, false))
+            return;
+        const client = this.purchaseClaimClient();
+        const st = check ? await client.checkNow() : await client.status();
+        return res.json({ ...st, licensed: plugin_1.QuotationsPlugin.isLicensed() });
+    }
+    /** Buy-from-admin auto-install client (hooks live here so the service
+     *  never has to import the plugin class). */
+    purchaseClaimClient() {
+        return this.service.initPurchaseClaim({
+            packageName: plugin_1.QuotationsPlugin.getPackageName(),
+            instanceId: () => plugin_1.QuotationsPlugin.getEvalInstanceId(),
+            onLicence: async (key) => {
+                const status = plugin_1.QuotationsPlugin.activateRuntimeLicence(key);
+                if (!status.valid)
+                    return false;
+                await this.service.storeLicenceKey(key);
+                return true;
+            },
+        });
+    }
+    async onApplicationBootstrap() {
+        await this.purchaseClaimClient().resume().catch(() => undefined);
+    }
     /** One-click in-app update (installs a registry-verified version). */
     async updateRun(ctx, res, body) {
         var _a;
@@ -368,6 +413,24 @@ __decorate([
     __metadata("design:paramtypes", [core_1.RequestContext, Object]),
     __metadata("design:returntype", Promise)
 ], QuotationController.prototype, "licenceDeactivate", null);
+__decorate([
+    (0, common_1.Post)('licence/purchase-link'),
+    __param(0, (0, core_1.Ctx)()),
+    __param(1, (0, common_1.Res)()),
+    __param(2, (0, common_1.Body)()),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [core_1.RequestContext, Object, Object]),
+    __metadata("design:returntype", Promise)
+], QuotationController.prototype, "licencePurchaseLink", null);
+__decorate([
+    (0, common_1.Get)('licence/claim-status'),
+    __param(0, (0, core_1.Ctx)()),
+    __param(1, (0, common_1.Res)()),
+    __param(2, (0, common_1.Query)('check')),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [core_1.RequestContext, Object, String]),
+    __metadata("design:returntype", Promise)
+], QuotationController.prototype, "licenceClaimStatus", null);
 __decorate([
     (0, common_1.Post)('update/run'),
     __param(0, (0, core_1.Ctx)()),

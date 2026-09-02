@@ -46,3 +46,7 @@ Every install starts a 14-day, fully-featured evaluation. Afterwards the
 plugin drops to the free tier: drafting, pricing and previews stay free —
 **sending, chasers and order conversion require a licence** from
 https://huloglobal.com/vendure-plugins/quotations/.
+
+## Buying a licence
+
+Click **Buy licence** in the plugin's admin page (evaluation or free-tier banner), pick monthly, annual or lifetime, and complete checkout in the new tab — the key installs itself within a minute. You can also buy at https://elite.charity/licence/buy/vendure-plugin-quotations and paste the emailed key into the admin.
