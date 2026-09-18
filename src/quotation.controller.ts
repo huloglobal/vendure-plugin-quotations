@@ -64,7 +64,7 @@ export class QuotationController {
         try {
             const result = await this.service.createRequest(channelId, body || {}, clientKey);
             if (!result.ok) return res.status(result.reason?.startsWith('Too many') ? 429 : 400).json({ ok: false, message: result.reason });
-            return res.json({ ok: true, reference: result.reference, message: result.reference ? `Thanks — your request ${result.reference} is with our team.` : 'Thanks — your request is with our team.' });
+            return res.status(200).json({ ok: true, reference: result.reference, message: result.reference ? `Thanks — your request ${result.reference} is with our team.` : 'Thanks — your request is with our team.' });
         } catch (e: any) {
             return res.status(500).json({ ok: false, message: 'Could not record the request right now — please try again shortly.' });
         }
