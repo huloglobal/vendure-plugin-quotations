@@ -5,6 +5,17 @@ documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) and this project
 adheres to [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.0] — 2026-09-18
+
+### Added
+- **Quote requests from your storefront.** A public, unauthenticated `POST /quotations/request` lets any site — a basket, a product page, a calculator or a plain form — ask for a quote. Each request lands in the admin as a **requested** quote with catalogue lines (by variant id or SKU) pre-priced at the channel's list price, free-text lines left for you to price, the customer's message and where it came from. The channel's notify address gets the details, and the customer receives an acknowledgement carrying the quote reference (editable template in Settings). Existing customers are linked by email.
+- **Requests inbox.** A new *Requests* tile on the Quotes page shows how many are waiting for a price (click it to filter); the detail panel shows the customer's message; requested quotes are editable, deletable and sent with the same **Send to customer** button, which moves them to *sent*.
+- **Per-channel switch.** *Accept quote requests* in Settings (on by default) turns the endpoint off for a channel.
+
+### Notes
+- Requests are throttled per client address (10 an hour), a hidden `website` field acts as a honeypot, and the endpoint never needs a licence — sending the finished quote does, as before.
+- Schema: `quotation.requestMessage / requestSource / requestedAt`, `quotation_config.acceptRequests / requestAckBody` (added automatically on boot).
+
 ## [0.6.1] — 2026-09-02
 
 ### Changed

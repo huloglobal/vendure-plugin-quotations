@@ -52,6 +52,24 @@ export class QuotationController {
         }));
     }
 
+    // ── Public: customer-initiated quote requests ───────────────────────
+    /** Storefronts POST here (JSON). Channel from the `vendure-token` header
+     *  or `channelToken` in the body; falls back to the default channel. */
+    @Post('request')
+    async publicRequest(@Req() req: Request, @Body() body: any, @Res() res: Response) {
+        const token = String(req.headers['vendure-token'] || body?.channelToken || '');
+        const channelId = await this.service.channelIdForToken(token);
+        const forwarded = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+        const clientKey = forwarded || req.ip || String(body?.email || '');
+        try {
+            const result = await this.service.createRequest(channelId, body || {}, clientKey);
+            if (!result.ok) return res.status(result.reason?.startsWith('Too many') ? 429 : 400).json({ ok: false, message: result.reason });
+            return res.json({ ok: true, reference: result.reference, message: result.reference ? `Thanks — your request ${result.reference} is with our team.` : 'Thanks — your request is with our team.' });
+        } catch (e: any) {
+            return res.status(500).json({ ok: false, message: 'Could not record the request right now — please try again shortly.' });
+        }
+    }
+
     private notFoundHtml(): string {
         return `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <div style="font-family:Arial,sans-serif;max-width:520px;margin:60px auto;padding:24px;text-align:center;color:#0f172a">

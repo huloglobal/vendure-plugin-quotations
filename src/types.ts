@@ -1,4 +1,5 @@
 export type QuoteStatus =
+    | 'requested'
     | 'draft'
     | 'sent'
     | 'viewed'
@@ -75,6 +76,32 @@ export interface QuoteChannelConfig {
     phone: string;
     addressText: string;
     footerNote: string;
+    /** accept customer-initiated quote requests via POST /quotations/request */
+    acceptRequests: boolean;
+    /** plain-text acknowledgement emailed to the customer when a request lands */
+    requestAckBody: string;
+}
+
+/** A customer-initiated request, posted by a storefront (public, unauthenticated). */
+export interface QuoteRequestLineInput {
+    productVariantId?: number | string | null;
+    sku?: string;
+    description?: string;
+    quantity?: number;
+}
+
+export interface QuoteRequestInput {
+    name: string;
+    email: string;
+    company?: string;
+    phone?: string;
+    /** free-text requirements / message from the customer */
+    message?: string;
+    /** where the request came from, e.g. "basket", "calculator", "product:office-2021" */
+    source?: string;
+    lines?: QuoteRequestLineInput[];
+    /** honeypot — any value means a bot filled the form */
+    website?: string;
 }
 
 export const DEFAULT_CONFIG: Omit<QuoteChannelConfig, 'channelId' | 'channelCode'> = {
@@ -104,6 +131,12 @@ export const DEFAULT_CONFIG: Omit<QuoteChannelConfig, 'channelId' | 'channelCode
     phone: '',
     addressText: '',
     footerNote: '',
+    acceptRequests: true,
+    requestAckBody:
+        'Hi {{customerName}},\n\nThanks for your quote request — your reference is {{reference}}. ' +
+        'One of our team will price it up and email your formal quotation shortly, usually within one working day.\n\n' +
+        'What you asked for:\n{{summary}}\n\n' +
+        'If you need to add anything, just reply to this email.\n\nBest regards,\n{{businessName}}',
 };
 
 export interface QuotationsPluginOptions {

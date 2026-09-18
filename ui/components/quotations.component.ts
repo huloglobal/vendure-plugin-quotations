@@ -116,6 +116,7 @@ interface QuoteLine {
         <ng-container *ngIf="!loading && tab==='quotes'">
             <vdr-page-block>
                 <div class="kpi-row">
+                    <div class="kpi" [class.kpi-alert]="openRequests() > 0" (click)="showRequests()" title="Show requests awaiting a quote"><div class="kpi-label">Requests</div><div class="kpi-num">{{ openRequests() }}</div><div class="kpi-sub">{{ openRequests() ? 'waiting for a price' : 'inbox clear' }}</div></div>
                     <div class="kpi"><div class="kpi-label">Sent · 30d</div><div class="kpi-num">{{ stats?.last30?.sent || 0 }}</div><div class="kpi-sub">quotes emailed</div></div>
                     <div class="kpi"><div class="kpi-label">Win rate · 30d</div><div class="kpi-num">{{ stats?.last30?.winRate == null ? '—' : stats.last30.winRate + '%' }}</div><div class="kpi-sub">{{ stats?.last30?.won || 0 }} accepted</div></div>
                     <div class="kpi"><div class="kpi-label">Open pipeline</div><div class="kpi-num">{{ money(openPipeline()) }}</div><div class="kpi-sub">sent + viewed</div></div>
@@ -170,12 +171,14 @@ interface QuoteLine {
                             <button class="gbtn gbtn-outline gbtn-sm" *ngIf="canSend(detail)" (click)="testSend(detail)" [disabled]="busy">Test-send to me</button>
                             <button class="gbtn gbtn-outline gbtn-sm" *ngIf="['sent','viewed','expired','draft'].includes(detail.status)" (click)="extend(detail)" [disabled]="busy">Extend validity</button>
                             <button class="gbtn gbtn-outline gbtn-sm" (click)="duplicate(detail)" [disabled]="busy">Duplicate</button>
-                            <button class="gbtn gbtn-outline gbtn-sm" *ngIf="detail.status==='draft'" (click)="removeQuote(detail)" [disabled]="busy">Delete</button>
-                            <button class="gbtn gbtn-outline gbtn-sm" *ngIf="!['accepted','converted','cancelled','draft'].includes(detail.status)" (click)="cancel(detail)" [disabled]="busy">Withdraw</button>
+                            <button class="gbtn gbtn-outline gbtn-sm" *ngIf="detail.status==='draft' || detail.status==='requested'" (click)="removeQuote(detail)" [disabled]="busy">Delete</button>
+                            <button class="gbtn gbtn-outline gbtn-sm" *ngIf="!['accepted','converted','cancelled','draft','requested'].includes(detail.status)" (click)="cancel(detail)" [disabled]="busy">Withdraw</button>
                             <button class="gbtn gbtn-outline gbtn-sm" (click)="detail = null">Close</button>
                         </div>
                     </div>
-                    <p class="hint" *ngIf="detail.status !== 'draft'">
+                    <div class="request-box" *ngIf="detail.requestMessage || detail.status === 'requested'"><strong>Customer request</strong>{{ detail.requestSource ? ' via ' + detail.requestSource : '' }}{{ detail.requestedAt ? ' · ' + (detail.requestedAt | date:'d MMM y HH:mm') : '' }} — catalogue lines are pre-priced at list; free-text lines need a price. Edit, then <strong>Send to customer</strong>.
+{{ detail.requestMessage ? '\n' + detail.requestMessage : '' }}</div>
+                    <p class="hint" *ngIf="detail.status !== 'draft' && detail.status !== 'requested'">
                         Customer link: <a [href]="detail.publicUrl" target="_blank">{{ detail.publicUrl }}</a>
                         <button class="gbtn gbtn-outline gbtn-sm" style="margin-left:6px" (click)="copyLink(detail)">{{ linkCopied ? 'Copied ✓' : 'Copy' }}</button>
                     </p>
@@ -427,6 +430,17 @@ interface QuoteLine {
                                 <span class="gb-switch-label">{{ cfg.notifyOnView ? 'On — great for timing the follow-up call' : 'Off' }}</span>
                             </span></div>
                     </div>
+                    <h3 class="step-title" style="margin-top:14px">Quote requests from your storefront</h3>
+                    <p class="hint" style="margin:0 0 8px">Customers can ask for a quote from your site — a basket, a product page, a calculator or a plain form. Each request lands here as <span class="pill st-requested">requested</span> with catalogue lines pre-priced, the notify address above hears about it, and the customer gets the acknowledgement below. Your storefront posts JSON to <code>POST {{ apiBase() }}/quotations/request</code> with the channel's <code>vendure-token</code> header (see the README for the snippet).</p>
+                    <div class="form-grid">
+                        <div class="form-row"><label>Accept quote requests</label>
+                            <span class="gb-switch-group">
+                                <button class="gb-switch" role="switch" [attr.aria-checked]="cfg.acceptRequests" [class.on]="cfg.acceptRequests" (click)="cfg.acceptRequests = !cfg.acceptRequests"><span class="gb-switch-knob"></span></button>
+                                <span class="gb-switch-label">{{ cfg.acceptRequests ? 'On — requests create quotes in your inbox' : 'Off — the endpoint refuses requests for this channel' }}</span>
+                            </span></div>
+                        <div class="form-row wide"><label>Acknowledgement email to the customer <span class="hint">(variables: {{ '{{customerName}} {{reference}} {{summary}} {{businessName}}' }})</span></label>
+                            <textarea class="form-input" rows="7" [(ngModel)]="cfg.requestAckBody"></textarea></div>
+                    </div>
                     <h3 class="step-title" style="margin-top:14px">Quote email</h3>
                     <div class="form-grid">
                         <div class="form-row wide"><label>Subject</label><input class="form-input" [(ngModel)]="cfg.emailSubject"></div>
@@ -583,6 +597,9 @@ interface QuoteLine {
     .st-accepted, .st-converted { background: #ecfdf5; color: #047857; }
     .st-sent, .st-viewed { background: #eff6ff; color: #1d4ed8; }
     .st-draft { background: #f1f5f9; color: #475569; }
+    .st-requested { background: #fff7ed; color: #c2410c; border-color: #fdba74; }
+    .kpi.kpi-alert { border-color: #fdba74; background: #fff7ed; cursor: pointer; }
+    .request-box { margin-top:10px; padding:10px 14px; border-radius:8px; background:#fff7ed; border:1px solid #fdba74; border-left-width:4px; font-size:13px; line-height:1.5; white-space:pre-wrap; }
     .st-declined, .st-expired, .st-cancelled { background: #fef2f2; color: #b91c1c; }
     .wiz-head { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; margin-bottom: 14px; }
     .wiz-steps { display: flex; gap: 6px; flex-wrap: wrap; }
@@ -616,7 +633,7 @@ export class QuotationsComponent implements OnInit {
     filterStatus = 'all';
     search = '';
     page = 1;
-    statuses = ['draft', 'sent', 'viewed', 'accepted', 'declined', 'expired', 'converted', 'cancelled'];
+    statuses = ['requested', 'draft', 'sent', 'viewed', 'accepted', 'declined', 'expired', 'converted', 'cancelled'];
 
     editing: any = this.blankQuote();
     step = 1;
@@ -731,8 +748,11 @@ export class QuotationsComponent implements OnInit {
         });
     }
 
-    isEditable(q: any) { return ['draft', 'sent', 'viewed'].includes(q.status); }
-    canSend(q: any) { return ['draft', 'sent', 'viewed'].includes(q.status) && q.customerEmail; }
+    isEditable(q: any) { return ['requested', 'draft', 'sent', 'viewed'].includes(q.status); }
+    canSend(q: any) { return ['requested', 'draft', 'sent', 'viewed'].includes(q.status) && q.customerEmail; }
+    apiBase(): string { return (typeof window !== 'undefined' ? window.location.origin : ''); }
+    openRequests(): number { return Number(this.stats?.requests?.open || 0); }
+    showRequests() { this.filterStatus = 'requested'; this.page = 1; this.loadList(); }
 
     send(q: any) {
         this.busy = true;

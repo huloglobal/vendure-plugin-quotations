@@ -11,6 +11,8 @@ End-to-end quotation engine for [Vendure](https://www.vendure.io/):
   expires-soon nudge, plus auto-expiry.
 - **Convert** accepted quotes to Vendure draft orders at the exact quoted
   total (a pricing surcharge reconciles quoted vs catalogue pricing).
+- **Receive requests** from your storefront: customers ask for a quote from
+  a basket, product page or form, and it lands in your inbox pre-priced.
 
 Works on MySQL, MariaDB and PostgreSQL. Admin UI included (Quotes,
 editor with catalogue search, Settings). Licence activation in the admin,
@@ -39,6 +41,38 @@ plugins: [
 
 SMTP comes from `SMTP_SERVER` / `SMTP_PORT` / `SMTP_USER` / `SMTP_PASSWORD`
 / `SMTP_FROM` (or pass `smtp` in `init()`).
+
+## Let customers request a quote
+
+Post JSON from your storefront (server-side or from the browser — the
+endpoint is public and CORS follows your Vendure `apiOptions.cors`). Send
+the channel's token so the request lands on the right channel:
+
+```ts
+await fetch('https://shop.example.com/quotations/request', {
+  method: 'POST',
+  headers: { 'content-type': 'application/json', 'vendure-token': CHANNEL_TOKEN },
+  body: JSON.stringify({
+    name: 'Jane Buyer',
+    email: 'jane@example.co.uk',
+    company: 'Example Ltd',          // optional
+    phone: '+44 20 7946 0000',       // optional
+    message: 'Renewing in November — PO required.',
+    source: 'basket',                // free text: basket, product:<slug>, calculator…
+    lines: [                         // optional; catalogue lines are priced at list
+      { productVariantId: 42, quantity: 25 },
+      { sku: 'WS25-STD-16C', quantity: 2 },
+      { description: 'Installation day on site', quantity: 1 },
+    ],
+  }),
+});
+// → { ok: true, reference: 'Q-2026-0012', message: 'Thanks — …' }
+```
+
+The quote appears under **Sales → Quotations** as *requested*; price any
+free-text lines, then **Send to customer**. Turn requests off per channel in
+Settings. Requests are throttled (10 an hour per client) and a hidden
+`website` field discards bots.
 
 ## Licensing
 
