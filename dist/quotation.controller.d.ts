@@ -1,4 +1,4 @@
-import type { Response } from 'express';
+import type { Request, Response } from 'express';
 import { RequestContext } from '@vendure/core';
 import { QuotationService } from './quotation.service';
 export declare class QuotationController {
@@ -6,6 +6,9 @@ export declare class QuotationController {
     constructor(service: QuotationService);
     publicQuote(token: string, res: Response): Promise<Response<any, Record<string, any>>>;
     publicRespond(token: string, body: any, res: Response): Promise<Response<any, Record<string, any>>>;
+    /** Storefronts POST here (JSON). Channel from the `vendure-token` header
+     *  or `channelToken` in the body; falls back to the default channel. */
+    publicRequest(req: Request, body: any, res: Response): Promise<Response<any, Record<string, any>>>;
     private notFoundHtml;
     meta(ctx: RequestContext, res: Response): Promise<Response<any, Record<string, any>> | undefined>;
     licenceStatus(ctx: RequestContext, res: Response): Promise<Response<any, Record<string, any>> | undefined>;

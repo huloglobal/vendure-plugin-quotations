@@ -1,7 +1,7 @@
 import { OnModuleInit } from '@nestjs/common';
 import { ChannelService, OrderService, RequestContext, TransactionalConnection } from '@vendure/core';
 import { PurchaseClaimClient } from '@huloglobal/vendure-licence-sdk';
-import { QuoteChannelConfig, QuoteInput, QuotationsPluginOptions } from './types';
+import { QuoteChannelConfig, QuoteInput, QuotationsPluginOptions, QuoteRequestInput } from './types';
 export declare class QuotationService implements OnModuleInit {
     private connection;
     private channelService;
@@ -73,6 +73,27 @@ export declare class QuotationService implements OnModuleInit {
         orderId?: number;
         orderCode?: string;
     }>;
+    private requestHits;
+    /** Sliding-window throttle for the public request endpoint. */
+    private requestAllowed;
+    /** Resolve a storefront channel token (or nothing) to a channel id. */
+    channelIdForToken(token: string): Promise<number>;
+    /** Live catalogue lookup for requested lines (by variant id or SKU). */
+    private priceRequestedLines;
+    /**
+     * Public entry point: a storefront (or any site) posts what the customer
+     * wants; a `requested` quote lands in the admin inbox with catalogue
+     * lines pre-priced at list, the merchant is notified and the customer
+     * gets an acknowledgement carrying the reference. Never throws for
+     * bots: honeypot hits look successful and persist nothing.
+     */
+    createRequest(channelId: number, input: QuoteRequestInput, clientKey: string): Promise<{
+        ok: boolean;
+        reference?: string;
+        reason?: string;
+    }>;
+    /** Best-effort acknowledgement to the customer (never fails the request). */
+    private sendRequestAck;
     searchVariants(channelId: number, term: string): Promise<any[]>;
     /** Administrators for the "send as" picker. */
     searchStaff(term: string): Promise<any[]>;

@@ -26,5 +26,10 @@ exports.DEFAULT_CONFIG = {
     phone: '',
     addressText: '',
     footerNote: '',
+    acceptRequests: true,
+    requestAckBody: 'Hi {{customerName}},\n\nThanks for your quote request — your reference is {{reference}}. ' +
+        'One of our team will price it up and email your formal quotation shortly, usually within one working day.\n\n' +
+        'What you asked for:\n{{summary}}\n\n' +
+        'If you need to add anything, just reply to this email.\n\nBest regards,\n{{businessName}}',
 };
 //# sourceMappingURL=types.js.map

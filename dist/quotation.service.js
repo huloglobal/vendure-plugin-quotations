@@ -56,7 +56,9 @@ const PLUGIN_ID = 'vendure-plugin-quotations';
 /** statuses a customer can still respond from */
 const OPEN_STATUSES = ['sent', 'viewed'];
 /** statuses an admin can still edit */
-const EDITABLE_STATUSES = ['draft', 'sent', 'viewed'];
+const EDITABLE_STATUSES = ['requested', 'draft', 'sent', 'viewed'];
+/** public quote-request throttle: per client address, sliding hour */
+const REQUESTS_PER_HOUR = 10;
 let QuotationService = class QuotationService {
     initPurchaseClaim(hooks) {
         if (!this.purchaseClaim) {
@@ -73,6 +75,8 @@ let QuotationService = class QuotationService {
         // Buy-from-admin auto-install (hooks are supplied by the controller so
         // this file never imports the plugin class).
         this.purchaseClaim = null;
+        // ── Customer-initiated quote requests ───────────────────────────────
+        this.requestHits = new Map();
     }
     get db() { return (0, vendure_licence_sdk_1.adapterFor)(this.connection.rawConnection); }
     setOptions(o) { this.options = o || {}; }
@@ -154,6 +158,11 @@ let QuotationService = class QuotationService {
         await this.db.query(`ALTER TABLE quotation_config ADD COLUMN IF NOT EXISTS phone VARCHAR(64) NOT NULL DEFAULT ''`);
         await this.db.query(`ALTER TABLE quotation_config ADD COLUMN IF NOT EXISTS addressText VARCHAR(500) NOT NULL DEFAULT ''`);
         await this.db.query(`ALTER TABLE quotation_config ADD COLUMN IF NOT EXISTS footerNote VARCHAR(500) NOT NULL DEFAULT ''`);
+        await this.db.query(`ALTER TABLE quotation_config ADD COLUMN IF NOT EXISTS acceptRequests TINYINT NOT NULL DEFAULT 1`);
+        await this.db.query(`ALTER TABLE quotation_config ADD COLUMN IF NOT EXISTS requestAckBody TEXT NULL`);
+        await this.db.query(`ALTER TABLE quotation ADD COLUMN IF NOT EXISTS requestMessage VARCHAR(2000) NOT NULL DEFAULT ''`);
+        await this.db.query(`ALTER TABLE quotation ADD COLUMN IF NOT EXISTS requestSource VARCHAR(64) NOT NULL DEFAULT ''`);
+        await this.db.query(`ALTER TABLE quotation ADD COLUMN IF NOT EXISTS requestedAt DATETIME NULL`);
         await this.db.query(`
             CREATE TABLE IF NOT EXISTS quotation_line (
                 id INT AUTO_INCREMENT PRIMARY KEY,
@@ -181,7 +190,7 @@ let QuotationService = class QuotationService {
     }
     // ── Config ──────────────────────────────────────────────────────────
     rowToConfig(row, code) {
-        var _a, _b, _c, _d, _e, _f, _g, _h, _j, _k, _l, _o, _p, _q, _r, _s, _t, _u, _v;
+        var _a, _b, _c, _d, _e, _f, _g, _h, _j, _k, _l, _o, _p, _q, _r, _s, _t, _u, _v, _w;
         return {
             channelId: row.channelId,
             channelCode: code,
@@ -206,6 +215,8 @@ let QuotationService = class QuotationService {
             phone: (_t = row.phone) !== null && _t !== void 0 ? _t : '',
             addressText: (_u = row.addressText) !== null && _u !== void 0 ? _u : '',
             footerNote: (_v = row.footerNote) !== null && _v !== void 0 ? _v : '',
+            acceptRequests: !!Number((_w = row.acceptRequests) !== null && _w !== void 0 ? _w : 1),
+            requestAckBody: row.requestAckBody || types_1.DEFAULT_CONFIG.requestAckBody,
         };
     }
     async getConfig(channelId) {
@@ -224,21 +235,24 @@ let QuotationService = class QuotationService {
     async saveConfig(c) {
         await this.db.query(`INSERT INTO quotation_config (channelId, numberPrefix, nextNumber, defaultValidityDays, defaultVatRate, defaultTerms,
                 businessName, replyTo, notifyEmail, currency, logoUrl, accentColor, chaserEnabled, chaserAfterDays,
-                expiryReminderDays, emailSubject, emailBody, notifyOnView, websiteUrl, phone, addressText, footerNote)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                expiryReminderDays, emailSubject, emailBody, notifyOnView, websiteUrl, phone, addressText, footerNote,
+                acceptRequests, requestAckBody)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON DUPLICATE KEY UPDATE numberPrefix=VALUES(numberPrefix), defaultValidityDays=VALUES(defaultValidityDays),
                 defaultVatRate=VALUES(defaultVatRate), defaultTerms=VALUES(defaultTerms), businessName=VALUES(businessName),
                 replyTo=VALUES(replyTo), notifyEmail=VALUES(notifyEmail), currency=VALUES(currency), logoUrl=VALUES(logoUrl),
                 accentColor=VALUES(accentColor), chaserEnabled=VALUES(chaserEnabled), chaserAfterDays=VALUES(chaserAfterDays),
                 expiryReminderDays=VALUES(expiryReminderDays), emailSubject=VALUES(emailSubject), emailBody=VALUES(emailBody),
                 notifyOnView=VALUES(notifyOnView), websiteUrl=VALUES(websiteUrl), phone=VALUES(phone),
-                addressText=VALUES(addressText), footerNote=VALUES(footerNote)`, [c.channelId, c.numberPrefix || 'Q-', Math.max(1, Number(c.nextNumber) || 1),
+                addressText=VALUES(addressText), footerNote=VALUES(footerNote),
+                acceptRequests=VALUES(acceptRequests), requestAckBody=VALUES(requestAckBody)`, [c.channelId, c.numberPrefix || 'Q-', Math.max(1, Number(c.nextNumber) || 1),
             Math.max(1, Number(c.defaultValidityDays) || 30), Number(c.defaultVatRate) || 0, c.defaultTerms || '',
             c.businessName || '', c.replyTo || '', c.notifyEmail || '', (c.currency || 'GBP').toUpperCase().slice(0, 3),
             c.logoUrl || '', c.accentColor || '#1d4ed8', c.chaserEnabled ? 1 : 0, Math.max(1, Number(c.chaserAfterDays) || 3),
             Math.max(0, Number(c.expiryReminderDays) || 0), c.emailSubject || '', c.emailBody || '', c.notifyOnView ? 1 : 0,
             String(c.websiteUrl || '').slice(0, 300), String(c.phone || '').slice(0, 64),
-            String(c.addressText || '').slice(0, 500), String(c.footerNote || '').slice(0, 500)], { conflictColumns: ['channelId'] });
+            String(c.addressText || '').slice(0, 500), String(c.footerNote || '').slice(0, 500),
+            c.acceptRequests === false ? 0 : 1, String(c.requestAckBody || '').slice(0, 4000)], { conflictColumns: ['channelId'] });
     }
     // ── Reference numbering ─────────────────────────────────────────────
     /** Atomically claims the next quote number for a channel. */
@@ -342,8 +356,8 @@ let QuotationService = class QuotationService {
         const q = await this.getQuote(quoteId);
         if (!q)
             return;
-        if (q.status !== 'draft')
-            throw new Error('Only draft quotes can be deleted — cancel instead');
+        if (q.status !== 'draft' && q.status !== 'requested')
+            throw new Error('Only draft quotes and requests can be deleted — cancel instead');
         await this.db.query(`DELETE FROM quotation_line WHERE quoteId = ?`, [quoteId]);
         await this.db.query(`DELETE FROM quotation_event WHERE quoteId = ?`, [quoteId]);
         await this.db.query(`DELETE FROM quotation WHERE id = ?`, [quoteId]);
@@ -619,6 +633,142 @@ let QuotationService = class QuotationService {
             return { ok: false, reason: e.message };
         }
     }
+    /** Sliding-window throttle for the public request endpoint. */
+    requestAllowed(clientKey) {
+        const now = Date.now();
+        const hits = (this.requestHits.get(clientKey) || []).filter(t => now - t < 3600000);
+        if (hits.length >= REQUESTS_PER_HOUR) {
+            this.requestHits.set(clientKey, hits);
+            return false;
+        }
+        hits.push(now);
+        this.requestHits.set(clientKey, hits);
+        if (this.requestHits.size > 5000)
+            this.requestHits.clear();
+        return true;
+    }
+    /** Resolve a storefront channel token (or nothing) to a channel id. */
+    async channelIdForToken(token) {
+        try {
+            const ch = token
+                ? await this.channelService.getChannelFromToken(token)
+                : await this.channelService.getDefaultChannel();
+            return Number(ch === null || ch === void 0 ? void 0 : ch.id) || 1;
+        }
+        catch {
+            const ch = await this.channelService.getDefaultChannel().catch(() => null);
+            return Number(ch === null || ch === void 0 ? void 0 : ch.id) || 1;
+        }
+    }
+    /** Live catalogue lookup for requested lines (by variant id or SKU). */
+    async priceRequestedLines(channelId, lines) {
+        const ids = [...new Set(lines.map(l => Number(l.productVariantId)).filter(n => Number.isInteger(n) && n > 0))];
+        const skus = [...new Set(lines.map(l => String(l.sku || '').trim().slice(0, 64)).filter(Boolean))];
+        let rows = [];
+        if (ids.length || skus.length) {
+            const conds = [];
+            const params = [channelId];
+            if (ids.length) {
+                conds.push(`pv.id IN (${ids.map(() => '?').join(',')})`);
+                params.push(...ids);
+            }
+            if (skus.length) {
+                conds.push(`pv.sku IN (${skus.map(() => '?').join(',')})`);
+                params.push(...skus);
+            }
+            rows = await this.db.query(`SELECT pv.id AS productVariantId, pv.sku, pvt.name AS name, pvp.price AS pricePence
+                 FROM product_variant pv
+                 JOIN product_variant_translation pvt ON pvt.baseId = pv.id AND pvt.languageCode = 'en'
+                 JOIN product_variant_price pvp ON pvp.variantId = pv.id AND pvp.channelId = ?
+                 WHERE pv.deletedAt IS NULL AND pv.enabled = 1 AND (${conds.join(' OR ')})`, params).catch(() => []);
+        }
+        const byId = new Map();
+        const bySku = new Map();
+        for (const r of rows) {
+            if (!byId.has(Number(r.productVariantId)))
+                byId.set(Number(r.productVariantId), r);
+            if (r.sku && !bySku.has(String(r.sku)))
+                bySku.set(String(r.sku), r);
+        }
+        return lines.map(l => {
+            const hit = byId.get(Number(l.productVariantId)) || bySku.get(String(l.sku || '').trim());
+            const quantity = Math.max(1, Math.min(100000, Math.floor(Number(l.quantity) || 1)));
+            return hit
+                ? { productVariantId: Number(hit.productVariantId), sku: String(hit.sku || ''), description: String(hit.name || l.description || hit.sku), quantity, unitPricePence: Math.max(0, Math.floor(Number(hit.pricePence) || 0)) }
+                : { productVariantId: null, sku: String(l.sku || '').slice(0, 64), description: String(l.description || l.sku || 'Requested item').slice(0, 500), quantity, unitPricePence: 0 };
+        });
+    }
+    /**
+     * Public entry point: a storefront (or any site) posts what the customer
+     * wants; a `requested` quote lands in the admin inbox with catalogue
+     * lines pre-priced at list, the merchant is notified and the customer
+     * gets an acknowledgement carrying the reference. Never throws for
+     * bots: honeypot hits look successful and persist nothing.
+     */
+    async createRequest(channelId, input, clientKey) {
+        const cfg = await this.getConfig(channelId);
+        if (!cfg.acceptRequests)
+            return { ok: false, reason: 'Quote requests are not accepted on this channel' };
+        if (input.website)
+            return { ok: true, reference: '' };
+        const email = String(input.email || '').trim().toLowerCase().slice(0, 190);
+        if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email))
+            return { ok: false, reason: 'Please enter a valid email address' };
+        if (!this.requestAllowed(clientKey || email))
+            return { ok: false, reason: 'Too many requests — please try again later' };
+        const message = String(input.message || '').trim().slice(0, 2000);
+        const source = String(input.source || 'storefront').trim().slice(0, 64);
+        const rawLines = Array.isArray(input.lines) ? input.lines.slice(0, 50) : [];
+        let lines = await this.priceRequestedLines(channelId, rawLines.filter(l => l && (l.productVariantId || l.sku || l.description)));
+        if (!lines.length) {
+            if (!message)
+                return { ok: false, reason: 'Tell us what you need a quote for' };
+            lines = [{ productVariantId: null, sku: '', description: `Customer enquiry — see request: ${message.slice(0, 120)}`, quantity: 1, unitPricePence: 0 }];
+        }
+        const [existingCustomer] = await this.db.query(`SELECT id FROM customer WHERE emailAddress = ? AND deletedAt IS NULL LIMIT 1`, [email]).catch(() => []);
+        const q = await this.createQuote(channelId, {
+            customerId: (existingCustomer === null || existingCustomer === void 0 ? void 0 : existingCustomer.id) ? Number(existingCustomer.id) : null,
+            customerName: String(input.name || '').trim().slice(0, 190) || email,
+            customerEmail: email,
+            customerCompany: String(input.company || '').trim().slice(0, 190),
+            customerPhone: String(input.phone || '').trim().slice(0, 64),
+            lines,
+        }, `customer:${email}`);
+        await this.db.query(`UPDATE quotation SET status='requested', requestMessage=?, requestSource=?, requestedAt=NOW(), updatedAt=NOW() WHERE id = ?`, [message, source, q.id]);
+        await this.logEvent(q.id, 'requested', `Requested by the customer via ${source}${message ? ` — "${message.slice(0, 200)}"` : ''}`, email);
+        const summary = lines.map(l => `${l.quantity} × ${l.description}${l.unitPricePence ? ` @ ${(0, pricing_1.formatMoney)(l.unitPricePence, q.currency)}` : ''}`).join('\n');
+        const indicative = lines.some(l => l.unitPricePence > 0) ? ` — indicative ${(0, pricing_1.formatMoney)(q.totalPence, q.currency)} at list` : '';
+        await this.notifyMerchant(q, cfg, `New quote request ${q.reference} from ${q.customerCompany || q.customerName}`, `${q.customerName} <${email}>${q.customerCompany ? ` (${q.customerCompany})` : ''}${q.customerPhone ? `, ${q.customerPhone}` : ''} asked for a quote via ${source}${indicative}.\n\n` +
+            `${summary}\n\n${message ? `Message:\n${message}\n\n` : ''}Admin: open Quotations → ${q.reference}, price it and click Send.`);
+        await this.sendRequestAck(q, cfg, summary);
+        return { ok: true, reference: q.reference };
+    }
+    /** Best-effort acknowledgement to the customer (never fails the request). */
+    async sendRequestAck(q, cfg, summary) {
+        const smtp = this.smtpSettings();
+        if (!smtp || !cfg.requestAckBody)
+            return;
+        const vars = {
+            customerName: q.customerName || 'there', reference: q.reference, businessName: cfg.businessName || '', summary,
+        };
+        const text = String(cfg.requestAckBody).replace(/\{\{\s*(\w+)\s*\}\}/g, (_m, k) => { var _a; return (_a = vars[k]) !== null && _a !== void 0 ? _a : ''; });
+        try {
+            const transporter = nodemailer.createTransport({
+                host: smtp.host, port: smtp.port, secure: smtp.port === 465, auth: { user: smtp.user, pass: smtp.pass },
+            });
+            await transporter.sendMail({
+                from: cfg.businessName ? `"${cfg.businessName.replace(/"/g, '')}" <${smtp.from}>` : smtp.from,
+                to: q.customerEmail,
+                replyTo: cfg.replyTo || cfg.notifyEmail || undefined,
+                subject: `We've received your quote request (${q.reference})`,
+                text,
+            });
+            await this.logEvent(q.id, 'ack', `Acknowledgement emailed to ${q.customerEmail}`);
+        }
+        catch (e) {
+            core_1.Logger.warn(`request acknowledgement failed: ${e.message}`, loggerCtx);
+        }
+    }
     // ── Product search for the editor ───────────────────────────────────
     async searchVariants(channelId, term) {
         const like = `%${String(term || '').slice(0, 80)}%`;
@@ -761,8 +911,10 @@ let QuotationService = class QuotationService {
         const [last30] = await this.db.query(`SELECT COUNT(*) AS sent, SUM(CASE WHEN status IN ('accepted','converted') THEN 1 ELSE 0 END) AS won
              FROM quotation ${where ? where + ' AND' : 'WHERE'} sentAt > DATE_SUB(NOW(), INTERVAL 30 DAY)`, params);
         const sent30 = Number((last30 === null || last30 === void 0 ? void 0 : last30.sent) || 0);
+        const [req] = await this.db.query(`SELECT COUNT(*) AS n, MIN(requestedAt) AS oldest FROM quotation ${where ? where + ' AND' : 'WHERE'} status = 'requested'`, params);
         return {
             byStatus,
+            requests: { open: Number((req === null || req === void 0 ? void 0 : req.n) || 0), oldestAt: (req === null || req === void 0 ? void 0 : req.oldest) || null },
             avgResponseHours: (resp === null || resp === void 0 ? void 0 : resp.avgSeconds) ? Math.round(Number(resp.avgSeconds) / 360) / 10 : null,
             last30: { sent: sent30, won: Number((last30 === null || last30 === void 0 ? void 0 : last30.won) || 0), winRate: sent30 ? Math.round((Number((last30 === null || last30 === void 0 ? void 0 : last30.won) || 0) / sent30) * 100) : null },
         };

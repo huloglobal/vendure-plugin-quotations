@@ -1,4 +1,4 @@
-export type QuoteStatus = 'draft' | 'sent' | 'viewed' | 'accepted' | 'declined' | 'expired' | 'converted' | 'cancelled';
+export type QuoteStatus = 'requested' | 'draft' | 'sent' | 'viewed' | 'accepted' | 'declined' | 'expired' | 'converted' | 'cancelled';
 export type DiscountType = 'none' | 'percent' | 'fixed';
 export interface QuoteLineInput {
     productVariantId?: number | null;
@@ -63,6 +63,30 @@ export interface QuoteChannelConfig {
     phone: string;
     addressText: string;
     footerNote: string;
+    /** accept customer-initiated quote requests via POST /quotations/request */
+    acceptRequests: boolean;
+    /** plain-text acknowledgement emailed to the customer when a request lands */
+    requestAckBody: string;
+}
+/** A customer-initiated request, posted by a storefront (public, unauthenticated). */
+export interface QuoteRequestLineInput {
+    productVariantId?: number | string | null;
+    sku?: string;
+    description?: string;
+    quantity?: number;
+}
+export interface QuoteRequestInput {
+    name: string;
+    email: string;
+    company?: string;
+    phone?: string;
+    /** free-text requirements / message from the customer */
+    message?: string;
+    /** where the request came from, e.g. "basket", "calculator", "product:office-2021" */
+    source?: string;
+    lines?: QuoteRequestLineInput[];
+    /** honeypot — any value means a bot filled the form */
+    website?: string;
 }
 export declare const DEFAULT_CONFIG: Omit<QuoteChannelConfig, 'channelId' | 'channelCode'>;
 export interface QuotationsPluginOptions {

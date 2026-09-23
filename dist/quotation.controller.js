@@ -64,6 +64,25 @@ let QuotationController = class QuotationController {
             done: result.ok,
         }));
     }
+    // ── Public: customer-initiated quote requests ───────────────────────
+    /** Storefronts POST here (JSON). Channel from the `vendure-token` header
+     *  or `channelToken` in the body; falls back to the default channel. */
+    async publicRequest(req, body, res) {
+        var _a;
+        const token = String(req.headers['vendure-token'] || (body === null || body === void 0 ? void 0 : body.channelToken) || '');
+        const channelId = await this.service.channelIdForToken(token);
+        const forwarded = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+        const clientKey = forwarded || req.ip || String((body === null || body === void 0 ? void 0 : body.email) || '');
+        try {
+            const result = await this.service.createRequest(channelId, body || {}, clientKey);
+            if (!result.ok)
+                return res.status(((_a = result.reason) === null || _a === void 0 ? void 0 : _a.startsWith('Too many')) ? 429 : 400).json({ ok: false, message: result.reason });
+            return res.status(200).json({ ok: true, reference: result.reference, message: result.reference ? `Thanks — your request ${result.reference} is with our team.` : 'Thanks — your request is with our team.' });
+        }
+        catch (e) {
+            return res.status(500).json({ ok: false, message: 'Could not record the request right now — please try again shortly.' });
+        }
+    }
     notFoundHtml() {
         return `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <div style="font-family:Arial,sans-serif;max-width:520px;margin:60px auto;padding:24px;text-align:center;color:#0f172a">
@@ -399,6 +418,15 @@ __decorate([
     __metadata("design:paramtypes", [String, Object, Object]),
     __metadata("design:returntype", Promise)
 ], QuotationController.prototype, "publicRespond", null);
+__decorate([
+    (0, common_1.Post)('request'),
+    __param(0, (0, common_1.Req)()),
+    __param(1, (0, common_1.Body)()),
+    __param(2, (0, common_1.Res)()),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [Object, Object, Object]),
+    __metadata("design:returntype", Promise)
+], QuotationController.prototype, "publicRequest", null);
 __decorate([
     (0, common_1.Get)('meta'),
     __param(0, (0, core_1.Ctx)()),
