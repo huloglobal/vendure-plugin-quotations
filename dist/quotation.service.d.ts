@@ -47,6 +47,11 @@ export declare class QuotationService implements OnModuleInit {
     private logEvent;
     quoteUrl(token: string): string;
     private smtpSettings;
+    private mailer;
+    /** One pooled transport per SMTP configuration, with sane timeouts (nodemailer defaults are 2 min / 10 min). */
+    private transporter;
+    /** sendMail with a hard deadline so a stuck SMTP host cannot hold a request or the cron. */
+    private sendWithDeadline;
     sendQuote(quoteId: number, actor: string): Promise<{
         ok: boolean;
         reason?: string;
@@ -94,7 +99,7 @@ export declare class QuotationService implements OnModuleInit {
     }>;
     /** Best-effort acknowledgement to the customer (never fails the request). */
     private sendRequestAck;
-    searchVariants(channelId: number, term: string): Promise<any[]>;
+    searchVariants(channelId: number, term: string, lang?: string): Promise<any[]>;
     /** Administrators for the "send as" picker. */
     searchStaff(term: string): Promise<any[]>;
     /** The signed-in administrator, for defaulting the "send as" picker. */

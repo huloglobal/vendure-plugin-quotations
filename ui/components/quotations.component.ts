@@ -1,4 +1,4 @@
-import { Component, OnInit, ChangeDetectorRef } from '@angular/core';
+import { Component, OnInit, OnDestroy, ChangeDetectorRef } from '@angular/core';
 import { HttpClient } from '@angular/common/http';
 import { NotificationService } from '@vendure/admin-ui/core';
 
@@ -617,7 +617,7 @@ interface QuoteLine {
     .swatch.on { border-color: var(--color-primary-500, #1d4ed8); box-shadow: 0 0 0 2px rgba(29,78,216,.25); }
     `],
 })
-export class QuotationsComponent implements OnInit {
+export class QuotationsComponent implements OnInit, OnDestroy {
     loading = true;
     busy = false;
     meta: any = null;
@@ -867,9 +867,10 @@ export class QuotationsComponent implements OnInit {
     searchVariants() {
         clearTimeout(this.searchTimer);
         if (!this.variantSearch || this.variantSearch.length < 2) { this.variantResults = []; return; }
+        const term = this.variantSearch;
         this.searchTimer = setTimeout(() => {
             this.http.get<any[]>('/quotations/variants/search', { params: { channelId: this.editing.channelId, q: this.variantSearch } })
-                .subscribe({ next: r => { this.variantResults = r || []; this.cdr.markForCheck(); }, error: () => undefined });
+                .subscribe({ next: r => { if (this.variantSearch !== term) return; this.variantResults = r || []; this.cdr.markForCheck(); }, error: () => undefined });
         }, 250);
     }
 
@@ -889,9 +890,10 @@ export class QuotationsComponent implements OnInit {
     searchCustomers() {
         clearTimeout(this.custTimer);
         if (!this.customerSearch || this.customerSearch.length < 2) { this.customerResults = []; return; }
+        const term = this.customerSearch;
         this.custTimer = setTimeout(() => {
             this.http.get<any[]>('/quotations/customers/search', { params: { q: this.customerSearch } })
-                .subscribe({ next: r => { this.customerResults = r || []; this.cdr.markForCheck(); }, error: () => undefined });
+                .subscribe({ next: r => { if (this.customerSearch !== term) return; this.customerResults = r || []; this.cdr.markForCheck(); }, error: () => undefined });
         }, 250);
     }
 
@@ -908,9 +910,10 @@ export class QuotationsComponent implements OnInit {
     searchStaff() {
         clearTimeout(this.staffTimer);
         if (!this.staffSearch || this.staffSearch.length < 1) { this.staffResults = []; return; }
+        const term = this.staffSearch;
         this.staffTimer = setTimeout(() => {
             this.http.get<any[]>('/quotations/staff/search', { params: { q: this.staffSearch } })
-                .subscribe({ next: r => { this.staffResults = r || []; this.cdr.markForCheck(); }, error: () => undefined });
+                .subscribe({ next: r => { if (this.staffSearch !== term) return; this.staffResults = r || []; this.cdr.markForCheck(); }, error: () => undefined });
         }, 250);
     }
 
@@ -1128,7 +1131,7 @@ export class QuotationsComponent implements OnInit {
     }
     private startClaimPoll() { this.stopClaimPoll(); this.claimTimer = setInterval(() => this.checkClaim(false), 15000); }
     private stopClaimPoll() { if (this.claimTimer) { clearInterval(this.claimTimer); this.claimTimer = null; } }
-    ngOnDestroy() { this.stopClaimPoll(); }
+    ngOnDestroy() { this.stopClaimPoll(); clearTimeout(this.searchTimer); clearTimeout(this.custTimer); clearTimeout(this.staffTimer); }
 
     portalOpening = false;
     licenceLabel(): string {

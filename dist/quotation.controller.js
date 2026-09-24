@@ -45,7 +45,7 @@ let QuotationController = class QuotationController {
     // ── Public: the customer quote page ────────────────────────────────
     async publicQuote(token, res) {
         const q = await this.service.markViewed(String(token || ''));
-        if (!q || q.status === 'draft')
+        if (!q || q.status === 'draft' || q.status === 'requested')
             return res.status(404).type('html').send(this.notFoundHtml());
         const cfg = await this.service.getConfig(q.channelId);
         return res.type('html').send((0, templates_1.renderQuotePage)(q, cfg));
@@ -71,8 +71,8 @@ let QuotationController = class QuotationController {
         var _a;
         const token = String(req.headers['vendure-token'] || (body === null || body === void 0 ? void 0 : body.channelToken) || '');
         const channelId = await this.service.channelIdForToken(token);
-        const forwarded = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
-        const clientKey = forwarded || req.ip || String((body === null || body === void 0 ? void 0 : body.email) || '');
+        // req.ip is already the client address (the host trusts its proxy); a header any client can set is not.
+        const clientKey = req.ip || String((body === null || body === void 0 ? void 0 : body.email) || '');
         try {
             const result = await this.service.createRequest(channelId, body || {}, clientKey);
             if (!result.ok)
@@ -218,6 +218,7 @@ let QuotationController = class QuotationController {
             const base = (process.env.HULO_LICENCE_EVAL_URL || 'https://elite.charity/licence/eval/register').replace(/\/register$/, '');
             const resp = await fetch(`${base}/lead`, {
                 method: 'POST',
+                signal: AbortSignal.timeout(8000),
                 headers: { 'content-type': 'application/json' },
                 body: JSON.stringify({ plugin: plugin_1.QuotationsPlugin.getPackageName(), instanceId, email }),
             });

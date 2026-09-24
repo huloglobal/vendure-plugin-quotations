@@ -32,7 +32,7 @@ export class QuotationController {
     @Get('quote/:token')
     async publicQuote(@Param('token') token: string, @Res() res: Response) {
         const q = await this.service.markViewed(String(token || ''));
-        if (!q || q.status === 'draft') return res.status(404).type('html').send(this.notFoundHtml());
+        if (!q || q.status === 'draft' || q.status === 'requested') return res.status(404).type('html').send(this.notFoundHtml());
         const cfg = await this.service.getConfig(q.channelId);
         return res.type('html').send(renderQuotePage(q, cfg));
     }
@@ -59,8 +59,8 @@ export class QuotationController {
     async publicRequest(@Req() req: Request, @Body() body: any, @Res() res: Response) {
         const token = String(req.headers['vendure-token'] || body?.channelToken || '');
         const channelId = await this.service.channelIdForToken(token);
-        const forwarded = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
-        const clientKey = forwarded || req.ip || String(body?.email || '');
+        // req.ip is already the client address (the host trusts its proxy); a header any client can set is not.
+        const clientKey = req.ip || String(body?.email || '');
         try {
             const result = await this.service.createRequest(channelId, body || {}, clientKey);
             if (!result.ok) return res.status(result.reason?.startsWith('Too many') ? 429 : 400).json({ ok: false, message: result.reason });
@@ -203,6 +203,7 @@ export class QuotationController {
             const base = (process.env.HULO_LICENCE_EVAL_URL || 'https://elite.charity/licence/eval/register').replace(/\/register$/, '');
             const resp = await fetch(`${base}/lead`, {
                 method: 'POST',
+                signal: AbortSignal.timeout(8_000),
                 headers: { 'content-type': 'application/json' },
                 body: JSON.stringify({ plugin: QuotationsPlugin.getPackageName(), instanceId, email }),
             });

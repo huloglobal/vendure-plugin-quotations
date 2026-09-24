@@ -21,7 +21,7 @@ export class QuotationCrons {
     async hourly() {
         if (this.processContext.isServer) return;
         if (getOptions().disableCron) return;
-        if (this.runInFlight) return;
+        if (this.runInFlight) { Logger.warn('hourly tick skipped — previous run still in progress', loggerCtx); return; }
         this.runInFlight = true;
         try {
             await this.service.expireOverdue();

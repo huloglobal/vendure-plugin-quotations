@@ -32,8 +32,10 @@ let QuotationCrons = class QuotationCrons {
             return;
         if ((0, plugin_1.getOptions)().disableCron)
             return;
-        if (this.runInFlight)
+        if (this.runInFlight) {
+            core_1.Logger.warn('hourly tick skipped — previous run still in progress', loggerCtx);
             return;
+        }
         this.runInFlight = true;
         try {
             await this.service.expireOverdue();

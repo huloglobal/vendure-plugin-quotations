@@ -12,7 +12,8 @@ function lineTotal(line) {
     const qty = Math.max(0, Math.floor(line.quantity || 0));
     const unit = Math.max(0, Math.floor(line.unitPricePence || 0));
     const disc = Math.min(100, Math.max(0, Number(line.lineDiscountPercent || 0)));
-    return roundPence(qty * unit * (1 - disc / 100));
+    // Integer arithmetic before the single rounding step: (1 - 33/100) is not exactly 0.67 in floating point.
+    return Math.round((qty * unit * (100 - disc)) / 100);
 }
 /**
  * subtotal (Σ discounted lines, ex-VAT)
@@ -24,14 +25,14 @@ function quoteTotals(lines, discountType, discountValue, vatRate) {
     let discountPence = 0;
     if (discountType === 'percent') {
         const pct = Math.min(100, Math.max(0, Number(discountValue || 0)));
-        discountPence = roundPence((subTotalPence * pct) / 100);
+        discountPence = Math.round((subTotalPence * pct) / 100);
     }
     else if (discountType === 'fixed') {
         discountPence = Math.min(subTotalPence, Math.max(0, Math.floor(discountValue || 0)));
     }
     const netPence = subTotalPence - discountPence;
     const rate = Math.min(100, Math.max(0, Number(vatRate || 0)));
-    const vatPence = roundPence((netPence * rate) / 100);
+    const vatPence = Math.round((netPence * rate) / 100);
     return { subTotalPence, discountPence, vatPence, totalPence: netPence + vatPence };
 }
 const CURRENCY_SYMBOLS = {

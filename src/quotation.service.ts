@@ -132,6 +132,10 @@ export class QuotationService implements OnModuleInit {
                 INDEX idx_q_reference (reference),
                 INDEX idx_q_email (customerEmail)
             )`);
+        // A duplicate reference must fail loudly rather than silently coexist.
+        await this.db.query(`ALTER TABLE quotation ADD UNIQUE INDEX IF NOT EXISTS uq_q_channel_ref (channelId, reference)`).catch((e: any) => Logger.warn(`could not add unique reference index: ${e.message}`, loggerCtx));
+        // expireOverdue / stats filter on status + validUntil without a channel.
+        await this.db.query(`ALTER TABLE quotation ADD INDEX IF NOT EXISTS idx_q_status_valid (status, validUntil)`).catch(() => undefined);
         await this.db.query(`ALTER TABLE quotation ADD COLUMN IF NOT EXISTS preparedByName VARCHAR(190) NOT NULL DEFAULT ''`);
         await this.db.query(`ALTER TABLE quotation ADD COLUMN IF NOT EXISTS preparedByEmail VARCHAR(190) NOT NULL DEFAULT ''`);
         await this.db.query(`ALTER TABLE quotation_config ADD COLUMN IF NOT EXISTS notifyOnView TINYINT NOT NULL DEFAULT 0`);
@@ -202,7 +206,7 @@ export class QuotationService implements OnModuleInit {
     }
 
     async getConfig(channelId: number): Promise<QuoteChannelConfig> {
-        const rows = await this.db.query(`SELECT * FROM quotation_config WHERE channelId = ?`, [channelId]).catch(() => []);
+        const rows = await this.db.query(`SELECT * FROM quotation_config WHERE channelId = ?`, [channelId]);
         return rows.length ? this.rowToConfig(rows[0]) : { ...DEFAULT_CONFIG, channelId };
     }
 
@@ -232,10 +236,10 @@ export class QuotationService implements OnModuleInit {
                 addressText=VALUES(addressText), footerNote=VALUES(footerNote),
                 acceptRequests=VALUES(acceptRequests), requestAckBody=VALUES(requestAckBody)`,
             [c.channelId, c.numberPrefix || 'Q-', Math.max(1, Number(c.nextNumber) || 1),
-             Math.max(1, Number(c.defaultValidityDays) || 30), Number(c.defaultVatRate) || 0, c.defaultTerms || '',
+             Math.max(1, Number(c.defaultValidityDays) || 30), Number(c.defaultVatRate) || 0, String(c.defaultTerms || '').slice(0, 4000),
              c.businessName || '', c.replyTo || '', c.notifyEmail || '', (c.currency || 'GBP').toUpperCase().slice(0, 3),
              c.logoUrl || '', c.accentColor || '#1d4ed8', c.chaserEnabled ? 1 : 0, Math.max(1, Number(c.chaserAfterDays) || 3),
-             Math.max(0, Number(c.expiryReminderDays) || 0), c.emailSubject || '', c.emailBody || '', c.notifyOnView ? 1 : 0,
+             Math.max(0, Number(c.expiryReminderDays) || 0), String(c.emailSubject || '').slice(0, 300), String(c.emailBody || '').slice(0, 4000), c.notifyOnView ? 1 : 0,
              String(c.websiteUrl || '').slice(0, 300), String(c.phone || '').slice(0, 64),
              String(c.addressText || '').slice(0, 500), String(c.footerNote || '').slice(0, 500),
              c.acceptRequests === false ? 0 : 1, String(c.requestAckBody || '').slice(0, 4000)],
@@ -247,16 +251,25 @@ export class QuotationService implements OnModuleInit {
     /** Atomically claims the next quote number for a channel. */
     private async nextReference(channelId: number): Promise<string> {
         const cfg = await this.getConfig(channelId);
-        // Ensure the row exists, then bump atomically.
+        // Make sure the config row exists (no-op when it does).
         await this.db.query(
             `INSERT INTO quotation_config (channelId, nextNumber) VALUES (?, ?)
-             ON DUPLICATE KEY UPDATE nextNumber = nextNumber + 1`,
-            [channelId, cfg.nextNumber + 1], { conflictColumns: ['channelId'] });
-        const [row] = await this.db.query(`SELECT numberPrefix, nextNumber FROM quotation_config WHERE channelId = ?`, [channelId]);
-        const n = Number(row?.nextNumber ?? cfg.nextNumber + 1) - 1;
-        const prefix = row?.numberPrefix || cfg.numberPrefix || 'Q-';
-        const year = new Date().getFullYear();
-        return `${prefix}${year}-${String(n).padStart(4, '0')}`;
+             ON DUPLICATE KEY UPDATE nextNumber = nextNumber`,
+            [channelId, cfg.nextNumber], { conflictColumns: ['channelId'] });
+        // Claim a number with a compare-and-set so two concurrent creates can
+        // never read the same value (portable across MariaDB and Postgres).
+        for (let attempt = 0; attempt < 20; attempt++) {
+            const [row] = await this.db.query(`SELECT numberPrefix, nextNumber FROM quotation_config WHERE channelId = ?`, [channelId]);
+            const current = Number(row?.nextNumber || 1);
+            const res = await this.db.query(
+                `UPDATE quotation_config SET nextNumber = ? WHERE channelId = ? AND nextNumber = ?`,
+                [current + 1, channelId, current], { needAffected: true });
+            if (Number(res?.affectedRows || 0) === 1) {
+                const prefix = row?.numberPrefix || cfg.numberPrefix || 'Q-';
+                return `${prefix}${new Date().getFullYear()}-${String(current).padStart(4, '0')}`;
+            }
+        }
+        throw new Error('Could not allocate a quote number — please try again');
     }
 
     // ── CRUD ────────────────────────────────────────────────────────────
@@ -294,7 +307,7 @@ export class QuotationService implements OnModuleInit {
             [channelId, reference, token, input.customerId || null,
              String(input.customerName || '').slice(0, 190), String(input.customerEmail || '').toLowerCase().slice(0, 190),
              String(input.customerCompany || '').slice(0, 190), String(input.customerPhone || '').slice(0, 64),
-             String(input.notes || ''), String(input.internalNotes || ''), input.terms ?? cfg.defaultTerms,
+             String(input.notes || '').slice(0, 20_000), String(input.internalNotes || '').slice(0, 20_000), String(input.terms ?? cfg.defaultTerms ?? '').slice(0, 20_000),
              vatRate, discountType, discountValue, (input.currency || cfg.currency || 'GBP').toUpperCase().slice(0, 3),
              validityDays, totals.subTotalPence, totals.discountPence, totals.vatPence, totals.totalPence,
              actor.slice(0, 190),
@@ -309,14 +322,14 @@ export class QuotationService implements OnModuleInit {
 
     private async replaceLines(quoteId: number, lines: QuoteLineInput[]): Promise<void> {
         await this.db.query(`DELETE FROM quotation_line WHERE quoteId = ?`, [quoteId]);
-        let pos = 0;
-        for (const l of lines) {
-            await this.db.query(
-                `INSERT INTO quotation_line (quoteId, position, productVariantId, sku, description, quantity, unitPricePence, lineDiscountPercent, totalPence)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-                [quoteId, pos++, l.productVariantId || null, l.sku || '', l.description, l.quantity,
-                 l.unitPricePence, l.lineDiscountPercent || 0, lineTotal(l)]);
-        }
+        if (!lines.length) return;
+        // One statement for all lines: the window in which a quote has partial lines is a single INSERT.
+        const placeholders = lines.map(() => '(?, ?, ?, ?, ?, ?, ?, ?, ?)').join(',');
+        const params = lines.flatMap((l, pos) => [quoteId, pos, l.productVariantId || null, l.sku || '', l.description, l.quantity,
+            l.unitPricePence, l.lineDiscountPercent || 0, lineTotal(l)]);
+        await this.db.query(
+            `INSERT INTO quotation_line (quoteId, position, productVariantId, sku, description, quantity, unitPricePence, lineDiscountPercent, totalPence)
+             VALUES ${placeholders}`, params);
     }
 
     async updateQuote(quoteId: number, input: QuoteInput, actor: string): Promise<any> {
@@ -331,19 +344,22 @@ export class QuotationService implements OnModuleInit {
         const discountType = input.discountType || 'none';
         const discountValue = Number(input.discountValue || 0);
         const totals = quoteTotals(lines, discountType, discountValue, vatRate);
+        // Validity only moves when the editor actually sets it; a typo fix must not push expiry out.
+        const newValidity = Number(input.validityDays);
+        const touchValidity = Number.isFinite(newValidity) && newValidity > 0;
         await this.db.query(
             `UPDATE quotation SET customerId=?, customerName=?, customerEmail=?, customerCompany=?, customerPhone=?,
                 notes=?, internalNotes=?, terms=?, vatRate=?, discountType=?, discountValue=?, currency=?,
-                validUntil=DATE_ADD(NOW(), INTERVAL ? DAY),
+                validUntil=${touchValidity ? 'DATE_ADD(NOW(), INTERVAL ? DAY)' : 'validUntil'},
                 subTotalPence=?, discountPence=?, vatPence=?, totalPence=?,
                 preparedByName=?, preparedByEmail=?, updatedAt=NOW()
              WHERE id = ?`,
             [input.customerId || null, String(input.customerName || '').slice(0, 190),
              String(input.customerEmail || '').toLowerCase().slice(0, 190), String(input.customerCompany || '').slice(0, 190),
-             String(input.customerPhone || '').slice(0, 64), String(input.notes || ''), String(input.internalNotes || ''),
-             input.terms ?? existing.terms, vatRate, discountType, discountValue,
+             String(input.customerPhone || '').slice(0, 64), String(input.notes || '').slice(0, 20_000), String(input.internalNotes || '').slice(0, 20_000),
+             String(input.terms ?? existing.terms ?? '').slice(0, 20_000), vatRate, discountType, discountValue,
              (input.currency || existing.currency).toUpperCase().slice(0, 3),
-             Math.max(1, Number(input.validityDays) || 30),
+             ...(touchValidity ? [Math.max(1, Math.floor(newValidity))] : []),
              totals.subTotalPence, totals.discountPence, totals.vatPence, totals.totalPence,
              String((input as any).preparedByName || '').slice(0, 190), String((input as any).preparedByEmail || '').toLowerCase().slice(0, 190),
              quoteId]);
@@ -386,7 +402,12 @@ export class QuotationService implements OnModuleInit {
         }, actor);
         if (asRevision) {
             await this.db.query(`UPDATE quotation SET revisionOf = ? WHERE id = ?`, [quoteId, created.id]);
-            await this.logEvent(quoteId, 'duplicated', `Revision ${created.reference} created`, actor);
+            // The superseded quote must not remain acceptable alongside its revision.
+            const closed = await this.db.query(
+                `UPDATE quotation SET status='cancelled', updatedAt=NOW() WHERE id = ? AND status IN ('draft','requested','sent','viewed')`,
+                [quoteId], { needAffected: true });
+            await this.logEvent(quoteId, Number(closed?.affectedRows || 0) ? 'cancelled' : 'duplicated',
+                `Revision ${created.reference} created${Number(closed?.affectedRows || 0) ? ' — this quote is superseded' : ''}`, actor);
         } else {
             await this.logEvent(quoteId, 'duplicated', `Duplicated as ${created.reference}`, actor);
         }
@@ -454,6 +475,35 @@ export class QuotationService implements OnModuleInit {
         return null;
     }
 
+    private mailer: { key: string; transport: any } | null = null;
+
+    /** One pooled transport per SMTP configuration, with sane timeouts (nodemailer defaults are 2 min / 10 min). */
+    private transporter(smtp: { host: string; port: number; user: string; pass: string }) {
+        const key = `${smtp.host}:${smtp.port}:${smtp.user}`;
+        if (this.mailer?.key !== key) {
+            try { this.mailer?.transport?.close?.(); } catch { /* ignore */ }
+            this.mailer = {
+                key,
+                transport: nodemailer.createTransport({
+                    host: smtp.host, port: smtp.port, secure: smtp.port === 465,
+                    auth: { user: smtp.user, pass: smtp.pass },
+                    pool: true, maxConnections: 2, maxMessages: 100,
+                    connectionTimeout: 10_000, greetingTimeout: 10_000, socketTimeout: 30_000,
+                } as any),
+            };
+        }
+        return this.mailer.transport;
+    }
+
+    /** sendMail with a hard deadline so a stuck SMTP host cannot hold a request or the cron. */
+    private sendWithDeadline(transport: any, message: any, ms = 30_000): Promise<void> {
+        let timer: any;
+        return Promise.race([
+            transport.sendMail(message).then(() => undefined),
+            new Promise<void>((_, reject) => { timer = setTimeout(() => reject(new Error(`SMTP send timed out after ${ms / 1000}s`)), ms); }),
+        ]).finally(() => clearTimeout(timer));
+    }
+
     async sendQuote(quoteId: number, actor: string): Promise<{ ok: boolean; reason?: string }> {
         const q = await this.getQuote(quoteId);
         if (!q) return { ok: false, reason: 'Quote not found' };
@@ -479,7 +529,7 @@ export class QuotationService implements OnModuleInit {
             businessName: cfg.businessName || 'our team',
             staffName: q.preparedByName || cfg.businessName || 'our team',
             total: formatMoney(q.totalPence, q.currency),
-            validUntil: q.validUntil ? new Date(q.validUntil).toISOString().slice(0, 10) : '',
+            validUntil: q.validUntil ? new Date(q.validUntil).toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric' }) : '',
             quoteUrl: url,
         };
         let subject = cfg.emailSubject || DEFAULT_CONFIG.emailSubject;
@@ -493,16 +543,13 @@ export class QuotationService implements OnModuleInit {
         }
         const render = (t: string) => t.replace(/\{\{(\w+)\}\}/g, (_m, k) => (vars as any)[k] ?? '');
         try {
-            const transporter = nodemailer.createTransport({
-                host: smtp.host, port: smtp.port, secure: smtp.port === 465,
-                auth: { user: smtp.user, pass: smtp.pass },
-            });
+            const transporter = this.transporter(smtp);
             // Send as the member of staff who prepared the quote: their name
             // fronts the From header and replies go straight to them.
             const senderName = q.preparedByName
                 ? (cfg.businessName ? `${q.preparedByName} — ${cfg.businessName}` : q.preparedByName)
                 : (cfg.businessName || '');
-            await transporter.sendMail({
+            await this.sendWithDeadline(transporter, {
                 from: senderName ? `"${senderName.replace(/"/g, "'")}" <${smtp.from}>` : smtp.from,
                 to: overrideTo || q.customerEmail,
                 replyTo: q.preparedByEmail || cfg.replyTo || undefined,
@@ -525,11 +572,7 @@ export class QuotationService implements OnModuleInit {
         const to = targets.join(', ');
         if (!smtp || !to) return;
         try {
-            const transporter = nodemailer.createTransport({
-                host: smtp.host, port: smtp.port, secure: smtp.port === 465,
-                auth: { user: smtp.user, pass: smtp.pass },
-            });
-            await transporter.sendMail({ from: smtp.from, to, subject, text });
+            await this.sendWithDeadline(this.transporter(smtp), { from: smtp.from, to, subject, text });
         } catch (e: any) {
             Logger.warn(`merchant notification failed: ${e.message}`, loggerCtx);
         }
@@ -540,14 +583,19 @@ export class QuotationService implements OnModuleInit {
         const q = await this.getQuoteByToken(token);
         if (!q) return null;
         if (q.status === 'sent') {
-            await this.db.query(`UPDATE quotation SET status='viewed', viewedAt=COALESCE(viewedAt, NOW()), updatedAt=NOW() WHERE id = ?`, [q.id]);
-            await this.logEvent(q.id, 'viewed', 'Opened by the customer', q.customerEmail);
+            // Conditional so two parallel first views produce one event and one notification.
+            const res = await this.db.query(
+                `UPDATE quotation SET status='viewed', viewedAt=COALESCE(viewedAt, NOW()), updatedAt=NOW() WHERE id = ? AND status='sent'`,
+                [q.id], { needAffected: true });
             q.status = 'viewed';
-            const cfg = await this.getConfig(q.channelId);
-            if (cfg.notifyOnView) {
-                await this.notifyMerchant(q, cfg,
-                    `Quote ${q.reference} was just opened`,
-                    `${q.customerName} <${q.customerEmail}> opened quote ${q.reference} (${formatMoney(q.totalPence, q.currency)}) for the first time — a good moment to follow up.`);
+            if (Number(res?.affectedRows || 0) === 1) {
+                await this.logEvent(q.id, 'viewed', 'Opened by the customer', q.customerEmail);
+                const cfg = await this.getConfig(q.channelId);
+                if (cfg.notifyOnView) {
+                    void this.notifyMerchant(q, cfg,
+                        `Quote ${q.reference} was just opened`,
+                        `${q.customerName} <${q.customerEmail}> opened quote ${q.reference} (${formatMoney(q.totalPence, q.currency)}) for the first time — a good moment to follow up.`);
+                }
             }
         }
         return q;
@@ -557,8 +605,11 @@ export class QuotationService implements OnModuleInit {
         const q = await this.getQuoteByToken(token);
         if (!q) return { ok: false, reason: 'Quote not found' };
         if (!OPEN_STATUSES.includes(q.status)) return { ok: false, reason: `This quote is ${q.status} and can no longer be responded to` };
-        if (q.validUntil && new Date(q.validUntil) < new Date()) {
-            await this.db.query(`UPDATE quotation SET status='expired', updatedAt=NOW() WHERE id = ?`, [q.id]);
+        // One clock decides expiry: the database's, the same one the hourly sweep uses.
+        const expired = await this.db.query(
+            `UPDATE quotation SET status='expired', updatedAt=NOW() WHERE id = ? AND validUntil IS NOT NULL AND validUntil < NOW() AND status IN ('sent','viewed')`,
+            [q.id], { needAffected: true });
+        if (Number(expired?.affectedRows || 0) === 1) {
             await this.logEvent(q.id, 'expired', 'Response attempted after expiry');
             return { ok: false, reason: 'This quote has expired — contact us and we will refresh it' };
         }
@@ -566,14 +617,18 @@ export class QuotationService implements OnModuleInit {
         const cleanComment = String(comment || '').trim().slice(0, 1000);
         if (action === 'accept' && !cleanName) return { ok: false, reason: 'Please type your name to accept — it acts as your signature' };
         const status = action === 'accept' ? 'accepted' : 'declined';
-        await this.db.query(
-            `UPDATE quotation SET status=?, respondedAt=NOW(), acceptedBy=?, responseComment=?, updatedAt=NOW() WHERE id = ?`,
-            [status, action === 'accept' ? cleanName : '', cleanComment, q.id]);
+        const done = await this.db.query(
+            `UPDATE quotation SET status=?, respondedAt=NOW(), acceptedBy=?, responseComment=?, updatedAt=NOW() WHERE id = ? AND status IN ('sent','viewed')`,
+            [status, action === 'accept' ? cleanName : '', cleanComment, q.id], { needAffected: true });
+        if (Number(done?.affectedRows || 0) !== 1) {
+            const now = await this.getQuote(q.id);
+            return { ok: false, reason: `This quote is ${now?.status || 'no longer open'} and can no longer be responded to` };
+        }
         await this.logEvent(q.id, status, action === 'accept'
             ? `Accepted by "${cleanName}"${cleanComment ? ` — ${cleanComment}` : ''}`
             : `Declined${cleanComment ? ` — ${cleanComment}` : ''}`, q.customerEmail);
         const cfg = await this.getConfig(q.channelId);
-        await this.notifyMerchant(q, cfg,
+        void this.notifyMerchant(q, cfg,
             `Quote ${q.reference} ${status} — ${formatMoney(q.totalPence, q.currency)}`,
             `${q.customerName} <${q.customerEmail}> ${status} quote ${q.reference} (${formatMoney(q.totalPence, q.currency)}).` +
             (action === 'accept' ? `\nSigned: ${cleanName}` : '') +
@@ -594,6 +649,10 @@ export class QuotationService implements OnModuleInit {
         const q = await this.getQuote(quoteId);
         if (!q) return { ok: false, reason: 'Quote not found' };
         if (q.status !== 'accepted') return { ok: false, reason: 'Only accepted quotes can be converted' };
+        // Claim the quote before creating anything, so a double click or a retried request cannot make two draft orders.
+        const claim = await this.db.query(`UPDATE quotation SET status='converted', updatedAt=NOW() WHERE id = ? AND status='accepted'`, [quoteId], { needAffected: true });
+        if (Number(claim?.affectedRows || 0) !== 1) return { ok: false, reason: 'This quote is already being converted' };
+        const revert = () => this.db.query(`UPDATE quotation SET status='accepted', updatedAt=NOW() WHERE id = ? AND status='converted' AND convertedOrderId IS NULL`, [quoteId]).catch(() => undefined);
         try {
             const draft = await this.orderService.createDraft(ctx);
             let catalogueTotalWithTax = 0;
@@ -601,6 +660,7 @@ export class QuotationService implements OnModuleInit {
                 if (!line.productVariantId) continue;
                 const result: any = await this.orderService.addItemToOrder(ctx, draft.id, line.productVariantId, line.quantity);
                 if (result?.errorCode) {
+                    await revert();
                     return { ok: false, reason: `Could not add "${line.description}": ${result.message || result.errorCode}` };
                 }
             }
@@ -616,10 +676,11 @@ export class QuotationService implements OnModuleInit {
                     taxLines: [],
                 } as any);
             }
-            await this.db.query(`UPDATE quotation SET status='converted', convertedOrderId=?, updatedAt=NOW() WHERE id = ?`, [draft.id, quoteId]);
+            await this.db.query(`UPDATE quotation SET convertedOrderId=?, updatedAt=NOW() WHERE id = ?`, [draft.id, quoteId]);
             await this.logEvent(quoteId, 'converted', `Draft order ${fresh?.code || draft.id} created`, actor);
             return { ok: true, orderId: Number(draft.id), orderCode: fresh?.code };
         } catch (e: any) {
+            await revert();
             Logger.error(`convert failed for quote ${quoteId}: ${e.message}`, loggerCtx);
             return { ok: false, reason: e.message };
         }
@@ -635,7 +696,13 @@ export class QuotationService implements OnModuleInit {
         if (hits.length >= REQUESTS_PER_HOUR) { this.requestHits.set(clientKey, hits); return false; }
         hits.push(now);
         this.requestHits.set(clientKey, hits);
-        if (this.requestHits.size > 5000) this.requestHits.clear();
+        if (this.requestHits.size > 5000) {
+            // Evict idle keys first; never wipe live counters (that let a flood reset everyone).
+            for (const [k, v] of this.requestHits) if (!v.length || now - v[v.length - 1] > 3600_000) this.requestHits.delete(k);
+            if (this.requestHits.size > 5000) {
+                for (const k of Array.from(this.requestHits.keys()).slice(0, this.requestHits.size - 4000)) if (k !== clientKey) this.requestHits.delete(k);
+            }
+        }
         return true;
     }
 
@@ -653,20 +720,21 @@ export class QuotationService implements OnModuleInit {
     }
 
     /** Live catalogue lookup for requested lines (by variant id or SKU). */
-    private async priceRequestedLines(channelId: number, lines: QuoteRequestLineInput[]): Promise<QuoteLineInput[]> {
+    private async priceRequestedLines(channelId: number, lines: QuoteRequestLineInput[], lang = 'en'): Promise<QuoteLineInput[]> {
         const ids = [...new Set(lines.map(l => Number(l.productVariantId)).filter(n => Number.isInteger(n) && n > 0))];
         const skus = [...new Set(lines.map(l => String(l.sku || '').trim().slice(0, 64)).filter(Boolean))];
         let rows: any[] = [];
         if (ids.length || skus.length) {
-            const conds: string[] = []; const params: any[] = [channelId];
+            const conds: string[] = []; const params: any[] = [lang, channelId];
             if (ids.length) { conds.push(`pv.id IN (${ids.map(() => '?').join(',')})`); params.push(...ids); }
             if (skus.length) { conds.push(`pv.sku IN (${skus.map(() => '?').join(',')})`); params.push(...skus); }
             rows = await this.db.query(
-                `SELECT pv.id AS productVariantId, pv.sku, pvt.name AS name, pvp.price AS pricePence
+                `SELECT pv.id AS productVariantId, pv.sku, COALESCE(pvt.name, pvt_en.name) AS name, pvp.price AS pricePence
                  FROM product_variant pv
-                 JOIN product_variant_translation pvt ON pvt.baseId = pv.id AND pvt.languageCode = 'en'
+                 LEFT JOIN product_variant_translation pvt ON pvt.baseId = pv.id AND pvt.languageCode = ?
+                 LEFT JOIN product_variant_translation pvt_en ON pvt_en.baseId = pv.id AND pvt_en.languageCode = 'en'
                  JOIN product_variant_price pvp ON pvp.variantId = pv.id AND pvp.channelId = ?
-                 WHERE pv.deletedAt IS NULL AND pv.enabled = 1 AND (${conds.join(' OR ')})`, params).catch(() => []);
+                 WHERE pv.deletedAt IS NULL AND pv.enabled IS TRUE AND (${conds.join(' OR ')})`, params).catch((e: any) => { Logger.warn(`request pricing lookup failed: ${e?.message}`, loggerCtx); return []; });
         }
         const byId = new Map<number, any>(); const bySku = new Map<string, any>();
         for (const r of rows) {
@@ -695,7 +763,7 @@ export class QuotationService implements OnModuleInit {
         if (input.website) return { ok: true, reference: '' };
         const email = String(input.email || '').trim().toLowerCase().slice(0, 190);
         if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return { ok: false, reason: 'Please enter a valid email address' };
-        if (!this.requestAllowed(clientKey || email)) return { ok: false, reason: 'Too many requests — please try again later' };
+        if (!this.requestAllowed(clientKey || email) || !this.requestAllowed(`email:${email}`)) return { ok: false, reason: 'Too many requests — please try again later' };
         const message = String(input.message || '').trim().slice(0, 2000);
         const source = String(input.source || 'storefront').trim().slice(0, 64);
         const rawLines = Array.isArray(input.lines) ? input.lines.slice(0, 50) : [];
@@ -720,11 +788,11 @@ export class QuotationService implements OnModuleInit {
         await this.logEvent(q.id, 'requested', `Requested by the customer via ${source}${message ? ` — "${message.slice(0, 200)}"` : ''}`, email);
         const summary = lines.map(l => `${l.quantity} × ${l.description}${l.unitPricePence ? ` @ ${formatMoney(l.unitPricePence, q.currency)}` : ''}`).join('\n');
         const indicative = lines.some(l => l.unitPricePence > 0) ? ` — indicative ${formatMoney(q.totalPence, q.currency)} at list` : '';
-        await this.notifyMerchant(q, cfg,
+        void this.notifyMerchant(q, cfg,
             `New quote request ${q.reference} from ${q.customerCompany || q.customerName}`,
             `${q.customerName} <${email}>${q.customerCompany ? ` (${q.customerCompany})` : ''}${q.customerPhone ? `, ${q.customerPhone}` : ''} asked for a quote via ${source}${indicative}.\n\n` +
             `${summary}\n\n${message ? `Message:\n${message}\n\n` : ''}Admin: open Quotations → ${q.reference}, price it and click Send.`);
-        await this.sendRequestAck(q, cfg, summary);
+        void this.sendRequestAck(q, cfg, summary).catch((e: any) => Logger.warn(`request acknowledgement failed: ${e?.message}`, loggerCtx));
         return { ok: true, reference: q.reference };
     }
 
@@ -737,10 +805,8 @@ export class QuotationService implements OnModuleInit {
         };
         const text = String(cfg.requestAckBody).replace(/\{\{\s*(\w+)\s*\}\}/g, (_m, k) => vars[k] ?? '');
         try {
-            const transporter = nodemailer.createTransport({
-                host: smtp.host, port: smtp.port, secure: smtp.port === 465, auth: { user: smtp.user, pass: smtp.pass },
-            });
-            await transporter.sendMail({
+            const transporter = this.transporter(smtp);
+            await this.sendWithDeadline(transporter, {
                 from: cfg.businessName ? `"${cfg.businessName.replace(/"/g, '')}" <${smtp.from}>` : smtp.from,
                 to: q.customerEmail,
                 replyTo: cfg.replyTo || cfg.notifyEmail || undefined,
@@ -754,16 +820,18 @@ export class QuotationService implements OnModuleInit {
     }
 
     // ── Product search for the editor ───────────────────────────────────
-    async searchVariants(channelId: number, term: string): Promise<any[]> {
-        const like = `%${String(term || '').slice(0, 80)}%`;
+    async searchVariants(channelId: number, term: string, lang = 'en'): Promise<any[]> {
+        const t = String(term || '').slice(0, 80);
+        // SKU matches by prefix so the index can help; names still match anywhere.
         return this.db.query(
-            `SELECT pv.id AS productVariantId, pv.sku, pvt.name AS name, pvp.price AS pricePence
+            `SELECT pv.id AS productVariantId, pv.sku, COALESCE(pvt.name, pvt_en.name) AS name, pvp.price AS pricePence
              FROM product_variant pv
-             JOIN product_variant_translation pvt ON pvt.baseId = pv.id AND pvt.languageCode = 'en'
+             LEFT JOIN product_variant_translation pvt ON pvt.baseId = pv.id AND pvt.languageCode = ?
+             LEFT JOIN product_variant_translation pvt_en ON pvt_en.baseId = pv.id AND pvt_en.languageCode = 'en'
              JOIN product_variant_price pvp ON pvp.variantId = pv.id AND pvp.channelId = ?
-             WHERE pv.deletedAt IS NULL AND pv.enabled = 1 AND (pvt.name LIKE ? OR pv.sku LIKE ?)
-             ORDER BY pvt.name ASC LIMIT 20`,
-            [channelId, like, like]).catch(() => []);
+             WHERE pv.deletedAt IS NULL AND pv.enabled IS TRUE AND (COALESCE(pvt.name, pvt_en.name) LIKE ? OR pv.sku LIKE ?)
+             ORDER BY name ASC LIMIT 20`,
+            [lang, channelId, `%${t}%`, `${t}%`]).catch((e: any) => { Logger.warn(`variant search failed: ${e?.message}`, loggerCtx); return []; });
     }
 
     /** Administrators for the "send as" picker. */
@@ -817,7 +885,7 @@ export class QuotationService implements OnModuleInit {
             businessName: cfg.businessName || 'our team',
             staffName: q.preparedByName || cfg.businessName || 'our team',
             total: formatMoney(q.totalPence, q.currency),
-            validUntil: q.validUntil ? new Date(q.validUntil).toISOString().slice(0, 10) : '',
+            validUntil: q.validUntil ? new Date(q.validUntil).toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric' }) : '',
             quoteUrl: url,
         };
         const render = (t: string) => t.replace(/\{\{(\w+)\}\}/g, (_m, k) => vars[k] ?? '');
@@ -868,14 +936,13 @@ export class QuotationService implements OnModuleInit {
         for (const cfg of configs) {
             if (cfg.chaserEnabled) {
                 const rows = await this.db.query(
-                    `SELECT id FROM quotation
+                    `SELECT * FROM quotation
                      WHERE channelId = ? AND status = 'sent' AND chaserSentAt IS NULL
                        AND sentAt IS NOT NULL AND sentAt < DATE_SUB(NOW(), INTERVAL ? DAY)
                        AND (validUntil IS NULL OR validUntil > NOW()) LIMIT 25`,
                     [cfg.channelId, cfg.chaserAfterDays]);
                 for (const r of rows) {
-                    const q = await this.getQuote(r.id);
-                    const res = await this.deliverEmail(q, cfg, 'chaser');
+                    const res = await this.deliverEmail(r, cfg, 'chaser');
                     if (res.ok) {
                         await this.db.query(`UPDATE quotation SET chaserSentAt=NOW() WHERE id = ?`, [r.id]);
                         await this.logEvent(r.id, 'chaser_sent', 'Unopened-quote reminder emailed');
@@ -885,14 +952,13 @@ export class QuotationService implements OnModuleInit {
             }
             if (cfg.expiryReminderDays > 0) {
                 const rows = await this.db.query(
-                    `SELECT id FROM quotation
+                    `SELECT * FROM quotation
                      WHERE channelId = ? AND status IN ('sent','viewed') AND expiryReminderSentAt IS NULL
                        AND validUntil IS NOT NULL AND validUntil > NOW()
                        AND validUntil < DATE_ADD(NOW(), INTERVAL ? DAY) LIMIT 25`,
                     [cfg.channelId, cfg.expiryReminderDays]);
                 for (const r of rows) {
-                    const q = await this.getQuote(r.id);
-                    const res = await this.deliverEmail(q, cfg, 'expiry');
+                    const res = await this.deliverEmail(r, cfg, 'expiry');
                     if (res.ok) {
                         await this.db.query(`UPDATE quotation SET expiryReminderSentAt=NOW() WHERE id = ?`, [r.id]);
                         await this.logEvent(r.id, 'expiry_reminder_sent', 'Expiry reminder emailed');
