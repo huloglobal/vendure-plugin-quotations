@@ -6,6 +6,9 @@ import { QuotationsPlugin, getOptions } from './plugin';
 
 const loggerCtx = 'Quotations';
 
+/** Upper bound for one hourly pass; a stuck pass is logged and the guard released. */
+const HOURLY_DEADLINE_MS = 15 * 60_000;
+
 @Injectable()
 export class QuotationCrons {
     constructor(private service: QuotationService, private processContext: ProcessContext) {}
@@ -23,15 +26,29 @@ export class QuotationCrons {
         if (getOptions().disableCron) return;
         if (this.runInFlight) { Logger.warn('hourly tick skipped — previous run still in progress', loggerCtx); return; }
         this.runInFlight = true;
-        try {
+        // A run that never returns (a stalled SMTP or DB call) must not block
+        // every later hour: give it a deadline, log it, and free the guard.
+        // The chaser sends are per-quote conditional updates, so a late
+        // completion cannot double-send.
+        let step = 'expireOverdue';
+        const run = (async () => {
             await this.service.expireOverdue();
             if (QuotationsPlugin.hasPremiumAccess()) {
+                step = 'runChasers';
                 const r = await this.service.runChasers();
                 if (r.chasers || r.expiryReminders) {
                     Logger.info(`sent ${r.chasers} chaser(s) + ${r.expiryReminders} expiry reminder(s)`, loggerCtx);
                 }
             }
+        })();
+        let timer: NodeJS.Timeout | undefined;
+        const deadline = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error(`hourly run exceeded ${HOURLY_DEADLINE_MS / 60_000} min in ${step}`)), HOURLY_DEADLINE_MS); });
+        try {
+            await Promise.race([run, deadline]);
+        } catch (e: any) {
+            Logger.error(`quotations hourly run failed: ${e?.message || e}`, loggerCtx);
         } finally {
+            if (timer) clearTimeout(timer);
             this.runInFlight = false;
         }
     }

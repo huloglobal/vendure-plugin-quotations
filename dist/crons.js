@@ -16,6 +16,8 @@ const core_1 = require("@vendure/core");
 const quotation_service_1 = require("./quotation.service");
 const plugin_1 = require("./plugin");
 const loggerCtx = 'Quotations';
+/** Upper bound for one hourly pass; a stuck pass is logged and the guard released. */
+const HOURLY_DEADLINE_MS = 15 * 60000;
 let QuotationCrons = class QuotationCrons {
     constructor(service, processContext) {
         this.service = service;
@@ -37,16 +39,32 @@ let QuotationCrons = class QuotationCrons {
             return;
         }
         this.runInFlight = true;
-        try {
+        // A run that never returns (a stalled SMTP or DB call) must not block
+        // every later hour: give it a deadline, log it, and free the guard.
+        // The chaser sends are per-quote conditional updates, so a late
+        // completion cannot double-send.
+        let step = 'expireOverdue';
+        const run = (async () => {
             await this.service.expireOverdue();
             if (plugin_1.QuotationsPlugin.hasPremiumAccess()) {
+                step = 'runChasers';
                 const r = await this.service.runChasers();
                 if (r.chasers || r.expiryReminders) {
                     core_1.Logger.info(`sent ${r.chasers} chaser(s) + ${r.expiryReminders} expiry reminder(s)`, loggerCtx);
                 }
             }
+        })();
+        let timer;
+        const deadline = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(`hourly run exceeded ${HOURLY_DEADLINE_MS / 60000} min in ${step}`)), HOURLY_DEADLINE_MS); });
+        try {
+            await Promise.race([run, deadline]);
+        }
+        catch (e) {
+            core_1.Logger.error(`quotations hourly run failed: ${(e === null || e === void 0 ? void 0 : e.message) || e}`, loggerCtx);
         }
         finally {
+            if (timer)
+                clearTimeout(timer);
             this.runInFlight = false;
         }
     }
