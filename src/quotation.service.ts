@@ -10,6 +10,7 @@ import * as crypto from 'crypto';
 import * as nodemailer from 'nodemailer';
 import { adapterFor, LicenceStore, PurchaseClaimClient } from '@huloglobal/vendure-licence-sdk';
 
+import { pickCatalogueSource, CatalogueSource } from './catalogue-search';
 import { formatMoney, lineTotal, quoteTotals } from './pricing';
 import { renderQuoteEmailText, renderQuoteEmailHtml } from './templates';
 import {
@@ -254,7 +255,7 @@ export class QuotationService implements OnModuleInit {
         // Make sure the config row exists (no-op when it does).
         await this.db.query(
             `INSERT INTO quotation_config (channelId, nextNumber) VALUES (?, ?)
-             ON DUPLICATE KEY UPDATE nextNumber = nextNumber`,
+             ON DUPLICATE KEY UPDATE nextNumber = quotation_config.nextNumber`,
             [channelId, cfg.nextNumber], { conflictColumns: ['channelId'] });
         // Claim a number with a compare-and-set so two concurrent creates can
         // never read the same value (portable across MariaDB and Postgres).
@@ -731,10 +732,10 @@ export class QuotationService implements OnModuleInit {
             rows = await this.db.query(
                 `SELECT pv.id AS productVariantId, pv.sku, COALESCE(pvt.name, pvt_en.name) AS name, pvp.price AS pricePence
                  FROM product_variant pv
-                 LEFT JOIN product_variant_translation pvt ON pvt.baseId = pv.id AND pvt.languageCode = ?
-                 LEFT JOIN product_variant_translation pvt_en ON pvt_en.baseId = pv.id AND pvt_en.languageCode = 'en'
-                 JOIN product_variant_price pvp ON pvp.variantId = pv.id AND pvp.channelId = ?
-                 WHERE pv.deletedAt IS NULL AND pv.enabled IS TRUE AND (${conds.join(' OR ')})`, params).catch((e: any) => { Logger.warn(`request pricing lookup failed: ${e?.message}`, loggerCtx); return []; });
+                 LEFT JOIN product_variant_translation pvt ON pvt.\`baseId\` = pv.id AND pvt.\`languageCode\` = ?
+                 LEFT JOIN product_variant_translation pvt_en ON pvt_en.\`baseId\` = pv.id AND pvt_en.\`languageCode\` = 'en'
+                 JOIN product_variant_price pvp ON pvp.\`variantId\` = pv.id AND pvp.\`channelId\` = ?
+                 WHERE pv.\`deletedAt\` IS NULL AND pv.enabled IS TRUE AND (${conds.join(' OR ')})`, params).catch((e: any) => { Logger.warn(`request pricing lookup failed: ${e?.message}`, loggerCtx); return []; });
         }
         const byId = new Map<number, any>(); const bySku = new Map<string, any>();
         for (const r of rows) {
@@ -773,7 +774,7 @@ export class QuotationService implements OnModuleInit {
             lines = [{ productVariantId: null, sku: '', description: `Customer enquiry — see request: ${message.slice(0, 120)}`, quantity: 1, unitPricePence: 0 }];
         }
         const [existingCustomer] = await this.db.query(
-            `SELECT id FROM customer WHERE emailAddress = ? AND deletedAt IS NULL LIMIT 1`, [email]).catch(() => []);
+            `SELECT id FROM customer WHERE \`emailAddress\` = ? AND \`deletedAt\` IS NULL LIMIT 1`, [email]).catch(() => []);
         const q = await this.createQuote(channelId, {
             customerId: existingCustomer?.id ? Number(existingCustomer.id) : null,
             customerName: String(input.name || '').trim().slice(0, 190) || email,
@@ -820,16 +821,49 @@ export class QuotationService implements OnModuleInit {
     }
 
     // ── Product search for the editor ───────────────────────────────────
+    /** Per channel+language: which catalogue the search reads (see catalogue-search.ts); re-checked every minute. */
+    private catalogueSources = new Map<string, { at: number; pick: CatalogueSource }>();
+
+    private async catalogueSource(channelId: number, lang: string): Promise<CatalogueSource> {
+        const key = `${channelId}:${lang}`;
+        const hit = this.catalogueSources.get(key);
+        if (hit && Date.now() - hit.at < 60_000) return hit.pick;
+        // Missing table (no default search plugin) or any other failure → live variant tables.
+        const langs = await this.db.query(
+            `SELECT DISTINCT \`languageCode\` AS languageCode FROM search_index_item WHERE \`channelId\` = ? AND \`languageCode\` IN (?, 'en')`,
+            [channelId, lang]).catch(() => []);
+        const pick = pickCatalogueSource(langs, lang);
+        if (this.catalogueSources.size > 200) this.catalogueSources.clear();
+        this.catalogueSources.set(key, { at: Date.now(), pick });
+        return pick;
+    }
+
     async searchVariants(channelId: number, term: string, lang = 'en'): Promise<any[]> {
         const t = String(term || '').slice(0, 80);
+        const pick = await this.catalogueSource(channelId, lang);
         // SKU matches by prefix so the index can help; names still match anywhere.
+        if (pick.source === 'index') {
+            // The search index already carries the translated variant name per channel and language, so no
+            // translation joins; the variant row is still checked so a stale index cannot offer a deleted or
+            // disabled variant, and the price comes from the same channel price row as the fallback query.
+            const rows = await this.db.query(
+                `SELECT si.\`productVariantId\` AS productVariantId, si.sku, si.\`productVariantName\` AS name, pvp.price AS pricePence
+                 FROM search_index_item si
+                 JOIN product_variant pv ON pv.id = si.\`productVariantId\` AND pv.\`deletedAt\` IS NULL AND pv.enabled IS TRUE
+                 JOIN product_variant_price pvp ON pvp.\`variantId\` = si.\`productVariantId\` AND pvp.\`channelId\` = si.\`channelId\`
+                 WHERE si.\`channelId\` = ? AND si.\`languageCode\` = ? AND si.enabled IS TRUE
+                   AND (si.\`productVariantName\` LIKE ? OR si.sku LIKE ?)
+                 ORDER BY name ASC LIMIT 20`,
+                [channelId, pick.languageCode, `%${t}%`, `${t}%`]).catch((e: any) => { Logger.warn(`variant search (index) failed: ${e?.message}`, loggerCtx); return null; });
+            if (rows) return rows;
+        }
         return this.db.query(
             `SELECT pv.id AS productVariantId, pv.sku, COALESCE(pvt.name, pvt_en.name) AS name, pvp.price AS pricePence
              FROM product_variant pv
-             LEFT JOIN product_variant_translation pvt ON pvt.baseId = pv.id AND pvt.languageCode = ?
-             LEFT JOIN product_variant_translation pvt_en ON pvt_en.baseId = pv.id AND pvt_en.languageCode = 'en'
-             JOIN product_variant_price pvp ON pvp.variantId = pv.id AND pvp.channelId = ?
-             WHERE pv.deletedAt IS NULL AND pv.enabled IS TRUE AND (COALESCE(pvt.name, pvt_en.name) LIKE ? OR pv.sku LIKE ?)
+             LEFT JOIN product_variant_translation pvt ON pvt.\`baseId\` = pv.id AND pvt.\`languageCode\` = ?
+             LEFT JOIN product_variant_translation pvt_en ON pvt_en.\`baseId\` = pv.id AND pvt_en.\`languageCode\` = 'en'
+             JOIN product_variant_price pvp ON pvp.\`variantId\` = pv.id AND pvp.\`channelId\` = ?
+             WHERE pv.\`deletedAt\` IS NULL AND pv.enabled IS TRUE AND (COALESCE(pvt.name, pvt_en.name) LIKE ? OR pv.sku LIKE ?)
              ORDER BY name ASC LIMIT 20`,
             [lang, channelId, `%${t}%`, `${t}%`]).catch((e: any) => { Logger.warn(`variant search failed: ${e?.message}`, loggerCtx); return []; });
     }
@@ -838,17 +872,17 @@ export class QuotationService implements OnModuleInit {
     async searchStaff(term: string): Promise<any[]> {
         const like = `%${String(term || '').slice(0, 80)}%`;
         return this.db.query(
-            `SELECT a.firstName, a.lastName, a.emailAddress, u.id AS userId
-             FROM administrator a JOIN \`user\` u ON u.id = a.userId
-             WHERE a.deletedAt IS NULL AND (a.firstName LIKE ? OR a.lastName LIKE ? OR a.emailAddress LIKE ?)
-             ORDER BY a.firstName ASC LIMIT 20`,
+            `SELECT a.\`firstName\` AS firstName, a.\`lastName\` AS lastName, a.\`emailAddress\` AS emailAddress, u.id AS userId
+             FROM administrator a JOIN \`user\` u ON u.id = a.\`userId\`
+             WHERE a.\`deletedAt\` IS NULL AND (a.\`firstName\` LIKE ? OR a.\`lastName\` LIKE ? OR a.\`emailAddress\` LIKE ?)
+             ORDER BY a.\`firstName\` ASC LIMIT 20`,
             [like, like, like]).catch(() => []);
     }
 
     /** The signed-in administrator, for defaulting the "send as" picker. */
     async staffForUser(userId: number): Promise<{ name: string; email: string } | null> {
         const [row] = await this.db.query(
-            `SELECT a.firstName, a.lastName, a.emailAddress FROM administrator a WHERE a.userId = ? AND a.deletedAt IS NULL LIMIT 1`,
+            `SELECT a.\`firstName\` AS firstName, a.\`lastName\` AS lastName, a.\`emailAddress\` AS emailAddress FROM administrator a WHERE a.\`userId\` = ? AND a.\`deletedAt\` IS NULL LIMIT 1`,
             [userId]).catch(() => []);
         if (!row) return null;
         return { name: [row.firstName, row.lastName].filter(Boolean).join(' '), email: row.emailAddress };
@@ -858,11 +892,11 @@ export class QuotationService implements OnModuleInit {
     async searchCustomers(term: string): Promise<any[]> {
         const like = `%${String(term || '').slice(0, 80)}%`;
         return this.db.query(
-            `SELECT id AS customerId, firstName, lastName, emailAddress, phoneNumber,
-                    (SELECT company FROM address WHERE customerId = customer.id AND company <> '' LIMIT 1) AS company
+            `SELECT id AS customerId, \`firstName\` AS firstName, \`lastName\` AS lastName, \`emailAddress\` AS emailAddress, \`phoneNumber\` AS phoneNumber,
+                    (SELECT company FROM address WHERE \`customerId\` = customer.id AND company <> '' LIMIT 1) AS company
              FROM customer
-             WHERE deletedAt IS NULL AND (firstName LIKE ? OR lastName LIKE ? OR emailAddress LIKE ?)
-             ORDER BY lastName ASC LIMIT 20`,
+             WHERE \`deletedAt\` IS NULL AND (\`firstName\` LIKE ? OR \`lastName\` LIKE ? OR \`emailAddress\` LIKE ?)
+             ORDER BY \`lastName\` ASC LIMIT 20`,
             [like, like, like]).catch(() => []);
     }
 

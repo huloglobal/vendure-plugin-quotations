@@ -18,6 +18,11 @@ Works on MySQL, MariaDB and PostgreSQL. Admin UI included (Quotes,
 editor with catalogue search, Settings). Licence activation in the admin,
 one-click in-app updates.
 
+Catalogue search in the editor reads Vendure's search index once the
+channel has been indexed (the default search plugin's `search_index_item`
+table) and falls back to the live product tables when it is empty or absent,
+so it works with or without the default search plugin.
+
 ## Install
 
 ```bash

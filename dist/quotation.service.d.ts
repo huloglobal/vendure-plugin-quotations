@@ -99,6 +99,9 @@ export declare class QuotationService implements OnModuleInit {
     }>;
     /** Best-effort acknowledgement to the customer (never fails the request). */
     private sendRequestAck;
+    /** Per channel+language: which catalogue the search reads (see catalogue-search.ts); re-checked every minute. */
+    private catalogueSources;
+    private catalogueSource;
     searchVariants(channelId: number, term: string, lang?: string): Promise<any[]>;
     /** Administrators for the "send as" picker. */
     searchStaff(term: string): Promise<any[]>;

@@ -1,4 +1,4 @@
-import { mergeConfig } from '@vendure/core';
+import { Logger, mergeConfig } from '@vendure/core';
 import { createTestEnvironment, registerInitializer, MysqlInitializer, testConfig } from '@vendure/testing';
 import { initialData } from '../../../e2e-shared/initial-data';
 import { QuotationsPlugin } from '../src/plugin';
@@ -42,6 +42,18 @@ run('@huloglobal/vendure-plugin-quotations (MariaDB)', () => {
     beforeAll(async () => { await server.init({ initialData, productsCsvPath: '', customerCount: 0 } as any); }, 120_000);
     afterAll(async () => { await server.destroy(); });
     const svc = () => (server as any).app.get(QuotationService) as QuotationService;
+
+    it('catalogue search runs on MariaDB without a search index (live variant tables) and never throws', async () => {
+        const warn = jest.spyOn(Logger, 'warn');
+        try {
+            const rows = await svc().searchVariants(1, 'anything');
+            expect(Array.isArray(rows)).toBe(true);
+            // A dialect/quoting error is caught inside searchVariants and logged — assert none happened.
+            expect(warn.mock.calls.map(c => String(c[0])).filter(m => m.includes('variant search'))).toEqual([]);
+        } finally {
+            warn.mockRestore();
+        }
+    });
 
     it('admin endpoints reject anonymous callers', async () => {
         for (const p of ['config', 'quotes', 'stats', 'meta']) {

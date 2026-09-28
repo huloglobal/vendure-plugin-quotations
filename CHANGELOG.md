@@ -5,6 +5,15 @@ documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) and this project
 adheres to [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.2] — 2026-09-28
+
+### Changed
+- The quote builder's catalogue search reads Vendure's search index (`search_index_item`) when the channel has been indexed: translated names, SKU and channel price live in one table, so no translation joins. It searches in the admin's language, falls back to English index rows, and to the live product-variant tables when the index is empty or absent (Elasticsearch hosts, before the first reindex). Results and their shape are unchanged; the decision is re-checked every minute.
+
+### Fixed
+- PostgreSQL: every camelCase column the plugin reads from Vendure's own tables (customers, administrators, addresses, variants, translations, prices) is now quoted, so catalogue search, request pricing, the customer and staff pickers and customer linking work on Postgres, where unquoted identifiers fold to lowercase. The config-row upsert no longer fails with an ambiguous column reference.
+- A PostgreSQL corpus test (`tests/pg-corpus.test.ts`, runs when `HULO_PG_URL` is set) extracts every SQL statement in `src/`, translates it with the SDK's dialect adapter and prepares it against a scratch database with quoted stand-ins for the Vendure tables, so a quoting or dialect regression fails the unit suite.
+
 ## [0.7.1] — 2026-09-24
 
 ### Fixed
