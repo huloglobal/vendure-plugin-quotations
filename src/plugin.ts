@@ -75,6 +75,8 @@ export class QuotationsPlugin {
     }
 
     private static licenceHost = '';
+    /** The key currently in force (env/init, admin-activated or claim-installed) — what the heartbeat reports. */
+    private static activeLicenceKey: string | null = null;
 
     /** Verify + apply a licence key at runtime (admin-UI activation).
      *  Identical checks to boot-time verification: signature, pluginId,
@@ -86,6 +88,7 @@ export class QuotationsPlugin {
         });
         if (status.valid) {
             QuotationsPlugin.licenceStatus = status;
+            QuotationsPlugin.activeLicenceKey = key;
             QuotationsPlugin.evalClient?.stop();
         }
         return status;
@@ -99,6 +102,7 @@ export class QuotationsPlugin {
             valid: false,
             message: 'No licence key configured. The plugin will run in unlicensed (degraded) mode.',
         } as LicenceStatus;
+        QuotationsPlugin.activeLicenceKey = null;
         if (QuotationsPlugin.evalClient) {
             QuotationsPlugin.evalClient.start();
         } else {
@@ -156,6 +160,7 @@ export class QuotationsPlugin {
             licenceKey: options.licenceKey, pluginId: PLUGIN_ID, host,
             publicKey: HULO_PUBLIC_KEY, revokedIds: QuotationsPlugin.revocation.getRevokedIds(),
         });
+        QuotationsPlugin.activeLicenceKey = QuotationsPlugin.licenceStatus.valid ? (options.licenceKey || null) : null;
         if (!QuotationsPlugin.licenceStatus.valid) {
             // Unlicensed: register the install (no premium is granted by this; the 14-day
             // evaluation. All premium paths stay enabled while it runs;
@@ -172,6 +177,10 @@ export class QuotationsPlugin {
             QuotationsPlugin.heartbeat = new Heartbeat({
                 packageName: PKG_NAME, packageVersion: PKG_VERSION,
                 licenceKey: options.licenceKey, publicKeyFingerprint: fingerprintPublicKey(HULO_PUBLIC_KEY),
+                // Admin-activated and claim-installed keys land after boot; the
+                // heartbeat reads the key in force on every ping so usage stats
+                // stay attached to the licence instead of "unlicensed".
+                licenceKeyProvider: () => QuotationsPlugin.activeLicenceKey,
             });
             QuotationsPlugin.heartbeat.start();
         }

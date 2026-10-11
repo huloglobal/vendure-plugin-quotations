@@ -71,6 +71,7 @@ let QuotationsPlugin = QuotationsPlugin_1 = class QuotationsPlugin {
         });
         if (status.valid) {
             QuotationsPlugin_1.licenceStatus = status;
+            QuotationsPlugin_1.activeLicenceKey = key;
             (_b = QuotationsPlugin_1.evalClient) === null || _b === void 0 ? void 0 : _b.stop();
         }
         return status;
@@ -83,6 +84,7 @@ let QuotationsPlugin = QuotationsPlugin_1 = class QuotationsPlugin {
             valid: false,
             message: 'No licence key configured. The plugin will run in unlicensed (degraded) mode.',
         };
+        QuotationsPlugin_1.activeLicenceKey = null;
         if (QuotationsPlugin_1.evalClient) {
             QuotationsPlugin_1.evalClient.start();
         }
@@ -149,6 +151,7 @@ let QuotationsPlugin = QuotationsPlugin_1 = class QuotationsPlugin {
             licenceKey: options.licenceKey, pluginId: PLUGIN_ID, host,
             publicKey: HULO_PUBLIC_KEY, revokedIds: QuotationsPlugin_1.revocation.getRevokedIds(),
         });
+        QuotationsPlugin_1.activeLicenceKey = QuotationsPlugin_1.licenceStatus.valid ? (options.licenceKey || null) : null;
         if (!QuotationsPlugin_1.licenceStatus.valid) {
             // Unlicensed: register the install (no premium is granted by this; the 14-day
             // evaluation. All premium paths stay enabled while it runs;
@@ -165,6 +168,10 @@ let QuotationsPlugin = QuotationsPlugin_1 = class QuotationsPlugin {
             QuotationsPlugin_1.heartbeat = new vendure_licence_sdk_1.Heartbeat({
                 packageName: PKG_NAME, packageVersion: PKG_VERSION,
                 licenceKey: options.licenceKey, publicKeyFingerprint: (0, vendure_licence_sdk_1.fingerprintPublicKey)(HULO_PUBLIC_KEY),
+                // Admin-activated and claim-installed keys land after boot; the
+                // heartbeat reads the key in force on every ping so usage stats
+                // stay attached to the licence instead of "unlicensed".
+                licenceKeyProvider: () => QuotationsPlugin_1.activeLicenceKey,
             });
             QuotationsPlugin_1.heartbeat.start();
         }
@@ -178,6 +185,8 @@ QuotationsPlugin.heartbeat = null;
 QuotationsPlugin.licenceStatus = null;
 QuotationsPlugin.evalClient = null;
 QuotationsPlugin.licenceHost = '';
+/** The key currently in force (env/init, admin-activated or claim-installed) — what the heartbeat reports. */
+QuotationsPlugin.activeLicenceKey = null;
 QuotationsPlugin.uiExtensions = {
     extensionPath: __dirname + '/../ui',
     ngModules: [

@@ -38,6 +38,8 @@ export declare class QuotationsPlugin {
      *  evaluation window get the full feature set. */
     static hasPremiumAccess(): boolean;
     private static licenceHost;
+    /** The key currently in force (env/init, admin-activated or claim-installed) — what the heartbeat reports. */
+    private static activeLicenceKey;
     /** Verify + apply a licence key at runtime (admin-UI activation).
      *  Identical checks to boot-time verification: signature, pluginId,
      *  domain binding, expiry, revocation list. Only applied when valid. */
