@@ -1,13 +1,45 @@
 import { OnModuleInit } from '@nestjs/common';
 import { ChannelService, OrderService, RequestContext, TransactionalConnection } from '@vendure/core';
-import { PurchaseClaimClient } from '@huloglobal/vendure-licence-sdk';
+import { PurchaseClaimClient, PluginPrefs, WeeklyDigest, DigestFormat, DigestMail, EvaluationState, LicenceStatus } from '@huloglobal/vendure-licence-sdk';
 import { QuoteChannelConfig, QuoteInput, QuotationsPluginOptions, QuoteRequestInput } from './types';
+/** What the free tier loses — shown on the admin banners and in the weekly report. */
+export declare const PREMIUM_FEATURES: string[];
+/** The usage figures this plugin reports (evaluation + heartbeat stats,
+ *  weekly report, dashboard widget). Keys are stable; every value is a
+ *  count, pence or percent for one period — never personal data. */
+export declare const STAT_DEFS: {
+    key: string;
+    label: string;
+    format: DigestFormat;
+}[];
+export interface SetupItem {
+    key: string;
+    label: string;
+    done: boolean;
+    hint: string;
+    tab?: string;
+    url?: string;
+    /** The item can be dismissed by the admin (stored as a pref). */
+    dismissible?: boolean;
+}
+/** Hooks the plugin class supplies so the service never imports it. */
+export interface DigestHooks {
+    tier: () => 'paid' | 'trial' | 'free';
+    licence: () => LicenceStatus | null;
+    evalState: () => EvaluationState | null;
+}
 export declare class QuotationService implements OnModuleInit {
     private connection;
     private channelService;
     private orderService;
     private options;
     private licenceStore;
+    /** Small per-plugin settings (weekly report recipient, dismissed set-up items, trial lead). */
+    readonly prefs: PluginPrefs;
+    private digestHooks;
+    private weeklyDigest;
+    initDigest(hooks: DigestHooks): WeeklyDigest;
+    digest(): WeeklyDigest | null;
     private purchaseClaim;
     initPurchaseClaim(hooks: {
         packageName: string;
@@ -133,7 +165,43 @@ export declare class QuotationService implements OnModuleInit {
         expiryReminders: number;
     }>;
     stats(channelId: number | null): Promise<any>;
-    /** Anonymous aggregates for evaluation-reminder emails. Numbers only. */
+    /**
+     * Counts for one period `[from, to)`:
+     *  - quotesCreated / quotesSent / requestsReceived — by their own timestamp
+     *  - quotesAccepted + valueWonPence — accepted (or since converted) with the
+     *    customer's response inside the period
+     *  - winRatePct — of the quotes *sent* in the period, the share accepted so far
+     * Every event also bumps `updatedAt`, so the scan is bounded by it.
+     */
+    periodStats(from: Date, to: Date): Promise<Record<string, number>>;
+    /** Anonymous aggregates for the last 30 days — the evaluation reminder
+     *  emails and the daily heartbeat. Numbers only, never personal data. */
     evalStats(): Promise<Record<string, number>>;
+    private toDigestStats;
+    /** Top three non-zero 30-day figures, formatted for the admin banner. */
+    recentStats(): Promise<{
+        label: string;
+        value: string;
+    }[]>;
+    /** Three headline figures for the dashboard widget (last 7 days). */
+    widgetStats(): Promise<{
+        label: string;
+        value: string;
+    }[]>;
+    private adminUrl;
+    /** Real checks against config, env and the quote table — drives the
+     *  card on the admin landing page and the weekly report's tips. */
+    setupChecklist(): Promise<{
+        items: SetupItem[];
+        complete: boolean;
+    }>;
+    dismissSetupItem(key: string): Promise<boolean>;
+    private collectDigest;
+    private sendDigest;
+    /** Merchant address, in order: a channel's notify / reply-to address,
+     *  the licence customer, the evaluation reminder lead. */
+    private digestDefaultRecipient;
+    /** This week's report rendered without sending it (admin "Preview"). */
+    digestPreview(): Promise<DigestMail>;
 }
 //# sourceMappingURL=quotation.service.d.ts.map

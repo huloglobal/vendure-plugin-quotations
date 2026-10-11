@@ -11,6 +11,18 @@ export declare class QuotationController {
     publicRequest(req: Request, body: any, res: Response): Promise<Response<any, Record<string, any>>>;
     private notFoundHtml;
     meta(ctx: RequestContext, res: Response): Promise<Response<any, Record<string, any>> | undefined>;
+    private tier;
+    setup(ctx: RequestContext, res: Response): Promise<Response<any, Record<string, any>> | undefined>;
+    /** Dismiss an optional checklist item (only the ones marked dismissible). */
+    setupDismiss(ctx: RequestContext, res: Response, body: any): Promise<Response<any, Record<string, any>> | undefined>;
+    digestSettings(ctx: RequestContext, res: Response): Promise<Response<any, Record<string, any>> | undefined>;
+    digestUpdate(ctx: RequestContext, res: Response, body: any): Promise<Response<any, Record<string, any>> | undefined>;
+    /** Send the week-to-date report now (does not move the weekly clock). */
+    digestSendTest(ctx: RequestContext, res: Response, body: any): Promise<Response<any, Record<string, any>> | undefined>;
+    /** This week's report as HTML, for the Preview button. */
+    digestPreview(ctx: RequestContext, res: Response): Promise<Response<any, Record<string, any>> | undefined>;
+    /** Light payload for the Admin dashboard widget (last 7 days). */
+    widget(ctx: RequestContext, res: Response): Promise<Response<any, Record<string, any>> | undefined>;
     licenceStatus(ctx: RequestContext, res: Response): Promise<Response<any, Record<string, any>> | undefined>;
     /** Admin-UI licence activation: verify + persist a key at runtime. */
     licenceActivate(ctx: RequestContext, res: Response, body: any): Promise<Response<any, Record<string, any>> | undefined>;

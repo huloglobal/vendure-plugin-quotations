@@ -1,4 +1,4 @@
-import { Type } from '@vendure/core';
+import { ProcessContext, Type } from '@vendure/core';
 import { LicenceStatus, UpdateChecker, EvaluationState } from '@huloglobal/vendure-licence-sdk';
 import { QuotationService } from './quotation.service';
 import { QuotationsPluginOptions } from './types';
@@ -21,6 +21,7 @@ export declare function getOptions(): QuotationsInitOptions;
  */
 export declare class QuotationsPlugin {
     private service;
+    private processContext;
     private static revocation;
     private static updateChecker;
     private static heartbeat;
@@ -45,9 +46,10 @@ export declare class QuotationsPlugin {
      *  (an env/init key, if any, is re-verified by the caller flow) and
      *  the evaluation clock resumes from wherever the server says it is. */
     static deactivateRuntimeLicence(): void;
-    constructor(service: QuotationService);
+    constructor(service: QuotationService, processContext: ProcessContext);
     /** Apply an admin-activated licence key persisted in the DB. Runs
-     *  after DI is up; an explicitly configured env/init key wins. */
+     *  after DI is up; an explicitly configured env/init key wins. Then
+     *  starts the weekly report scheduler on the worker. */
     onApplicationBootstrap(): Promise<void>;
     static init(options?: QuotationsInitOptions): Type<QuotationsPlugin>;
     static uiExtensions: {

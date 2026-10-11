@@ -1,4 +1,4 @@
-import { PluginCommonModule, Type, VendurePlugin } from '@vendure/core';
+import { PluginCommonModule, ProcessContext, Type, VendurePlugin } from '@vendure/core';
 import {
     fingerprintPublicKey, Heartbeat, LicenceStatus, RevocationChecker, UpdateChecker,
     verifyLicence, warnIfIncompatibleVendure, EvaluationClient, EvaluationState,
@@ -107,23 +107,39 @@ export class QuotationsPlugin {
         }
     }
 
-    constructor(private service: QuotationService) {
+    constructor(private service: QuotationService, private processContext: ProcessContext) {
         this.service.setOptions(cachedOptions);
-        // Anonymous aggregates for the (opt-in) evaluation reminder emails —
-        // "you sent N invitations during your trial" converts far better
-        // than generic copy. Numbers only, never personal data.
+        // Anonymous 30-day aggregates for the (opt-in) evaluation reminder
+        // emails and the daily heartbeat — "you sent N quotes" converts far
+        // better than generic copy, and licensed installs keep reporting so
+        // renewal mail can say what the plugin did. Numbers only, never
+        // personal data.
         QuotationsPlugin.evalClient?.setStatsProvider(() => this.service.evalStats());
+        QuotationsPlugin.heartbeat?.setStatsProvider(() => this.service.evalStats());
+        // Weekly "what Quotations did for you" report; tier/licence come from
+        // this class so the service never has to import it.
+        this.service.initDigest({
+            tier: () => QuotationsPlugin.isLicensed() ? 'paid' : (QuotationsPlugin.getEvalState()?.active ? 'trial' : 'free'),
+            licence: () => QuotationsPlugin.getLicenceStatus(),
+            evalState: () => QuotationsPlugin.getEvalState(),
+        });
     }
 
     /** Apply an admin-activated licence key persisted in the DB. Runs
-     *  after DI is up; an explicitly configured env/init key wins. */
+     *  after DI is up; an explicitly configured env/init key wins. Then
+     *  starts the weekly report scheduler on the worker. */
     async onApplicationBootstrap() {
-        if (QuotationsPlugin.isLicensed()) return;
-        const stored = await this.service.loadStoredLicenceKey();
-        if (stored) {
-            const st = QuotationsPlugin.activateRuntimeLicence(stored);
-            // eslint-disable-next-line no-console
-            if (st.valid) console.log(`[${PKG_NAME}] licence restored from admin activation — ${st.message}`);
+        try {
+            if (!QuotationsPlugin.isLicensed()) {
+                const stored = await this.service.loadStoredLicenceKey();
+                if (stored) {
+                    const st = QuotationsPlugin.activateRuntimeLicence(stored);
+                    // eslint-disable-next-line no-console
+                    if (st.valid) console.log(`[${PKG_NAME}] licence restored from admin activation — ${st.message}`);
+                }
+            }
+        } finally {
+            if (this.processContext.isWorker && !cachedOptions.disableCron) this.service.digest()?.start();
         }
     }
 

@@ -1,11 +1,14 @@
 import { Body, Controller, Delete, Get, Param, Post, Put, Query, Req, Res } from '@nestjs/common';
 import type { Request, Response } from 'express';
 import { Ctx, Permission, RequestContext } from '@vendure/core';
-import { performSelfUpdate, selfUpdateEnv, evalInstanceId, describeLicence } from '@huloglobal/vendure-licence-sdk';
+import { performSelfUpdate, selfUpdateEnv, evalInstanceId, describeLicence, licenceLifecycleNotice } from '@huloglobal/vendure-licence-sdk';
 
-import { QuotationService } from './quotation.service';
+import { QuotationService, PREMIUM_FEATURES } from './quotation.service';
 import { QuotationsPlugin } from './plugin';
 import { renderQuotePage } from './templates';
+
+const PLUGIN_ID = 'vendure-plugin-quotations';
+const BUY_URL = `https://elite.charity/licence/buy/${PLUGIN_ID}`;
 
 function denyUnlessAdmin(ctx: RequestContext, res: Response, write: boolean): boolean {
     const needed = write ? [Permission.UpdateSettings] : [Permission.ReadSettings];
@@ -19,7 +22,7 @@ function denyUnlessPremium(res: Response): boolean {
     res.status(402).json({
         error: 'licence-required',
         message: 'Sending, chasers and order conversion need a licence (or the 14-day evaluation). Drafting and previewing stay free.',
-        buyUrl: 'https://huloglobal.com/vendure-plugins/quotations/',
+        buyUrl: BUY_URL,
     });
     return true;
 }
@@ -83,16 +86,95 @@ export class QuotationController {
         if (denyUnlessAdmin(ctx, res, false)) return;
         const updater = QuotationsPlugin.getUpdateChecker();
         const licence = QuotationsPlugin.getLicenceStatus();
+        const evalState = QuotationsPlugin.getEvalState();
+        const summary = describeLicence(licence);
         return res.json({
             name: QuotationsPlugin.getPackageName(),
             version: QuotationsPlugin.getPackageVersion(),
             update: updater ? updater.getStatus() : null,
             selfUpdate: selfUpdateEnv(),
             licensed: !!licence?.valid,
-            licence: describeLicence(licence),
+            licence: summary,
             licenceMessage: licence?.valid ? '' : (licence?.message || 'No licence key configured'),
-            tier: licence?.valid ? 'paid' : (QuotationsPlugin.getEvalState()?.active ? 'trial' : 'free'),
-            eval: QuotationsPlugin.getEvalState(),
+            tier: this.tier(),
+            eval: evalState,
+            notice: licenceLifecycleNotice(summary, evalState, PLUGIN_ID),
+            premiumFeatures: PREMIUM_FEATURES,
+            recentStats: await this.service.recentStats(),
+            buyUrl: BUY_URL,
+        });
+    }
+
+    private tier(): 'paid' | 'trial' | 'free' {
+        return QuotationsPlugin.isLicensed() ? 'paid' : (QuotationsPlugin.getEvalState()?.active ? 'trial' : 'free');
+    }
+
+    // ── Admin: set-up checklist, weekly report, dashboard widget ───────
+    @Get('setup')
+    async setup(@Ctx() ctx: RequestContext, @Res() res: Response) {
+        if (denyUnlessAdmin(ctx, res, false)) return;
+        return res.json(await this.service.setupChecklist());
+    }
+
+    /** Dismiss an optional checklist item (only the ones marked dismissible). */
+    @Post('setup/dismiss')
+    async setupDismiss(@Ctx() ctx: RequestContext, @Res() res: Response, @Body() body: any) {
+        if (denyUnlessAdmin(ctx, res, true)) return;
+        const ok = await this.service.dismissSetupItem(String(body?.key || ''));
+        if (!ok) return res.status(400).json({ ok: false, message: 'That item cannot be dismissed' });
+        return res.json(await this.service.setupChecklist());
+    }
+
+    @Get('digest/settings')
+    async digestSettings(@Ctx() ctx: RequestContext, @Res() res: Response) {
+        if (denyUnlessAdmin(ctx, res, false)) return;
+        const d = this.service.digest();
+        if (!d) return res.status(503).json({ message: 'Weekly report not initialised' });
+        return res.json(await d.settings());
+    }
+
+    @Post('digest/settings')
+    async digestUpdate(@Ctx() ctx: RequestContext, @Res() res: Response, @Body() body: any) {
+        if (denyUnlessAdmin(ctx, res, true)) return;
+        const d = this.service.digest();
+        if (!d) return res.status(503).json({ message: 'Weekly report not initialised' });
+        const patch: { enabled?: boolean; recipient?: string | null } = {};
+        if (typeof body?.enabled === 'boolean') patch.enabled = body.enabled;
+        if (body && 'recipient' in body) patch.recipient = body.recipient === null ? null : String(body.recipient ?? '');
+        try { return res.json(await d.updateSettings(patch)); }
+        catch (e: any) { return res.status(400).json({ message: e?.message || 'Invalid settings' }); }
+    }
+
+    /** Send the week-to-date report now (does not move the weekly clock). */
+    @Post('digest/send-test')
+    async digestSendTest(@Ctx() ctx: RequestContext, @Res() res: Response, @Body() body: any) {
+        if (denyUnlessAdmin(ctx, res, true)) return;
+        const d = this.service.digest();
+        if (!d) return res.status(503).json({ sent: false, to: null, reason: 'Weekly report not initialised' });
+        const r = await d.sendNow(String(body?.to || '').trim() || null);
+        return res.json({ sent: r.sent, to: r.to, reason: r.reason, subject: r.preview.subject });
+    }
+
+    /** This week's report as HTML, for the Preview button. */
+    @Get('digest/preview')
+    async digestPreview(@Ctx() ctx: RequestContext, @Res() res: Response) {
+        if (denyUnlessAdmin(ctx, res, false)) return;
+        const mail = await this.service.digestPreview();
+        return res.type('html').send(mail.html);
+    }
+
+    /** Light payload for the Admin dashboard widget (last 7 days). */
+    @Get('widget')
+    async widget(@Ctx() ctx: RequestContext, @Res() res: Response) {
+        if (denyUnlessAdmin(ctx, res, false)) return;
+        const licence = QuotationsPlugin.getLicenceStatus();
+        const evalState = QuotationsPlugin.getEvalState();
+        const n = licenceLifecycleNotice(describeLicence(licence), evalState, PLUGIN_ID);
+        return res.json({
+            tier: this.tier(),
+            notice: n ? { kind: n.kind, message: n.message, daysLeft: n.daysLeft } : null,
+            stats: await this.service.widgetStats(),
+            route: '/extensions/quotations',
         });
     }
 
@@ -208,6 +290,8 @@ export class QuotationController {
                 body: JSON.stringify({ plugin: QuotationsPlugin.getPackageName(), instanceId, email }),
             });
             if (!resp.ok) return res.status(502).json({ error: 'upstream', status: resp.status });
+            // Remembered as the weekly report's last-resort recipient.
+            await this.service.prefs.set('eval.leadEmail', email.toLowerCase());
             return res.json({ ok: true });
         } catch (e: any) {
             return res.status(502).json({ error: e.message });

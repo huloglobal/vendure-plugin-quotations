@@ -91,26 +91,45 @@ let QuotationsPlugin = QuotationsPlugin_1 = class QuotationsPlugin {
             QuotationsPlugin_1.evalClient.start();
         }
     }
-    constructor(service) {
-        var _a;
+    constructor(service, processContext) {
+        var _a, _b;
         this.service = service;
+        this.processContext = processContext;
         this.service.setOptions(cachedOptions);
-        // Anonymous aggregates for the (opt-in) evaluation reminder emails —
-        // "you sent N invitations during your trial" converts far better
-        // than generic copy. Numbers only, never personal data.
+        // Anonymous 30-day aggregates for the (opt-in) evaluation reminder
+        // emails and the daily heartbeat — "you sent N quotes" converts far
+        // better than generic copy, and licensed installs keep reporting so
+        // renewal mail can say what the plugin did. Numbers only, never
+        // personal data.
         (_a = QuotationsPlugin_1.evalClient) === null || _a === void 0 ? void 0 : _a.setStatsProvider(() => this.service.evalStats());
+        (_b = QuotationsPlugin_1.heartbeat) === null || _b === void 0 ? void 0 : _b.setStatsProvider(() => this.service.evalStats());
+        // Weekly "what Quotations did for you" report; tier/licence come from
+        // this class so the service never has to import it.
+        this.service.initDigest({
+            tier: () => { var _a; return QuotationsPlugin_1.isLicensed() ? 'paid' : (((_a = QuotationsPlugin_1.getEvalState()) === null || _a === void 0 ? void 0 : _a.active) ? 'trial' : 'free'); },
+            licence: () => QuotationsPlugin_1.getLicenceStatus(),
+            evalState: () => QuotationsPlugin_1.getEvalState(),
+        });
     }
     /** Apply an admin-activated licence key persisted in the DB. Runs
-     *  after DI is up; an explicitly configured env/init key wins. */
+     *  after DI is up; an explicitly configured env/init key wins. Then
+     *  starts the weekly report scheduler on the worker. */
     async onApplicationBootstrap() {
-        if (QuotationsPlugin_1.isLicensed())
-            return;
-        const stored = await this.service.loadStoredLicenceKey();
-        if (stored) {
-            const st = QuotationsPlugin_1.activateRuntimeLicence(stored);
-            // eslint-disable-next-line no-console
-            if (st.valid)
-                console.log(`[${PKG_NAME}] licence restored from admin activation — ${st.message}`);
+        var _a;
+        try {
+            if (!QuotationsPlugin_1.isLicensed()) {
+                const stored = await this.service.loadStoredLicenceKey();
+                if (stored) {
+                    const st = QuotationsPlugin_1.activateRuntimeLicence(stored);
+                    // eslint-disable-next-line no-console
+                    if (st.valid)
+                        console.log(`[${PKG_NAME}] licence restored from admin activation — ${st.message}`);
+                }
+            }
+        }
+        finally {
+            if (this.processContext.isWorker && !cachedOptions.disableCron)
+                (_a = this.service.digest()) === null || _a === void 0 ? void 0 : _a.start();
         }
     }
     static init(options = {}) {
@@ -173,6 +192,6 @@ exports.QuotationsPlugin = QuotationsPlugin = QuotationsPlugin_1 = __decorate([
         providers: [quotation_service_1.QuotationService, crons_1.QuotationCrons],
         compatibility: '^3.0.0',
     }),
-    __metadata("design:paramtypes", [quotation_service_1.QuotationService])
+    __metadata("design:paramtypes", [quotation_service_1.QuotationService, core_1.ProcessContext])
 ], QuotationsPlugin);
 //# sourceMappingURL=plugin.js.map

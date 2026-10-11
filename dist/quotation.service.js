@@ -42,7 +42,7 @@ var __metadata = (this && this.__metadata) || function (k, v) {
     if (typeof Reflect === "object" && typeof Reflect.metadata === "function") return Reflect.metadata(k, v);
 };
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.QuotationService = void 0;
+exports.QuotationService = exports.STAT_DEFS = exports.PREMIUM_FEATURES = void 0;
 const common_1 = require("@nestjs/common");
 const core_1 = require("@vendure/core");
 const crypto = __importStar(require("crypto"));
@@ -54,6 +54,26 @@ const templates_1 = require("./templates");
 const types_1 = require("./types");
 const loggerCtx = 'Quotations';
 const PLUGIN_ID = 'vendure-plugin-quotations';
+const PLUGIN_NAME = 'Quotations';
+const DAY_MS = 86400000;
+/** What the free tier loses — shown on the admin banners and in the weekly report. */
+exports.PREMIUM_FEATURES = [
+    'Send quotes and chasers by email',
+    'Convert accepted quotes to orders',
+    'Storefront quote requests with acknowledgement',
+    'Expiry and chaser automation',
+];
+/** The usage figures this plugin reports (evaluation + heartbeat stats,
+ *  weekly report, dashboard widget). Keys are stable; every value is a
+ *  count, pence or percent for one period — never personal data. */
+exports.STAT_DEFS = [
+    { key: 'quotesCreated', label: 'quotes created', format: 'count' },
+    { key: 'quotesSent', label: 'quotes sent', format: 'count' },
+    { key: 'quotesAccepted', label: 'quotes accepted', format: 'count' },
+    { key: 'valueWonPence', label: 'won from accepted quotes', format: 'pence' },
+    { key: 'requestsReceived', label: 'quote requests received from your storefront', format: 'count' },
+    { key: 'winRatePct', label: 'win rate on quotes sent', format: 'percent' },
+];
 /** statuses a customer can still respond from */
 const OPEN_STATUSES = ['sent', 'viewed'];
 /** statuses an admin can still edit */
@@ -61,6 +81,19 @@ const EDITABLE_STATUSES = ['requested', 'draft', 'sent', 'viewed'];
 /** public quote-request throttle: per client address, sliding hour */
 const REQUESTS_PER_HOUR = 10;
 let QuotationService = class QuotationService {
+    initDigest(hooks) {
+        this.digestHooks = hooks;
+        if (!this.weeklyDigest) {
+            this.weeklyDigest = new vendure_licence_sdk_1.WeeklyDigest({
+                pluginId: PLUGIN_ID, pluginName: PLUGIN_NAME, prefs: this.prefs,
+                collect: (from, to) => this.collectDigest(from, to),
+                send: (to, mail) => this.sendDigest(to, mail),
+                defaultRecipient: () => this.digestDefaultRecipient(),
+            });
+        }
+        return this.weeklyDigest;
+    }
+    digest() { return this.weeklyDigest; }
     initPurchaseClaim(hooks) {
         if (!this.purchaseClaim) {
             this.purchaseClaim = new vendure_licence_sdk_1.PurchaseClaimClient({ ...hooks, query: (sql, params, opts) => this.db.query(sql, params, opts) });
@@ -73,6 +106,11 @@ let QuotationService = class QuotationService {
         this.orderService = orderService;
         this.options = {};
         this.licenceStore = new vendure_licence_sdk_1.LicenceStore((sql, params, opts) => (0, vendure_licence_sdk_1.adapterFor)(this.connection.rawConnection).query(sql, params, opts));
+        /** Small per-plugin settings (weekly report recipient, dismissed set-up items, trial lead). */
+        this.prefs = new vendure_licence_sdk_1.PluginPrefs((sql, params, opts) => (0, vendure_licence_sdk_1.adapterFor)(this.connection.rawConnection).query(sql, params, opts), PLUGIN_ID);
+        // Weekly report (hooks come from the plugin class, like the purchase claim).
+        this.digestHooks = null;
+        this.weeklyDigest = null;
         // Buy-from-admin auto-install (hooks are supplied by the controller so
         // this file never imports the plugin class).
         this.purchaseClaim = null;
@@ -89,6 +127,7 @@ let QuotationService = class QuotationService {
     async onModuleInit() {
         await this.ensureSchema();
         await this.licenceStore.ensureTable();
+        await this.prefs.ensureTable();
     }
     async loadStoredLicenceKey() { return this.licenceStore.load(PLUGIN_ID); }
     async storeLicenceKey(key) { return this.licenceStore.save(PLUGIN_ID, key); }
@@ -1008,29 +1047,209 @@ let QuotationService = class QuotationService {
              FROM quotation ${where ? where + ' AND' : 'WHERE'} sentAt > DATE_SUB(NOW(), INTERVAL 30 DAY)`, params);
         const sent30 = Number((last30 === null || last30 === void 0 ? void 0 : last30.sent) || 0);
         const [req] = await this.db.query(`SELECT COUNT(*) AS n, MIN(requestedAt) AS oldest FROM quotation ${where ? where + ' AND' : 'WHERE'} status = 'requested'`, params);
+        // Value won: quotes the customer accepted in the last 30 days (by response date, not send date).
+        const [won30] = await this.db.query(`SELECT SUM(CASE WHEN status IN ('accepted','converted') THEN totalPence ELSE 0 END) AS wonPence,
+                    SUM(CASE WHEN status IN ('accepted','converted') THEN 1 ELSE 0 END) AS accepted
+             FROM quotation ${where ? where + ' AND' : 'WHERE'} respondedAt > DATE_SUB(NOW(), INTERVAL 30 DAY)`, params).catch(() => [null]);
         return {
             byStatus,
             requests: { open: Number((req === null || req === void 0 ? void 0 : req.n) || 0), oldestAt: (req === null || req === void 0 ? void 0 : req.oldest) || null },
             avgResponseHours: (resp === null || resp === void 0 ? void 0 : resp.avgSeconds) ? Math.round(Number(resp.avgSeconds) / 360) / 10 : null,
-            last30: { sent: sent30, won: Number((last30 === null || last30 === void 0 ? void 0 : last30.won) || 0), winRate: sent30 ? Math.round((Number((last30 === null || last30 === void 0 ? void 0 : last30.won) || 0) / sent30) * 100) : null },
+            last30: {
+                sent: sent30, won: Number((last30 === null || last30 === void 0 ? void 0 : last30.won) || 0),
+                winRate: sent30 ? Math.round((Number((last30 === null || last30 === void 0 ? void 0 : last30.won) || 0) / sent30) * 100) : null,
+                valueWonPence: Number((won30 === null || won30 === void 0 ? void 0 : won30.wonPence) || 0), accepted: Number((won30 === null || won30 === void 0 ? void 0 : won30.accepted) || 0),
+            },
         };
     }
-    /** Anonymous aggregates for evaluation-reminder emails. Numbers only. */
-    async evalStats() {
+    // ── Usage figures (evaluation + heartbeat stats, weekly report, widget) ──
+    /**
+     * Counts for one period `[from, to)`:
+     *  - quotesCreated / quotesSent / requestsReceived — by their own timestamp
+     *  - quotesAccepted + valueWonPence — accepted (or since converted) with the
+     *    customer's response inside the period
+     *  - winRatePct — of the quotes *sent* in the period, the share accepted so far
+     * Every event also bumps `updatedAt`, so the scan is bounded by it.
+     */
+    async periodStats(from, to) {
         try {
-            const [row] = await this.db.query(`SELECT COUNT(*) AS quotes,
-                        SUM(CASE WHEN status IN ('accepted','converted') THEN 1 ELSE 0 END) AS accepted,
-                        SUM(CASE WHEN status IN ('accepted','converted') THEN totalPence ELSE 0 END) AS wonPence
-                 FROM quotation`);
+            const [row] = await this.db.query(`SELECT SUM(CASE WHEN createdAt >= ? AND createdAt < ? THEN 1 ELSE 0 END) AS created,
+                        SUM(CASE WHEN sentAt >= ? AND sentAt < ? THEN 1 ELSE 0 END) AS sent,
+                        SUM(CASE WHEN sentAt >= ? AND sentAt < ? AND status IN ('accepted','converted') THEN 1 ELSE 0 END) AS sentWon,
+                        SUM(CASE WHEN respondedAt >= ? AND respondedAt < ? AND status IN ('accepted','converted') THEN 1 ELSE 0 END) AS accepted,
+                        SUM(CASE WHEN respondedAt >= ? AND respondedAt < ? AND status IN ('accepted','converted') THEN totalPence ELSE 0 END) AS wonPence,
+                        SUM(CASE WHEN requestedAt >= ? AND requestedAt < ? THEN 1 ELSE 0 END) AS requests
+                 FROM quotation WHERE updatedAt >= ?`, [from, to, from, to, from, to, from, to, from, to, from, to, from]);
+            const n = (v) => Number(v || 0);
+            const sent = n(row === null || row === void 0 ? void 0 : row.sent);
             return {
-                quotes_created: Number((row === null || row === void 0 ? void 0 : row.quotes) || 0),
-                quotes_accepted: Number((row === null || row === void 0 ? void 0 : row.accepted) || 0),
-                value_won_pence: Number((row === null || row === void 0 ? void 0 : row.wonPence) || 0),
+                quotesCreated: n(row === null || row === void 0 ? void 0 : row.created),
+                quotesSent: sent,
+                quotesAccepted: n(row === null || row === void 0 ? void 0 : row.accepted),
+                valueWonPence: n(row === null || row === void 0 ? void 0 : row.wonPence),
+                requestsReceived: n(row === null || row === void 0 ? void 0 : row.requests),
+                winRatePct: sent ? Math.round((n(row === null || row === void 0 ? void 0 : row.sentWon) / sent) * 1000) / 10 : 0,
             };
         }
-        catch {
+        catch (e) {
+            core_1.Logger.warn(`period stats failed: ${e === null || e === void 0 ? void 0 : e.message}`, loggerCtx);
             return {};
         }
+    }
+    /** Anonymous aggregates for the last 30 days — the evaluation reminder
+     *  emails and the daily heartbeat. Numbers only, never personal data. */
+    async evalStats() {
+        const now = new Date();
+        return this.periodStats(new Date(now.getTime() - 30 * DAY_MS), now);
+    }
+    toDigestStats(current, previous) {
+        return exports.STAT_DEFS.map(d => ({
+            key: d.key, label: d.label, format: d.format,
+            value: Number(current[d.key] || 0),
+            previous: previous ? Number(previous[d.key] || 0) : null,
+        }));
+    }
+    /** Top three non-zero 30-day figures, formatted for the admin banner. */
+    async recentStats() {
+        const stats = this.toDigestStats(await this.evalStats());
+        return stats.filter(s => s.value > 0).slice(0, 3).map(s => ({ label: s.label, value: (0, vendure_licence_sdk_1.formatStat)(s) }));
+    }
+    /** Three headline figures for the dashboard widget (last 7 days). */
+    async widgetStats() {
+        const now = new Date();
+        const s = await this.periodStats(new Date(now.getTime() - 7 * DAY_MS), now);
+        const stat = (key, label) => {
+            const def = exports.STAT_DEFS.find(d => d.key === key);
+            return { label, value: (0, vendure_licence_sdk_1.formatStat)({ key, label, format: def.format, value: Number(s[key] || 0) }) };
+        };
+        return [stat('quotesSent', 'Quotes sent'), stat('quotesAccepted', 'Accepted'), stat('valueWonPence', 'Value won')];
+    }
+    // ── Set-up checklist ────────────────────────────────────────────────
+    adminUrl() {
+        const base = (this.options.publicBaseUrl || '').replace(/\/$/, '');
+        return base ? `${base}/admin/extensions/quotations` : null;
+    }
+    /** Real checks against config, env and the quote table — drives the
+     *  card on the admin landing page and the weekly report's tips. */
+    async setupChecklist() {
+        const configs = await this.db.query(`SELECT channelId, businessName, logoUrl, replyTo, notifyEmail FROM quotation_config`).catch(() => []);
+        const [sentRow] = await this.db.query(`SELECT id FROM quotation WHERE sentAt IS NOT NULL LIMIT 1`).catch(() => []);
+        const [requestRow] = await this.db.query(`SELECT id FROM quotation WHERE requestedAt IS NOT NULL LIMIT 1`).catch(() => []);
+        const prefs = await this.prefs.all();
+        const adminUrl = this.adminUrl();
+        const docs = 'https://huloglobal.com/vendure-plugins/quotations/';
+        const items = [
+            {
+                key: 'smtp', label: 'Connect an email server', done: !!this.smtpSettings(),
+                hint: 'Quotes, chasers and acknowledgements are emailed over SMTP. Set SMTP_SERVER, SMTP_USER, SMTP_PASSWORD and SMTP_FROM in the host environment (or pass smtp in QuotationsPlugin.init()).',
+                url: docs,
+            },
+            {
+                key: 'contact', label: 'Add a reply-to and notification address',
+                done: configs.some((c) => String(c.replyTo || '').trim() || String(c.notifyEmail || '').trim()),
+                hint: 'Settings → Branding & contact: the reply-to address receives customer replies; the notify address hears about every acceptance, decline and storefront request.',
+                tab: 'settings',
+            },
+            {
+                key: 'branding', label: 'Save your business name and logo',
+                done: configs.some((c) => String(c.businessName || '').trim() || String(c.logoUrl || '').trim()),
+                hint: 'Settings → Branding & contact: the business name fronts the email and the quote page; the logo and accent colour make it yours.',
+                tab: 'settings',
+            },
+            {
+                key: 'requests', label: 'Take quote requests from your storefront',
+                done: !!requestRow || prefs['setup.requests.dismissed'] === '1',
+                hint: 'Post from a basket, product page or form to POST /quotations/request and requests land here pre-priced (snippet in the README). Dismiss this if you only quote by hand.',
+                tab: 'settings', url: docs, dismissible: true,
+            },
+            {
+                key: 'firstSend', label: 'Send your first quote', done: !!sentRow,
+                hint: 'Click New quote, pick a customer and some catalogue lines, then Send to customer. The customer accepts or declines online and you convert the win to an order.',
+                tab: 'editor',
+            },
+        ];
+        if (adminUrl)
+            for (const it of items)
+                if (!it.url)
+                    it.url = adminUrl;
+        return { items, complete: items.every(i => i.done) };
+    }
+    async dismissSetupItem(key) {
+        const { items } = await this.setupChecklist();
+        const item = items.find(i => i.key === key);
+        if (!(item === null || item === void 0 ? void 0 : item.dismissible))
+            return false;
+        await this.prefs.set(`setup.${key}.dismissed`, '1');
+        return true;
+    }
+    // ── Weekly report ───────────────────────────────────────────────────
+    async collectDigest(from, to) {
+        var _a, _b, _c;
+        const hooks = this.digestHooks;
+        const [current, previous, setup] = await Promise.all([
+            this.periodStats(from, to),
+            this.periodStats(new Date(from.getTime() - (to.getTime() - from.getTime())), from),
+            this.setupChecklist(),
+        ]);
+        const adminUrl = this.adminUrl();
+        const tips = setup.items.filter(i => !i.done).slice(0, 3)
+            .map(i => ({ title: i.label, body: i.hint, url: i.url || adminUrl || undefined, linkLabel: i.url && i.url !== adminUrl ? 'Read how' : 'Open in Admin' }));
+        let storeName = null;
+        try {
+            const ch = await this.channelService.getDefaultChannel();
+            const cfg = await this.getConfig(Number(ch === null || ch === void 0 ? void 0 : ch.id) || 1);
+            storeName = cfg.businessName || null;
+        }
+        catch {
+            storeName = null;
+        }
+        const status = (_a = hooks === null || hooks === void 0 ? void 0 : hooks.licence()) !== null && _a !== void 0 ? _a : null;
+        return {
+            stats: this.toDigestStats(current, previous),
+            tips,
+            tier: (_b = hooks === null || hooks === void 0 ? void 0 : hooks.tier()) !== null && _b !== void 0 ? _b : 'free',
+            licence: (0, vendure_licence_sdk_1.describeLicence)(status),
+            evalState: (_c = hooks === null || hooks === void 0 ? void 0 : hooks.evalState()) !== null && _c !== void 0 ? _c : null,
+            adminUrl,
+            premiumFeatures: exports.PREMIUM_FEATURES,
+            storeName,
+            settingsHint: 'Change the recipient or stop this weekly report in Admin → Quotations → Settings → Weekly report.',
+        };
+    }
+    async sendDigest(to, mail) {
+        const smtp = this.smtpSettings();
+        if (smtp) {
+            await this.sendWithDeadline(this.transporter(smtp), { from: smtp.from, to, subject: mail.subject, text: mail.text, html: mail.html });
+            return;
+        }
+        const env = (0, vendure_licence_sdk_1.smtpTransportFromEnv)();
+        if (!env)
+            throw new Error('SMTP is not configured (SMTP_SERVER / SMTP_USER env or plugin options)');
+        await env.sendMail({ to, subject: mail.subject, text: mail.text, html: mail.html });
+    }
+    /** Merchant address, in order: a channel's notify / reply-to address,
+     *  the licence customer, the evaluation reminder lead. */
+    async digestDefaultRecipient() {
+        var _a, _b, _c;
+        const configs = await this.db.query(`SELECT notifyEmail, replyTo FROM quotation_config ORDER BY channelId`).catch(() => []);
+        for (const field of ['notifyEmail', 'replyTo']) {
+            for (const c of configs) {
+                const v = String((c === null || c === void 0 ? void 0 : c[field]) || '').trim();
+                if (v)
+                    return v.split(',')[0].trim();
+            }
+        }
+        const customer = (_c = (0, vendure_licence_sdk_1.describeLicence)((_b = (_a = this.digestHooks) === null || _a === void 0 ? void 0 : _a.licence()) !== null && _b !== void 0 ? _b : null)) === null || _c === void 0 ? void 0 : _c.customer;
+        if (customer)
+            return customer;
+        return this.prefs.get('eval.leadEmail');
+    }
+    /** This week's report rendered without sending it (admin "Preview"). */
+    async digestPreview() {
+        const end = new Date();
+        const start = new Date(end.getTime() - 7 * DAY_MS);
+        const partial = await this.collectDigest(start, end);
+        return (0, vendure_licence_sdk_1.composeDigest)({ ...partial, pluginName: PLUGIN_NAME, shortId: PLUGIN_ID, periodStart: start, periodEnd: end });
     }
 };
 exports.QuotationService = QuotationService;

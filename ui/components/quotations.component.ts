@@ -29,8 +29,37 @@ interface QuoteLine {
                     <p class="hulo-hero-sub">Build quotes from your catalogue, email a signed accept/decline link, chase automatically, and convert wins to draft orders at the exact quoted total.</p>
                 </div>
                 <div class="hulo-hero-actions">
+                    <button class="gbtn gbtn-hero hulo-help-btn" (click)="helpOpen = !helpOpen" [attr.aria-expanded]="helpOpen"><clr-icon shape="help"></clr-icon> Help</button>
                     <button class="gbtn gbtn-hero" (click)="newQuote()"><clr-icon shape="plus"></clr-icon> New quote</button>
                     <button class="gbtn gbtn-hero" (click)="reloadAll()" [disabled]="loading"><clr-icon shape="refresh"></clr-icon> Refresh</button>
+                </div>
+            </div>
+        </vdr-page-block>
+
+        <!-- Help drawer — collapsed by default: the three steps of a quote. -->
+        <vdr-page-block *ngIf="helpOpen">
+            <div class="hulo-help-drawer">
+                <div class="hulo-help-grid">
+                    <div class="hulo-help-card">
+                        <div class="hulo-help-num">1</div>
+                        <h4>New quote</h4>
+                        <p>Pick a customer (or type their details), search your catalogue for the lines — current prices fill in — and add custom lines for services. Discounts, VAT and validity come from your channel defaults.</p>
+                    </div>
+                    <div class="hulo-help-card">
+                        <div class="hulo-help-num">2</div>
+                        <h4>Send</h4>
+                        <p>The customer gets a branded email with a signed link to accept or decline online. You see when it is opened; an unopened quote is chased once and an expiring one gets a reminder.</p>
+                    </div>
+                    <div class="hulo-help-card">
+                        <div class="hulo-help-num">3</div>
+                        <h4>Convert</h4>
+                        <p>An accepted quote converts to a Vendure draft order at the exact quoted total — a pricing surcharge reconciles any difference to the catalogue — and you complete it in Orders as usual.</p>
+                    </div>
+                </div>
+                <div class="hulo-help-links">
+                    <a href="https://huloglobal.com/vendure-plugins/quotations/" target="_blank">Full docs ↗</a>
+                    <a href="https://huloglobal.com/vendure-plugins/quotations/changelog/" target="_blank">Changelog ↗</a>
+                    <a href="mailto:support@huloglobal.com">Support</a>
                 </div>
             </div>
         </vdr-page-block>
@@ -63,6 +92,7 @@ interface QuoteLine {
                     <a href="https://huloglobal.com/vendure-plugins/quotations/" target="_blank" class="gbtn gbtn-outline gbtn-sm">Details ↗</a>
                 </div>
             </div>
+            <div class="licence-notice" *ngIf="meta.notice?.message">{{ meta.notice.message }}</div>
         </vdr-page-block>
         <vdr-page-block *ngIf="meta && !meta.licensed">
             <div class="update-banner major" *ngIf="meta.tier === 'trial'">
@@ -73,6 +103,8 @@ interface QuoteLine {
                     </ng-container>
                     <ng-template #evalNoClock>everything is enabled — sending, chasers and order conversion included.</ng-template>
                     Afterwards the plugin drops to the free tier (draft + preview only).
+                    <div class="premium-line" *ngIf="meta.premiumFeatures?.length">Included now: {{ meta.premiumFeatures.join(' · ') }}</div>
+                    <div class="sofar-line" *ngIf="meta.recentStats?.length">So far: {{ soFarLine() }}</div>
                 </div>
                 <div class="actions eval-actions">
                     <ng-container *ngIf="!remindMeSent">
@@ -87,12 +119,16 @@ interface QuoteLine {
                 </div>
             </div>
             <div class="update-banner major" *ngIf="meta.tier !== 'trial'">
-                <div><strong>🔓 Free tier</strong> — premium features need a licence. Start your <strong>14-day free trial</strong> below (card required, nothing charged until day 15, cancel any time) or buy a lifetime licence. Drafting, pricing and previews stay active; sending, chasers and order conversion need a licence. Everything you built is saved and reactivates instantly with a key.</div>
+                <div><strong>🔓 Free tier</strong> — premium features need a licence. Start your <strong>14-day free trial</strong> below (card required, nothing charged until day 15, cancel any time) or buy a lifetime licence. Drafting, pricing and previews stay active; sending, chasers and order conversion need a licence. Everything you built is saved and reactivates instantly with a key.
+                    <div class="premium-line" *ngIf="meta.premiumFeatures?.length">With a licence: {{ meta.premiumFeatures.join(' · ') }}</div>
+                    <div class="sofar-line" *ngIf="meta.recentStats?.length">{{ meta.eval?.source === 'server' ? 'During your evaluation' : 'So far' }}: {{ soFarLine() }}</div>
+                </div>
                 <div class="actions"><select [(ngModel)]="buyPlan" [disabled]="buying" style="padding:5px 9px;border:1px solid #d1d5db;border-radius:7px;font-size:12.5px;background:#fff;color:inherit"><option value="monthly">Monthly</option><option value="annual">Annual (2 months free)</option><option value="lifetime">Lifetime</option></select>
                     <button class="gbtn gbtn-primary gbtn-sm" (click)="buyLicence()" [disabled]="buying">{{ buying ? 'Opening checkout…' : 'Buy licence →' }}</button>
                     <span *ngIf="claim?.state === 'pending'" style="font-size:12.5px;font-weight:600">⏳ Waiting for checkout to finish — the licence installs itself. <a (click)="checkClaim(true)" style="cursor:pointer;text-decoration:underline">Check now</a></span>
                     <a href="https://huloglobal.com/vendure-plugins/quotations/" target="_blank" class="gbtn gbtn-outline gbtn-sm">Details ↗</a></div>
             </div>
+            <div class="licence-notice" *ngIf="meta.notice?.message">{{ meta.notice.message }}</div>
             <div class="update-banner" style="margin-top:8px">
                 <div><strong>🔑 Already have a licence key?</strong> Paste it from your purchase email to activate instantly — no .env edit, no redeploy.</div>
                 <div class="actions eval-actions">
@@ -114,11 +150,32 @@ interface QuoteLine {
 
         <!-- QUOTES LIST -->
         <ng-container *ngIf="!loading && tab==='quotes'">
+            <vdr-page-block *ngIf="setupVisible()">
+                <div class="card setup-card"><div class="card-block">
+                    <div class="row-between" style="margin-bottom:6px">
+                        <h3 class="step-title" style="margin:0">Set-up checklist <span class="hint inline">· {{ setupDone() }} of {{ setup.items.length }} done</span></h3>
+                        <a class="setup-hide" (click)="hideSetup()">Hide</a>
+                    </div>
+                    <div class="setup-item" *ngFor="let it of setup.items">
+                        <span class="setup-dot" [class.on]="it.done" aria-hidden="true"></span>
+                        <div class="setup-text">
+                            <strong>{{ it.label }}</strong>
+                            <div class="hint" style="margin:2px 0 0">{{ it.hint }}</div>
+                        </div>
+                        <div class="setup-actions" *ngIf="!it.done">
+                            <a class="setup-link" *ngIf="it.tab" (click)="setupGo(it)">{{ it.tab === 'editor' ? 'New quote' : 'Open settings' }}</a>
+                            <a class="setup-link" *ngIf="it.url && !it.tab" [href]="it.url" target="_blank">Read how ↗</a>
+                            <a class="setup-link" *ngIf="it.dismissible" (click)="dismissSetup(it)">Dismiss</a>
+                        </div>
+                    </div>
+                </div></div>
+            </vdr-page-block>
             <vdr-page-block>
                 <div class="kpi-row">
                     <div class="kpi" [class.kpi-alert]="openRequests() > 0" (click)="showRequests()" title="Show requests awaiting a quote"><div class="kpi-label">Requests</div><div class="kpi-num">{{ openRequests() }}</div><div class="kpi-sub">{{ openRequests() ? 'waiting for a price' : 'inbox clear' }}</div></div>
                     <div class="kpi"><div class="kpi-label">Sent · 30d</div><div class="kpi-num">{{ stats?.last30?.sent || 0 }}</div><div class="kpi-sub">quotes emailed</div></div>
                     <div class="kpi"><div class="kpi-label">Win rate · 30d</div><div class="kpi-num">{{ stats?.last30?.winRate == null ? '—' : stats.last30.winRate + '%' }}</div><div class="kpi-sub">{{ stats?.last30?.won || 0 }} accepted</div></div>
+                    <div class="kpi"><div class="kpi-label">Value won · 30d</div><div class="kpi-num">{{ money(stats?.last30?.valueWonPence || 0, cfg?.currency || 'GBP') }}</div><div class="kpi-sub">{{ stats?.last30?.accepted || 0 }} accepted this month</div></div>
                     <div class="kpi"><div class="kpi-label">Open pipeline</div><div class="kpi-num">{{ money(openPipeline()) }}</div><div class="kpi-sub">sent + viewed</div></div>
                     <div class="kpi"><div class="kpi-label">Avg response</div><div class="kpi-num">{{ stats?.avgResponseHours == null ? '—' : stats.avgResponseHours + 'h' }}</div><div class="kpi-sub">send → decision</div></div>
                 </div>
@@ -457,6 +514,32 @@ interface QuoteLine {
                     </div>
                 </div></div>
             </vdr-page-block>
+            <vdr-page-block>
+                <div class="card"><div class="card-block">
+                    <h3 class="step-title">Weekly report</h3>
+                    <p class="hint">Every Monday at 08:00 (server time) Quotations emails a short report: quotes created, sent and accepted, value won, storefront requests and win rate for the week against the week before, plus the next set-up step. Needs the same SMTP settings as quote emails.</p>
+                    <div class="form-grid" *ngIf="digest; else digestLoading">
+                        <div class="form-row"><label>Send the weekly report</label>
+                            <span class="gb-switch-group">
+                                <button class="gb-switch" role="switch" [attr.aria-checked]="digest.enabled" [class.on]="digest.enabled" (click)="toggleDigest()" [disabled]="digestBusy"><span class="gb-switch-knob"></span></button>
+                                <span class="gb-switch-label">{{ digest.enabled ? 'On — Monday 08:00' : 'Off' }}</span>
+                            </span></div>
+                        <div class="form-row"><label>Recipient</label>
+                            <div class="picker" style="margin:0">
+                                <input class="form-input" type="email" style="min-width:260px" [(ngModel)]="digestRecipient" [placeholder]="digest.defaultRecipient ? 'Defaults to ' + digest.defaultRecipient : 'No default yet — add a notify address above'">
+                                <button class="gbtn gbtn-outline gbtn-sm" (click)="saveDigestRecipient()" [disabled]="digestBusy">Save</button>
+                            </div></div>
+                        <div class="form-row wide">
+                            <div class="hint" style="margin:0 0 8px">Last sent {{ digest.lastSentAt ? (digest.lastSentAt | date:'d MMM y HH:mm') : 'never' }} · next {{ digest.nextDueAt ? (digest.nextDueAt | date:'d MMM y HH:mm') : '—' }}</div>
+                            <div class="picker" style="margin:0">
+                                <button class="gbtn gbtn-primary gbtn-sm" (click)="sendDigestTest()" [disabled]="digestBusy">{{ digestBusy ? 'Working…' : 'Send me a test' }}</button>
+                                <button class="gbtn gbtn-outline gbtn-sm" (click)="previewDigest()">Preview</button>
+                            </div>
+                        </div>
+                    </div>
+                    <ng-template #digestLoading><p class="hint">Loading…</p></ng-template>
+                </div></div>
+            </vdr-page-block>
         </ng-container>
 
         <vdr-page-block *ngIf="loading"><div class="card"><div class="card-block"><p class="hint">Loading…</p></div></div></vdr-page-block>
@@ -583,6 +666,27 @@ interface QuoteLine {
         .eval-actions { align-items:center; }
         .eval-email { padding:5px 9px; border:1px solid var(--gb-ui-border); border-radius:7px; font-size:12.5px; min-width:190px; background:#fff; color:#0f172a; }
         .eval-ok { font-size:12.5px; color:var(--gb-strong); font-weight:600; }
+        .premium-line { margin-top:6px; font-size:12px; color:var(--gb-muted); }
+        .sofar-line { margin-top:4px; font-size:12.5px; font-weight:600; color:var(--gb-strong); }
+        .licence-notice { margin-top:8px; padding:10px 14px; border-radius:8px; font-size:13px; line-height:1.5; background:var(--gb-tint-warn); border:1px solid var(--gb-line-warn); border-left:4px solid var(--gb-amber); color:var(--gb-strong); }
+        .setup-card { border-left:4px solid var(--gb-amber); }
+        .setup-hide { font-size:12px; color:var(--gb-muted); cursor:pointer; text-decoration:underline; text-underline-offset:2px; }
+        .setup-item { display:flex; align-items:flex-start; gap:12px; padding:9px 0; border-top:1px solid var(--gb-line-soft); }
+        .setup-item:first-of-type { border-top:0; }
+        .setup-dot { flex:0 0 auto; width:12px; height:12px; margin-top:4px; border-radius:50%; background:var(--gb-ui-border); }
+        .setup-dot.on { background:var(--gb-ok); box-shadow:0 0 0 3px color-mix(in srgb,var(--gb-ok) 25%,transparent); }
+        .setup-text { flex:1; min-width:0; font-size:13px; } .setup-text .hint { margin-bottom:0; }
+        .setup-actions { display:flex; gap:12px; flex-wrap:wrap; align-items:center; }
+        .setup-link { font-size:12.5px; font-weight:600; color:var(--gb-strong); cursor:pointer; text-decoration:underline; text-underline-offset:2px; white-space:nowrap; }
+        .hulo-help-btn clr-icon { margin-right:2px; }
+        .hulo-help-drawer { background:var(--gb-tint-warn); border:1px solid var(--gb-line-warn); border-radius:12px; padding:20px 22px; color:var(--gb-strong); }
+        .hulo-help-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(220px,1fr)); gap:16px; }
+        .hulo-help-card { background:var(--gb-surface); border-radius:10px; padding:16px; border:1px solid var(--gb-line); }
+        .hulo-help-num { width:24px; height:24px; border-radius:999px; background:var(--gb-amber); color:var(--gb-amber-ink); font-weight:800; font-size:13px; display:grid; place-items:center; margin-bottom:8px; }
+        .hulo-help-card h4 { margin:0 0 4px; font-size:14px; color:var(--gb-strong); }
+        .hulo-help-card p { margin:0; font-size:13px; line-height:1.5; color:var(--gb-muted); }
+        .hulo-help-links { margin-top:16px; padding-top:14px; border-top:1px solid var(--gb-line-warn); display:flex; gap:18px; flex-wrap:wrap; font-size:13px; }
+        .hulo-help-links a { color:var(--gb-strong); text-decoration:underline; text-underline-offset:2px; font-weight:600; }
 
     .row-click { cursor: pointer; }
     .row-click:hover td { background: var(--color-component-bg-200, #f8fafc); }
@@ -693,6 +797,20 @@ export class QuotationsComponent implements OnInit, OnDestroy {
     licenceKeyInput = '';
     activating = false;
 
+    /** Help drawer toggle. Rendered right under the hero when true. */
+    helpOpen = false;
+
+    // Set-up checklist (GET /quotations/setup) — hidden via localStorage once complete.
+    setup: any = null;
+    /** "Hide" collapses the card for this visit; the stored flag only keeps it
+     *  away while every item stays done — an undone item brings it back. */
+    private setupHiddenNow = false;
+
+    // Weekly report card (Settings tab).
+    digest: any = null;
+    digestRecipient = '';
+    digestBusy = false;
+
     constructor(private http: HttpClient, private notify: NotificationService, private cdr: ChangeDetectorRef) {}
 
     ngOnInit() {
@@ -711,6 +829,8 @@ export class QuotationsComponent implements OnInit, OnDestroy {
                 this.loading = false;
                 this.loadList();
                 this.loadStats();
+                this.loadSetup();
+                this.loadDigest();
                 this.cdr.markForCheck();
             },
             error: () => { this.loading = false; this.notify.error('Could not load quotation config'); this.cdr.markForCheck(); },
@@ -718,6 +838,76 @@ export class QuotationsComponent implements OnInit, OnDestroy {
     }
 
     go(t: Tab) { this.tab = t; }
+
+    /** 402 / licence errors read as one sentence; everything else as the server's message. */
+    errMsg(e: any, what: string): string {
+        const code = e?.error?.error;
+        if (e?.status === 402 || ['licence-required', 'licence_required', 'premium-feature'].includes(code)) {
+            return `${what} needs a licence — start the free trial or activate a key at the top of this page.`;
+        }
+        return e?.error?.message || e?.error?.reason || (typeof code === 'string' ? code : '') || `${what} failed`;
+    }
+
+    soFarLine(): string {
+        return (this.meta?.recentStats || []).map((s: any) => `${s.value} ${s.label}`).join(' · ');
+    }
+
+    // ── set-up checklist ────────────────────────────────────────────────
+    loadSetup() {
+        this.http.get<any>('/quotations/setup').subscribe({ next: s => { this.setup = s; this.cdr.markForCheck(); }, error: () => undefined });
+    }
+    setupDone(): number { return (this.setup?.items || []).filter((i: any) => i.done).length; }
+    /** Shown while an item is open (even if hidden earlier); gone once complete. */
+    setupVisible(): boolean {
+        if (!this.setup?.items?.length || this.setup.complete) return false;
+        return !this.setupHiddenNow;
+    }
+    hideSetup() {
+        this.setupHiddenNow = true;
+        try { localStorage.setItem('hulo-vendure-plugin-quotations-setup-hidden', '1'); } catch { /* private mode */ }
+    }
+    setupGo(it: any) {
+        if (it.tab === 'editor') { this.newQuote(); return; }
+        if (it.tab === 'settings') { this.go('settings'); return; }
+        if (it.url) window.open(it.url, '_blank', 'noopener');
+    }
+    dismissSetup(it: any) {
+        this.http.post<any>('/quotations/setup/dismiss', { key: it.key }).subscribe({
+            next: s => { this.setup = s; this.cdr.markForCheck(); },
+            error: e => { this.notify.error(this.errMsg(e, 'Dismissing the item')); this.cdr.markForCheck(); },
+        });
+    }
+
+    // ── weekly report ───────────────────────────────────────────────────
+    loadDigest() {
+        this.http.get<any>('/quotations/digest/settings').subscribe({
+            next: d => { this.digest = d; this.digestRecipient = d?.recipient || ''; this.cdr.markForCheck(); },
+            error: () => undefined,
+        });
+    }
+    private saveDigest(patch: any) {
+        this.digestBusy = true;
+        this.http.post<any>('/quotations/digest/settings', patch).subscribe({
+            next: d => { this.digestBusy = false; this.digest = d; this.digestRecipient = d?.recipient || ''; this.notify.success('Weekly report settings saved'); this.cdr.markForCheck(); },
+            error: e => { this.digestBusy = false; this.notify.error(this.errMsg(e, 'Saving the weekly report settings')); this.cdr.markForCheck(); },
+        });
+    }
+    toggleDigest() { if (this.digest) this.saveDigest({ enabled: !this.digest.enabled }); }
+    saveDigestRecipient() { this.saveDigest({ recipient: (this.digestRecipient || '').trim() || null }); }
+    sendDigestTest() {
+        this.digestBusy = true;
+        const to = (this.digestRecipient || '').trim() || this.me?.email || '';
+        this.http.post<any>('/quotations/digest/send-test', to ? { to } : {}).subscribe({
+            next: r => {
+                this.digestBusy = false;
+                if (r?.sent) this.notify.success(`Test report sent to ${r.to}`);
+                else this.notify.error(r?.reason === 'no-recipient' ? 'No recipient — enter an address or add a notify address above' : (r?.reason || 'Could not send the test report'));
+                this.cdr.markForCheck();
+            },
+            error: e => { this.digestBusy = false; this.notify.error(this.errMsg(e, 'Sending the test report')); this.cdr.markForCheck(); },
+        });
+    }
+    previewDigest() { window.open('/quotations/digest/preview', '_blank'); }
 
     // ── list / detail ───────────────────────────────────────────────────
     loadList() {
@@ -757,8 +947,8 @@ export class QuotationsComponent implements OnInit, OnDestroy {
     send(q: any) {
         this.busy = true;
         this.http.post<any>(`/quotations/quotes/${q.id}/send`, {}).subscribe({
-            next: () => { this.busy = false; this.notify.success(`Quote ${q.reference} sent to ${q.customerEmail}`); this.openQuote(q.id); this.loadList(); },
-            error: e => { this.busy = false; this.notify.error(e?.error?.message || e?.error?.reason || 'Send failed'); this.cdr.markForCheck(); },
+            next: () => { this.busy = false; this.notify.success(`Quote ${q.reference} sent to ${q.customerEmail}`); this.openQuote(q.id); this.loadList(); this.loadStats(); this.loadSetup(); },
+            error: e => { this.busy = false; this.notify.error(this.errMsg(e, 'Sending the quote')); this.cdr.markForCheck(); },
         });
     }
 
@@ -766,7 +956,7 @@ export class QuotationsComponent implements OnInit, OnDestroy {
         this.busy = true;
         this.http.post<any>(`/quotations/quotes/${q.id}/convert`, {}).subscribe({
             next: r => { this.busy = false; this.notify.success(`Draft order ${r.orderCode || r.orderId} created`); this.openQuote(q.id); this.loadList(); },
-            error: e => { this.busy = false; this.notify.error(e?.error?.message || e?.error?.reason || 'Conversion failed'); this.cdr.markForCheck(); },
+            error: e => { this.busy = false; this.notify.error(this.errMsg(e, 'Converting the quote to an order')); this.cdr.markForCheck(); },
         });
     }
 
@@ -934,7 +1124,7 @@ export class QuotationsComponent implements OnInit, OnDestroy {
         this.busy = true;
         this.http.post<any>(`/quotations/quotes/${q.id}/test-send`, { to }).subscribe({
             next: () => { this.busy = false; this.notify.success(`Test sent to ${to}`); this.cdr.markForCheck(); },
-            error: e => { this.busy = false; this.notify.error(e?.error?.message || e?.error?.reason || 'Test send failed'); this.cdr.markForCheck(); },
+            error: e => { this.busy = false; this.notify.error(this.errMsg(e, 'The test send')); this.cdr.markForCheck(); },
         });
     }
 
@@ -987,7 +1177,7 @@ export class QuotationsComponent implements OnInit, OnDestroy {
                 if (andSend) {
                     this.http.post<any>(`/quotations/quotes/${q.id}/send`, {}).subscribe({
                         next: () => { this.busy = false; this.notify.success(`Quote ${q.reference} sent`); this.finishEdit(q.id); },
-                        error: e => { this.busy = false; this.notify.error(e?.error?.message || e?.error?.reason || 'Saved, but sending failed'); this.finishEdit(q.id); },
+                        error: e => { this.busy = false; this.notify.error('Saved as a draft, but ' + this.errMsg(e, 'sending it').replace(/^./, c => c.toLowerCase())); this.finishEdit(q.id); },
                     });
                 } else {
                     this.busy = false;
@@ -1004,6 +1194,7 @@ export class QuotationsComponent implements OnInit, OnDestroy {
         this.tab = 'quotes';
         this.loadList();
         this.loadStats();
+        this.loadSetup();
         this.openQuote(id);
         this.cdr.markForCheck();
     }
@@ -1013,7 +1204,7 @@ export class QuotationsComponent implements OnInit, OnDestroy {
         if (!this.cfg) return;
         this.busy = true;
         this.http.post<any>('/quotations/config', this.cfg).subscribe({
-            next: () => { this.busy = false; this.notify.success('Settings saved'); this.cdr.markForCheck(); },
+            next: () => { this.busy = false; this.notify.success('Settings saved'); this.loadSetup(); this.loadDigest(); this.cdr.markForCheck(); },
             error: () => { this.busy = false; this.notify.error('Could not save settings'); this.cdr.markForCheck(); },
         });
     }

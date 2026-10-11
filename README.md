@@ -15,8 +15,9 @@ End-to-end quotation engine for [Vendure](https://www.vendure.io/):
   a basket, product page or form, and it lands in your inbox pre-priced.
 
 Works on MySQL, MariaDB and PostgreSQL. Admin UI included (Quotes,
-editor with catalogue search, Settings). Licence activation in the admin,
-one-click in-app updates.
+editor with catalogue search, Settings, a Help drawer and a set-up
+checklist), a dashboard widget, and a weekly report by email. Licence
+activation in the admin, one-click in-app updates.
 
 Catalogue search in the editor reads Vendure's search index once the
 channel has been indexed (the default search plugin's `search_index_item`
@@ -78,6 +79,52 @@ The quote appears under **Sales → Quotations** as *requested*; price any
 free-text lines, then **Send to customer**. Turn requests off per channel in
 Settings. Requests are throttled (10 an hour per client) and a hidden
 `website` field discards bots.
+
+## Admin UI
+
+**Sales → Quotations** (requires the `ReadSettings` permission; writes need
+`UpdateSettings`). The page has three tabs — Quotes (inbox, KPIs, detail
+and activity trail), the step-by-step editor, and Settings — plus a
+**Help** button in the header that opens a three-step drawer (New quote →
+Send → Convert).
+
+**Dashboard → Add widget → Quotations** adds a card with the last 7 days'
+quotes sent, accepted and value won, the licence notice when one applies,
+and a link into the page.
+
+## Weekly report, setup checklist and dashboard widget
+
+**Set-up checklist.** The top of the Quotes tab shows what is left to do,
+each item checked against the real state: an email server reachable
+(`SMTP_*` env or the `smtp` option), a reply-to or notify address saved
+for a channel, your business name or logo saved, quote requests arriving
+from the storefront (or dismissed, if you only quote by hand) and the
+first quote sent. **Hide** collapses it; it disappears for good once every
+item is done and comes back if one becomes undone.
+
+**Weekly report.** Every **Monday at 08:00** (server-local time) the
+plugin emails one short report for the week just gone: quotes created,
+sent and accepted, value won from accepted quotes, storefront requests
+received and the win rate on quotes sent, each against the previous week,
+plus up to three next steps taken from the checklist. The numbers are the
+same ones the plugin reports anonymously to the licence server (counts
+and totals only, never customer data).
+
+- Recipient: **Settings → Weekly report**. Left empty it goes to the first
+  channel's notify address, else its reply-to address, else the email on
+  your licence, else the address you gave for the trial reminder.
+- Turn it off with the switch on the same card; **Send me a test** sends
+  the week-to-date report now, **Preview** opens it in a new tab.
+- It uses the same SMTP settings as quote emails (`SMTP_SERVER`,
+  `SMTP_PORT`, `SMTP_USER`, `SMTP_PASSWORD`, `SMTP_FROM` or `smtp` in
+  `init()`); without them nothing is sent and the test button says why.
+- Runs on the worker only, once per install however many workers you run;
+  `disableCron: true` also disables it.
+
+Endpoints (admin session): `GET /quotations/setup`,
+`POST /quotations/setup/dismiss`, `GET|POST /quotations/digest/settings`,
+`POST /quotations/digest/send-test`, `GET /quotations/digest/preview`,
+`GET /quotations/widget`.
 
 ## Licensing
 
