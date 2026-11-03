@@ -92,7 +92,8 @@ export declare class QuotationService implements OnModuleInit {
     /** Fire-and-forget notification to the merchant on accept/decline. */
     private notifyMerchant;
     markViewed(token: string): Promise<any | null>;
-    respond(token: string, action: 'accept' | 'decline', name: string, comment: string): Promise<{
+    /** `version` is the fingerprint the quote page embedded (see quote-version.ts); an acceptance must carry the current one. */
+    respond(token: string, action: 'accept' | 'decline', name: string, comment: string, version?: string): Promise<{
         ok: boolean;
         reason?: string;
         quote?: any;
@@ -129,6 +130,10 @@ export declare class QuotationService implements OnModuleInit {
         reference?: string;
         reason?: string;
     }>;
+    private ackSentAt;
+    private ackHour;
+    /** One acknowledgement per recipient per day (in memory, and across restarts/processes via the event log) and a per-process hourly cap. */
+    private ackAllowed;
     /** Best-effort acknowledgement to the customer (never fails the request). */
     private sendRequestAck;
     /** Per channel+language: which catalogue the search reads (see catalogue-search.ts); re-checked every minute. */

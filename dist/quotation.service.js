@@ -50,6 +50,7 @@ const nodemailer = __importStar(require("nodemailer"));
 const vendure_licence_sdk_1 = require("@huloglobal/vendure-licence-sdk");
 const catalogue_search_1 = require("./catalogue-search");
 const pricing_1 = require("./pricing");
+const quote_version_1 = require("./quote-version");
 const templates_1 = require("./templates");
 const types_1 = require("./types");
 const loggerCtx = 'Quotations';
@@ -80,6 +81,8 @@ const OPEN_STATUSES = ['sent', 'viewed'];
 const EDITABLE_STATUSES = ['requested', 'draft', 'sent', 'viewed'];
 /** public quote-request throttle: per client address, sliding hour */
 const REQUESTS_PER_HOUR = 10;
+/** request acknowledgements: at most one per recipient per day, and this many per hour per process */
+const ACKS_PER_HOUR = 30;
 let QuotationService = class QuotationService {
     initDigest(hooks) {
         this.digestHooks = hooks;
@@ -117,6 +120,8 @@ let QuotationService = class QuotationService {
         this.mailer = null;
         // ── Customer-initiated quote requests ───────────────────────────────
         this.requestHits = new Map();
+        this.ackSentAt = new Map();
+        this.ackHour = { hour: -1, n: 0 };
         // ── Product search for the editor ───────────────────────────────────
         /** Per channel+language: which catalogue the search reads (see catalogue-search.ts); re-checked every minute. */
         this.catalogueSources = new Map();
@@ -648,7 +653,8 @@ let QuotationService = class QuotationService {
         }
         return q;
     }
-    async respond(token, action, name, comment) {
+    /** `version` is the fingerprint the quote page embedded (see quote-version.ts); an acceptance must carry the current one. */
+    async respond(token, action, name, comment, version = '') {
         const q = await this.getQuoteByToken(token);
         if (!q)
             return { ok: false, reason: 'Quote not found' };
@@ -664,8 +670,12 @@ let QuotationService = class QuotationService {
         const cleanComment = String(comment || '').trim().slice(0, 1000);
         if (action === 'accept' && !cleanName)
             return { ok: false, reason: 'Please type your name to accept — it acts as your signature' };
+        if (action === 'accept' && String(version || '') !== (0, quote_version_1.quoteVersion)(q)) {
+            return { ok: false, reason: 'This quotation has changed since you opened it — please review the current version below and accept again.' };
+        }
         const status = action === 'accept' ? 'accepted' : 'declined';
-        const done = await this.db.query(`UPDATE quotation SET status=?, respondedAt=NOW(), acceptedBy=?, responseComment=?, updatedAt=NOW() WHERE id = ? AND status IN ('sent','viewed')`, [status, action === 'accept' ? cleanName : '', cleanComment, q.id], { needAffected: true });
+        // The total is re-checked in the same statement so an edit landing between the read and this write cannot be accepted unseen.
+        const done = await this.db.query(`UPDATE quotation SET status=?, respondedAt=NOW(), acceptedBy=?, responseComment=?, updatedAt=NOW() WHERE id = ? AND status IN ('sent','viewed') AND totalPence = ?`, [status, action === 'accept' ? cleanName : '', cleanComment, q.id, Number(q.totalPence)], { needAffected: true });
         if (Number((done === null || done === void 0 ? void 0 : done.affectedRows) || 0) !== 1) {
             const now = await this.getQuote(q.id);
             return { ok: false, reason: `This quote is ${(now === null || now === void 0 ? void 0 : now.status) || 'no longer open'} and can no longer be responded to` };
@@ -689,38 +699,60 @@ let QuotationService = class QuotationService {
      * total exactly. The admin completes the draft as usual.
      */
     async convertToDraftOrder(ctx, quoteId, actor) {
+        var _a;
         const q = await this.getQuote(quoteId);
         if (!q)
             return { ok: false, reason: 'Quote not found' };
         if (q.status !== 'accepted')
             return { ok: false, reason: 'Only accepted quotes can be converted' };
+        // The order belongs to the quote's channel and currency, not to whichever channel the admin has open.
+        const channel = await this.channelService.findOne(ctx, q.channelId).catch(() => undefined);
+        if (!channel)
+            return { ok: false, reason: `The quote's channel (${q.channelId}) no longer exists` };
+        const currency = String(q.currency || channel.defaultCurrencyCode).toUpperCase();
+        const currencies = ((_a = channel.availableCurrencyCodes) === null || _a === void 0 ? void 0 : _a.length) ? channel.availableCurrencyCodes : [channel.defaultCurrencyCode];
+        if (currency !== channel.defaultCurrencyCode && !currencies.includes(currency)) {
+            return { ok: false, reason: `Channel ${channel.code} does not sell in ${currency} — change the quote's currency or the channel's currencies first` };
+        }
+        const octx = String(ctx.channelId) === String(channel.id) && ctx.currencyCode === currency ? ctx : new core_1.RequestContext({
+            req: ctx.req, apiType: ctx.apiType, channel, session: ctx.session, languageCode: ctx.languageCode,
+            currencyCode: currency, isAuthorized: ctx.isAuthorized, authorizedAsOwnerOnly: ctx.authorizedAsOwnerOnly,
+        });
+        if (!octx.userHasPermissions([core_1.Permission.CreateOrder])) {
+            return { ok: false, reason: `You need the CreateOrder permission on channel ${channel.code} to convert this quote` };
+        }
         // Claim the quote before creating anything, so a double click or a retried request cannot make two draft orders.
         const claim = await this.db.query(`UPDATE quotation SET status='converted', updatedAt=NOW() WHERE id = ? AND status='accepted'`, [quoteId], { needAffected: true });
         if (Number((claim === null || claim === void 0 ? void 0 : claim.affectedRows) || 0) !== 1)
             return { ok: false, reason: 'This quote is already being converted' };
         const revert = () => this.db.query(`UPDATE quotation SET status='accepted', updatedAt=NOW() WHERE id = ? AND status='converted' AND convertedOrderId IS NULL`, [quoteId]).catch(() => undefined);
         try {
-            const draft = await this.orderService.createDraft(ctx);
-            let catalogueTotalWithTax = 0;
+            const draft = await this.orderService.createDraft(octx);
             for (const line of q.lines) {
                 if (!line.productVariantId)
                     continue;
-                const result = await this.orderService.addItemToOrder(ctx, draft.id, line.productVariantId, line.quantity);
+                const result = await this.orderService.addItemToOrder(octx, draft.id, line.productVariantId, line.quantity);
                 if (result === null || result === void 0 ? void 0 : result.errorCode) {
                     await revert();
                     return { ok: false, reason: `Could not add "${line.description}": ${result.message || result.errorCode}` };
                 }
             }
-            const fresh = await this.orderService.findOne(ctx, draft.id);
-            catalogueTotalWithTax = Number((fresh === null || fresh === void 0 ? void 0 : fresh.totalWithTax) || 0);
-            const delta = q.totalPence - catalogueTotalWithTax;
-            if (delta !== 0 || q.lines.some((l) => !l.productVariantId)) {
-                await this.orderService.addSurchargeToOrder(ctx, draft.id, {
+            const fresh = await this.orderService.findOne(octx, draft.id);
+            // The surcharge carries the gross difference (so the total is exact) and the VAT difference as its
+            // tax rate (so the order's net/VAT split matches the quote instead of booking the gap as tax-free).
+            const deltaGross = Number(q.totalPence) - Number((fresh === null || fresh === void 0 ? void 0 : fresh.totalWithTax) || 0);
+            const deltaNet = (Number(q.subTotalPence) - Number(q.discountPence)) - Number((fresh === null || fresh === void 0 ? void 0 : fresh.total) || 0);
+            const deltaTax = deltaGross - deltaNet;
+            const rate = deltaNet !== 0 ? (deltaTax / deltaNet) * 100 : NaN;
+            const taxLines = deltaTax !== 0 && Number.isFinite(rate) && rate > 0 && rate <= 100
+                ? [{ description: `VAT ${Number(q.vatRate)}%`, taxRate: rate }] : [];
+            if (deltaGross !== 0 || q.lines.some((l) => !l.productVariantId)) {
+                await this.orderService.addSurchargeToOrder(octx, draft.id, {
                     description: `Quotation ${q.reference} pricing`,
-                    listPrice: delta,
+                    listPrice: deltaGross,
                     listPriceIncludesTax: true,
                     sku: q.reference,
-                    taxLines: [],
+                    taxLines,
                 });
             }
             await this.db.query(`UPDATE quotation SET convertedOrderId=?, updatedAt=NOW() WHERE id = ?`, [draft.id, quoteId]);
@@ -804,7 +836,8 @@ let QuotationService = class QuotationService {
             const hit = byId.get(Number(l.productVariantId)) || bySku.get(String(l.sku || '').trim());
             const quantity = Math.max(1, Math.min(100000, Math.floor(Number(l.quantity) || 1)));
             return hit
-                ? { productVariantId: Number(hit.productVariantId), sku: String(hit.sku || ''), description: String(hit.name || l.description || hit.sku), quantity, unitPricePence: Math.max(0, Math.floor(Number(hit.pricePence) || 0)) }
+                // Catalogue lines are described by the catalogue, never by the requester's text.
+                ? { productVariantId: Number(hit.productVariantId), sku: String(hit.sku || ''), description: String(hit.name || hit.sku || 'Catalogue item').slice(0, 500), quantity, unitPricePence: Math.max(0, Math.floor(Number(hit.pricePence) || 0)) }
                 : { productVariantId: null, sku: String(l.sku || '').slice(0, 64), description: String(l.description || l.sku || 'Requested item').slice(0, 500), quantity, unitPricePence: 0 };
         });
     }
@@ -850,23 +883,57 @@ let QuotationService = class QuotationService {
         const indicative = lines.some(l => l.unitPricePence > 0) ? ` — indicative ${(0, pricing_1.formatMoney)(q.totalPence, q.currency)} at list` : '';
         void this.notifyMerchant(q, cfg, `New quote request ${q.reference} from ${q.customerCompany || q.customerName}`, `${q.customerName} <${email}>${q.customerCompany ? ` (${q.customerCompany})` : ''}${q.customerPhone ? `, ${q.customerPhone}` : ''} asked for a quote via ${source}${indicative}.\n\n` +
             `${summary}\n\n${message ? `Message:\n${message}\n\n` : ''}Admin: open Quotations → ${q.reference}, price it and click Send.`);
-        void this.sendRequestAck(q, cfg, summary).catch((e) => core_1.Logger.warn(`request acknowledgement failed: ${e === null || e === void 0 ? void 0 : e.message}`, loggerCtx));
+        // The endpoint is public, so the acknowledgement must not relay anything the requester typed (name,
+        // free-text lines, message) to an address they chose: it lists catalogue lines by their catalogue name only.
+        const catalogueLines = lines.filter(l => l.productVariantId && l.unitPricePence > 0);
+        const others = lines.length - catalogueLines.length;
+        const ackSummary = [
+            ...catalogueLines.map(l => `${l.quantity} × ${l.description}`),
+            ...(others ? [`${others} further item${others === 1 ? '' : 's'} for us to price`] : []),
+        ].join('\n');
+        void this.sendRequestAck(q, cfg, ackSummary).catch((e) => core_1.Logger.warn(`request acknowledgement failed: ${e === null || e === void 0 ? void 0 : e.message}`, loggerCtx));
         return { ok: true, reference: q.reference };
+    }
+    /** One acknowledgement per recipient per day (in memory, and across restarts/processes via the event log) and a per-process hourly cap. */
+    async ackAllowed(email) {
+        const now = Date.now();
+        const last = this.ackSentAt.get(email);
+        if (last && now - last < DAY_MS)
+            return false;
+        const hour = Math.floor(now / 3600000);
+        if (this.ackHour.hour !== hour)
+            this.ackHour = { hour, n: 0 };
+        if (this.ackHour.n >= ACKS_PER_HOUR)
+            return false;
+        // Reserve before the first await so concurrent requests for one address cannot both pass.
+        this.ackSentAt.set(email, now);
+        this.ackHour.n++;
+        if (this.ackSentAt.size > 5000)
+            for (const [k, t] of this.ackSentAt)
+                if (now - t >= DAY_MS)
+                    this.ackSentAt.delete(k);
+        const [row] = await this.db.query(`SELECT COUNT(*) AS n FROM quotation_event e JOIN quotation q ON q.id = e.quoteId
+             WHERE q.customerEmail = ? AND e.type = 'ack' AND e.createdAt > DATE_SUB(NOW(), INTERVAL 1 DAY)`, [email]).catch(() => [{ n: 0 }]);
+        return Number((row === null || row === void 0 ? void 0 : row.n) || 0) === 0;
     }
     /** Best-effort acknowledgement to the customer (never fails the request). */
     async sendRequestAck(q, cfg, summary) {
         const smtp = this.smtpSettings();
         if (!smtp || !cfg.requestAckBody)
             return;
+        const to = String(q.customerEmail || '').toLowerCase();
+        if (!to || !(await this.ackAllowed(to)))
+            return;
         const vars = {
-            customerName: q.customerName || 'there', reference: q.reference, businessName: cfg.businessName || '', summary,
+            // Not the requester-supplied name: anyone can post any name for any address.
+            customerName: 'there', reference: q.reference, businessName: cfg.businessName || '', summary,
         };
         const text = String(cfg.requestAckBody).replace(/\{\{\s*(\w+)\s*\}\}/g, (_m, k) => { var _a; return (_a = vars[k]) !== null && _a !== void 0 ? _a : ''; });
         try {
             const transporter = this.transporter(smtp);
             await this.sendWithDeadline(transporter, {
                 from: cfg.businessName ? `"${cfg.businessName.replace(/"/g, '')}" <${smtp.from}>` : smtp.from,
-                to: q.customerEmail,
+                to,
                 replyTo: cfg.replyTo || cfg.notifyEmail || undefined,
                 subject: `We've received your quote request (${q.reference})`,
                 text,

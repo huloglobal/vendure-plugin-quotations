@@ -10,7 +10,8 @@ End-to-end quotation engine for [Vendure](https://www.vendure.io/):
 - **Chase** automatically: one reminder for unopened quotes and an
   expires-soon nudge, plus auto-expiry.
 - **Convert** accepted quotes to Vendure draft orders at the exact quoted
-  total (a pricing surcharge reconciles quoted vs catalogue pricing).
+  total and VAT (a pricing surcharge reconciles quoted vs catalogue pricing),
+  in the quote's own channel and currency.
 - **Receive requests** from your storefront: customers ask for a quote from
   a basket, product page or form, and it lands in your inbox pre-priced.
 

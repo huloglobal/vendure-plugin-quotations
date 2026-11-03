@@ -1,4 +1,5 @@
 import { formatMoney } from './pricing';
+import { quoteVersion } from './quote-version';
 import { QuoteChannelConfig } from './types';
 
 function esc(s: any): string {
@@ -155,6 +156,7 @@ export function renderQuotePage(q: any, cfg: QuoteChannelConfig, opts: { message
         <h3>Ready to go ahead?</h3>
         <form method="post" action="">
           <input type="hidden" name="action" value="accept" id="action-field">
+          <input type="hidden" name="v" value="${esc(quoteVersion(q))}">
           <label for="sig">Your full name</label>
           <input type="text" id="sig" name="name" placeholder="Type your full name" autocomplete="name">
           <p class="sig-note">Typing your name and clicking Accept acts as your signature on this quotation.</p>

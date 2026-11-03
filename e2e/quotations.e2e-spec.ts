@@ -1,4 +1,5 @@
-import { Logger, mergeConfig } from '@vendure/core';
+import { Logger, mergeConfig, RequestContextService, TransactionalConnection, User } from '@vendure/core';
+import gql from 'graphql-tag';
 import { createTestEnvironment, registerInitializer, MysqlInitializer, testConfig } from '@vendure/testing';
 import { initialData } from '../../../e2e-shared/initial-data';
 import { QuotationsPlugin } from '../src/plugin';
@@ -36,12 +37,21 @@ run('@huloglobal/vendure-plugin-quotations (MariaDB)', () => {
             type: 'mysql' as const, host: DB!.host, port: DB!.port,
             username: DB!.username, password: DB!.password, database: 'hulo_qt_e2e', synchronize: true,
         },
-        plugins: [QuotationsPlugin.init({ publicBaseUrl: BASE, disableCron: true })],
+        plugins: [QuotationsPlugin.init({
+            publicBaseUrl: BASE, disableCron: true,
+            // Never reaches a server: the transport is replaced by a recorder below.
+            smtp: { host: 'smtp.invalid', port: 587, user: 'e2e', pass: 'e2e', from: 'quotes@example.test' },
+        })],
     });
-    const { server } = createTestEnvironment(config);
-    beforeAll(async () => { await server.init({ initialData, productsCsvPath: '', customerCount: 0 } as any); }, 120_000);
+    const { server, adminClient } = createTestEnvironment(config);
+    const mails: any[] = [];
+    beforeAll(async () => {
+        await server.init({ initialData, productsCsvPath: '', customerCount: 0 } as any);
+        (svc() as any).transporter = () => ({ sendMail: async (m: any) => { mails.push(m); } });
+    }, 120_000);
     afterAll(async () => { await server.destroy(); });
     const svc = () => (server as any).app.get(QuotationService) as QuotationService;
+    const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
 
     it('catalogue search runs on MariaDB without a search index (live variant tables) and never throws', async () => {
         const warn = jest.spyOn(Logger, 'warn');
@@ -147,5 +157,169 @@ run('@huloglobal/vendure-plugin-quotations (MariaDB)', () => {
         expect(ok).toBeGreaterThanOrEqual(1);
         expect(ok).toBeLessThanOrEqual(10);
         expect(codes.slice(-2)).toEqual([429, 429]);
+    });
+
+    // ── Security / correctness regressions (2026-11-03 review) ─────────
+    it('SEC: the request acknowledgement carries no requester-written text and goes once per recipient per day', async () => {
+        (svc() as any).requestHits.clear();
+        const target = 'spam-target@example.org';
+        const r = await postRequest({
+            email: target, name: 'Claim your prize at http://evil.example/win',
+            lines: [{ description: 'URGENT: your account is locked, verify at http://evil.example/login', quantity: 1 }],
+        });
+        expect(r.status).toBe(200);
+        for (let i = 0; i < 20 && !mails.some(m => m.to === target); i++) await sleep(50);
+        const ack = mails.find(m => m.to === target);
+        expect(ack).toBeTruthy();
+        expect(ack.text).toContain(r.json.reference);
+        expect(ack.text).not.toContain('evil.example');
+        expect(ack.text).not.toContain('Claim your prize');
+        expect(ack.text).not.toContain('URGENT');
+        // A second (and third) request to the same address is recorded but not acknowledged again.
+        expect((await postRequest({ email: target, name: 'Again', message: 'visit http://evil.example/2' })).status).toBe(200);
+        expect((await postRequest({ email: target.toUpperCase(), name: 'Again', message: 'visit http://evil.example/3' })).status).toBe(200);
+        await sleep(300);
+        expect(mails.filter(m => String(m.to).toLowerCase() === target)).toHaveLength(1);
+    });
+
+    async function postForm(token: string, body: Record<string, string>) {
+        const res = await fetch(`${BASE}/quotations/quote/${token}`, {
+            method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' },
+            body: new URLSearchParams(body).toString(),
+        });
+        return { status: res.status, html: await res.text() };
+    }
+    const versionOf = (html: string) => /name="v" value="([^"]+)"/.exec(html)?.[1] || '';
+
+    it('SEC: an acceptance is bound to the version of the quote the customer was shown', async () => {
+        const q = await svc().createQuote(1, {
+            customerName: 'Vic Tim', customerEmail: 'vic@example.org',
+            lines: [{ description: 'Consulting', quantity: 1, unitPricePence: 10_000 }],
+        } as any, 'e2e');
+        expect((await svc().sendQuote(q.id, 'e2e')).ok).toBe(true);
+        const shown = await (await fetch(`${BASE}/quotations/quote/${q.token}`)).text();
+        const v1 = versionOf(shown);
+        // The quote is repriced after the customer opened it.
+        await svc().updateQuote(q.id, { ...q, lines: [{ description: 'Consulting', quantity: 1, unitPricePence: 90_000 }] } as any, 'e2e');
+        await postForm(q.token, { action: 'accept', name: 'Vic Tim', v: v1 });
+        expect((await svc().getQuote(q.id)).status).toBe('viewed');
+        await postForm(q.token, { action: 'accept', name: 'Vic Tim' });
+        expect((await svc().getQuote(q.id)).status).toBe('viewed');
+        // Accepting from the current page works and records the current total.
+        const v2 = versionOf(await (await fetch(`${BASE}/quotations/quote/${q.token}`)).text());
+        expect(v2).toBeTruthy();
+        expect(v2).not.toBe(v1);
+        const ok = await postForm(q.token, { action: 'accept', name: 'Vic Tim', v: v2 });
+        expect(ok.html).toContain('your acceptance has been recorded');
+        const after = await svc().getQuote(q.id);
+        expect(after.status).toBe('accepted');
+        expect(after.totalPence).toBe(108_000);
+    });
+
+    it('a decline does not need the version', async () => {
+        const q = await svc().createQuote(1, { customerName: 'D', customerEmail: 'd@example.org', lines: [{ description: 'x', quantity: 1, unitPricePence: 100 }] } as any, 'e2e');
+        await svc().sendQuote(q.id, 'e2e');
+        await postForm(q.token, { action: 'decline' });
+        expect((await svc().getQuote(q.id)).status).toBe('declined');
+    });
+
+    it('quote numbers stay unique and consecutive under concurrent creates', async () => {
+        const qs = await Promise.all(Array.from({ length: 12 }, (_, i) => svc().createQuote(1, {
+            customerName: `N${i}`, lines: [{ description: 'x', quantity: 1, unitPricePence: 100 }],
+        } as any, 'e2e')));
+        const nums = qs.map(q => Number(String(q.reference).split('-').pop())).sort((a, b) => a - b);
+        expect(new Set(nums).size).toBe(12);
+        expect(nums[11] - nums[0]).toBe(11);
+    });
+
+    // ── Conversion to a draft order ────────────────────────────────────
+    // testConfig encodes GraphQL ids as "T_<n>"; the plugin works with database ids.
+    const dbId = (id: string) => Number(String(id).replace(/^T_/, ''));
+    let variantId = '';
+    let secondChannel: { id: string; token: string } | null = null;
+    async function catalogue() {
+        if (variantId) return;
+        await adminClient.asSuperAdmin();
+        const { createTaxCategory } = await adminClient.query(gql`mutation { createTaxCategory(input: { name: "Standard", isDefault: true }) { id } }`);
+        const { zones } = await adminClient.query(gql`{ zones { items { id name } } }`);
+        const gb = zones.items.find((z: any) => z.name === 'GB');
+        await adminClient.query(gql`mutation ($c: ID!, $z: ID!) { createTaxRate(input: { name: "UK VAT", enabled: true, value: 20, categoryId: $c, zoneId: $z }) { id } }`, { c: createTaxCategory.id, z: gb.id });
+        const { createProduct } = await adminClient.query(gql`mutation {
+            createProduct(input: { enabled: true, translations: [{ languageCode: en, name: "Office licence", slug: "qt-office", description: "" }] }) { id } }`);
+        const { createProductVariants } = await adminClient.query(gql`mutation ($p: ID!, $c: ID!) {
+            createProductVariants(input: [{ productId: $p, sku: "QT-OFFICE", price: 10000, taxCategoryId: $c, trackInventory: FALSE, translations: [{ languageCode: en, name: "Office licence" }] }]) { id } }`,
+            { p: createProduct.id, c: createTaxCategory.id });
+        variantId = createProductVariants[0].id;
+        const { createChannel } = await adminClient.query(gql`mutation ($z: ID!) {
+            createChannel(input: { code: "second", token: "qt-second", defaultLanguageCode: en, pricesIncludeTax: false,
+                defaultCurrencyCode: GBP, defaultTaxZoneId: $z, defaultShippingZoneId: $z }) { ... on Channel { id token } } }`, { z: gb.id });
+        secondChannel = createChannel;
+        await adminClient.query(gql`mutation ($p: ID!, $ch: ID!) { assignProductsToChannel(input: { productIds: [$p], channelId: $ch, priceFactor: 1 }) { id } }`,
+            { p: createProduct.id, ch: createChannel.id });
+    }
+    async function adminCtx() {
+        const user = await server.app.get(TransactionalConnection).rawConnection.getRepository(User)
+            .findOne({ where: { identifier: 'superadmin' }, relations: ['roles', 'roles.channels'] });
+        return server.app.get(RequestContextService).create({ apiType: 'admin', user: user! });
+    }
+    async function acceptedQuote(channelId: number, currency: string) {
+        const q = await svc().createQuote(channelId, {
+            customerName: 'Buyer', customerEmail: 'buyer@example.org', vatRate: 20, currency,
+            lines: [
+                { productVariantId: dbId(variantId), description: 'Office licence', quantity: 1, unitPricePence: 9_000 },
+                { description: 'Installation (free text)', quantity: 1, unitPricePence: 5_000 },
+            ],
+        } as any, 'e2e');
+        await svc().sendQuote(q.id, 'e2e');
+        const v = versionOf(await (await fetch(`${BASE}/quotations/quote/${q.token}`)).text());
+        await postForm(q.token, { action: 'accept', name: 'Buyer', v });
+        const accepted = await svc().getQuote(q.id);
+        expect(accepted.status).toBe('accepted');
+        return accepted;
+    }
+    async function orderRow(id: number) {
+        const db = server.app.get(TransactionalConnection).rawConnection;
+        const [o] = await db.query('SELECT `subTotal`, `subTotalWithTax`, `currencyCode` FROM `order` WHERE id = ?', [id]);
+        const surcharges = await db.query('SELECT `listPrice`, `listPriceIncludesTax`, `taxLines` FROM surcharge WHERE `orderId` = ?', [id]);
+        const channels = (await db.query('SELECT `channelId` FROM order_channels_channel WHERE `orderId` = ?', [id])).map((r: any) => Number(r.channelId));
+        return { o, surcharges, channels };
+    }
+
+    it('an accepted quote converts to a draft order at the exact total, with the VAT split intact', async () => {
+        await catalogue();
+        const q = await acceptedQuote(1, 'USD'); // testConfig's default channel sells in USD
+        expect(q.subTotalPence).toBe(14_000);
+        expect(q.vatPence).toBe(2_800);
+        expect(q.totalPence).toBe(16_800);
+        const ctx = await adminCtx();
+        const res = await svc().convertToDraftOrder(ctx, q.id, 'e2e');
+        expect(res).toMatchObject({ ok: true });
+        const order: any = await (server.app.get(QuotationService) as any).orderService.findOne(ctx, res.orderId);
+        expect(order.totalWithTax).toBe(q.totalPence);
+        expect(order.total).toBe(q.subTotalPence - q.discountPence);
+        expect(order.totalWithTax - order.total).toBe(q.vatPence);
+        expect((await svc().getQuote(q.id)).status).toBe('converted');
+        // A second conversion is refused.
+        expect((await svc().convertToDraftOrder(ctx, q.id, 'e2e')).ok).toBe(false);
+    });
+
+    it('a quote in a currency its channel does not sell is refused, not converted at the wrong currency', async () => {
+        await catalogue();
+        const q = await acceptedQuote(1, 'GBP'); // the default channel sells USD only
+        const res = await svc().convertToDraftOrder(await adminCtx(), q.id, 'e2e');
+        expect(res.ok).toBe(false);
+        expect(res.reason).toMatch(/does not sell in GBP/);
+        expect((await svc().getQuote(q.id)).status).toBe('accepted');
+    });
+
+    it('a quote converts into its own channel, whichever channel the admin has open', async () => {
+        await catalogue();
+        const q = await acceptedQuote(dbId(secondChannel!.id), 'GBP');
+        const ctx = await adminCtx(); // default channel
+        const res = await svc().convertToDraftOrder(ctx, q.id, 'e2e');
+        expect(res).toMatchObject({ ok: true });
+        const { channels } = await orderRow(res.orderId!);
+        // Vendure also files every order under the default channel; the quote's channel must be there.
+        expect(channels).toContain(dbId(secondChannel!.id));
     });
 });

@@ -5,6 +5,17 @@ documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) and this project
 adheres to [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.2] — 2026-11-03
+
+### Security
+- **Request acknowledgements no longer relay requester-written text.** `POST /quotations/request` is public, so anyone could make the store e-mail any address with their own wording (the typed name and free-text line descriptions went into `{{customerName}}` and `{{summary}}`). The acknowledgement now greets with "there", lists only catalogue lines by their catalogue name plus a count of items still to price, and goes at most once per address per day (checked in memory and against the event log, so restarts and other processes count) with a cap of 30 per hour per process. Catalogue-matched request lines are always described by the catalogue name. The merchant notification is unchanged.
+- **Acceptance is bound to the version the customer saw.** The quote page's form carries a fingerprint of the lines, money, VAT, notes and terms (`v`); an acceptance whose fingerprint no longer matches (the quote was edited after it was opened) is refused with "This quotation has changed since you opened it" and the page shows the current version. The conditional update also re-checks the total. An accept POST without `v` is refused, so a page opened before the upgrade needs a reload; declines need no fingerprint.
+- **Conversion requires CreateOrder on the quote's channel.** Converting now also checks the admin's `CreateOrder` permission on the channel the order is created in (previously `UpdateSettings` on the open channel was enough).
+
+### Fixed
+- Converting an accepted quote created the draft order in whichever channel the admin had open, at that channel's prices and currency. The order is now created in the quote's channel and currency; a quote whose currency the channel does not sell is refused (and stays accepted) instead of being converted at the same number in another currency.
+- The converted order matched the quoted gross total but booked the whole pricing difference as tax-free, so its net and VAT differed from the quote (an all-free-text quote showed no VAT at all). The reconciling surcharge now carries the VAT difference, so the order's net total, VAT and gross total all equal the quote's.
+
 ## [0.8.1] — 2026-10-28
 
 ### Changed

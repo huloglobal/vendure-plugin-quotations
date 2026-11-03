@@ -54,7 +54,7 @@ let QuotationController = class QuotationController {
     }
     async publicRespond(token, body, res) {
         const action = (body === null || body === void 0 ? void 0 : body.action) === 'decline' ? 'decline' : 'accept';
-        const result = await this.service.respond(String(token || ''), action, String((body === null || body === void 0 ? void 0 : body.name) || ''), String((body === null || body === void 0 ? void 0 : body.comment) || ''));
+        const result = await this.service.respond(String(token || ''), action, String((body === null || body === void 0 ? void 0 : body.name) || ''), String((body === null || body === void 0 ? void 0 : body.comment) || ''), String((body === null || body === void 0 ? void 0 : body.v) || ''));
         const q = result.quote || (await this.service.getQuoteByToken(String(token || '')));
         if (!q)
             return res.status(404).type('html').send(this.notFoundHtml());

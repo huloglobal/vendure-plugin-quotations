@@ -43,7 +43,7 @@ export class QuotationController {
     @Post('quote/:token')
     async publicRespond(@Param('token') token: string, @Body() body: any, @Res() res: Response) {
         const action = body?.action === 'decline' ? 'decline' : 'accept';
-        const result = await this.service.respond(String(token || ''), action, String(body?.name || ''), String(body?.comment || ''));
+        const result = await this.service.respond(String(token || ''), action, String(body?.name || ''), String(body?.comment || ''), String(body?.v || ''));
         const q = result.quote || (await this.service.getQuoteByToken(String(token || '')));
         if (!q) return res.status(404).type('html').send(this.notFoundHtml());
         const cfg = await this.service.getConfig(q.channelId);

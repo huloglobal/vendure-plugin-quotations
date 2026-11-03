@@ -4,6 +4,7 @@ exports.renderQuoteEmailText = renderQuoteEmailText;
 exports.renderQuoteEmailHtml = renderQuoteEmailHtml;
 exports.renderQuotePage = renderQuotePage;
 const pricing_1 = require("./pricing");
+const quote_version_1 = require("./quote-version");
 function esc(s) {
     return String(s !== null && s !== void 0 ? s : '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 }
@@ -152,6 +153,7 @@ function renderQuotePage(q, cfg, opts = {}) {
         <h3>Ready to go ahead?</h3>
         <form method="post" action="">
           <input type="hidden" name="action" value="accept" id="action-field">
+          <input type="hidden" name="v" value="${esc((0, quote_version_1.quoteVersion)(q))}">
           <label for="sig">Your full name</label>
           <input type="text" id="sig" name="name" placeholder="Type your full name" autocomplete="name">
           <p class="sig-note">Typing your name and clicking Accept acts as your signature on this quotation.</p>
