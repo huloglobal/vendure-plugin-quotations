@@ -1,3 +1,5 @@
+<p align="center"><a href="https://huloglobal.com/vendure-plugins/quotations/"><img src="https://huloglobal.com/vendure-plugins/logos/quotations.svg" width="96" height="96" alt="HULO Quotations logo"></a></p>
+
 # @huloglobal/vendure-plugin-quotations
 
 End-to-end quotation engine for [Vendure](https://www.vendure.io/):
