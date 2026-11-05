@@ -5,6 +5,17 @@ documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) and this project
 adheres to [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.4] — 2026-11-04
+
+### Fixed
+- **PostgreSQL: quotes can be created, accepted and converted.** With licence SDK 0.15.3 or older, every conditional `UPDATE` on Postgres reported 2 affected rows, so the plugin's "exactly one row changed" checks always failed. Creating a quote stopped with "Could not allocate a quote number", and the same check broke logging a customer's first view, recording an acceptance and converting a quote to a draft order. The plugin now requires licence SDK `^0.15.4`, which reports the real count. Verified against PostgreSQL 17. The first weekly report is no longer skipped either (it used to start a week late). MySQL and MariaDB were not affected.
+
+### Security
+- The customer quote page (`GET` and `POST /quotations/quote/:token`, whose address carries the quote's secret token) and the admin previews (`GET /quotations/quotes/:id/preview`, `GET /quotations/digest/preview`) now send `Cache-Control: private, no-store`, on their refusals and not-found pages too, so no browser, proxy or CDN keeps a copy. The other HULO plugins already send it on their report previews.
+
+### Package metadata
+- The npm package no longer includes the plugin's compiled unit tests.
+
 ## [0.8.3] — 2026-11-04
 
 ### Documentation

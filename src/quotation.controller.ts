@@ -3,6 +3,7 @@ import type { Request, Response } from 'express';
 import { Ctx, Permission, RequestContext } from '@vendure/core';
 import { performSelfUpdate, selfUpdateEnv, evalInstanceId, describeLicence, licenceLifecycleNotice } from '@huloglobal/vendure-licence-sdk';
 
+import { noStore } from './no-store';
 import { QuotationService, PREMIUM_FEATURES } from './quotation.service';
 import { QuotationsPlugin } from './plugin';
 import { renderQuotePage } from './templates';
@@ -34,6 +35,7 @@ export class QuotationController {
     // ── Public: the customer quote page ────────────────────────────────
     @Get('quote/:token')
     async publicQuote(@Param('token') token: string, @Res() res: Response) {
+        noStore(res);
         const q = await this.service.markViewed(String(token || ''));
         if (!q || q.status === 'draft' || q.status === 'requested') return res.status(404).type('html').send(this.notFoundHtml());
         const cfg = await this.service.getConfig(q.channelId);
@@ -42,6 +44,7 @@ export class QuotationController {
 
     @Post('quote/:token')
     async publicRespond(@Param('token') token: string, @Body() body: any, @Res() res: Response) {
+        noStore(res);
         const action = body?.action === 'decline' ? 'decline' : 'accept';
         const result = await this.service.respond(String(token || ''), action, String(body?.name || ''), String(body?.comment || ''), String(body?.v || ''));
         const q = result.quote || (await this.service.getQuoteByToken(String(token || '')));
@@ -158,6 +161,7 @@ export class QuotationController {
     /** This week's report as HTML, for the Preview button. */
     @Get('digest/preview')
     async digestPreview(@Ctx() ctx: RequestContext, @Res() res: Response) {
+        noStore(res);
         if (denyUnlessAdmin(ctx, res, false)) return;
         const mail = await this.service.digestPreview();
         return res.type('html').send(mail.html);
@@ -427,6 +431,7 @@ export class QuotationController {
     /** Rendered customer email for the preview pane. */
     @Get('quotes/:id/preview')
     async preview(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string) {
+        noStore(res);
         if (denyUnlessAdmin(ctx, res, false)) return;
         const result = await this.service.previewEmail(Number(id));
         if (!result.ok) return res.status(404).json(result);

@@ -322,4 +322,35 @@ run('@huloglobal/vendure-plugin-quotations (MariaDB)', () => {
         // Vendure also files every order under the default channel; the quote's channel must be there.
         expect(channels).toContain(dbId(secondChannel!.id));
     });
+
+    it('SEC: the quote page and the previews tell browsers and CDNs not to keep a copy', async () => {
+        const q = await svc().createQuote(1, {
+            customerName: 'Cache Check', customerEmail: 'cache@example.org',
+            lines: [{ description: 'x', quantity: 1, unitPricePence: 100 }],
+        } as any, 'e2e');
+        expect((await svc().sendQuote(q.id, 'e2e')).ok).toBe(true);
+        const cacheControl = (r: Response) => r.headers.get('cache-control');
+        const page = await fetch(`${BASE}/quotations/quote/${q.token}`);
+        expect(page.status).toBe(200);
+        expect(cacheControl(page)).toBe('private, no-store');
+        const unknown = await fetch(`${BASE}/quotations/quote/no-such-token`);
+        expect(unknown.status).toBe(404);
+        expect(cacheControl(unknown)).toBe('private, no-store');
+        const declined = await fetch(`${BASE}/quotations/quote/${q.token}`, {
+            method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: 'action=decline',
+        });
+        expect(declined.ok).toBe(true); // Nest answers a @Post with 201
+        expect(await declined.text()).toContain('Thanks for letting us know.');
+        expect(cacheControl(declined)).toBe('private, no-store');
+        await adminClient.asSuperAdmin();
+        const auth = { authorization: `Bearer ${adminClient.getAuthToken()}` };
+        for (const p of ['digest/preview', `quotes/${q.id}/preview`]) {
+            const anon = await fetch(`${BASE}/quotations/${p}`);
+            expect([401, 403]).toContain(anon.status);
+            expect(cacheControl(anon)).toBe('private, no-store');
+            const admin = await fetch(`${BASE}/quotations/${p}`, { headers: auth });
+            expect(admin.status).toBe(200);
+            expect(cacheControl(admin)).toBe('private, no-store');
+        }
+    });
 });

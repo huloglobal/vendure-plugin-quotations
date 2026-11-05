@@ -16,6 +16,7 @@ exports.QuotationController = void 0;
 const common_1 = require("@nestjs/common");
 const core_1 = require("@vendure/core");
 const vendure_licence_sdk_1 = require("@huloglobal/vendure-licence-sdk");
+const no_store_1 = require("./no-store");
 const quotation_service_1 = require("./quotation.service");
 const plugin_1 = require("./plugin");
 const templates_1 = require("./templates");
@@ -46,6 +47,7 @@ let QuotationController = class QuotationController {
     }
     // ── Public: the customer quote page ────────────────────────────────
     async publicQuote(token, res) {
+        (0, no_store_1.noStore)(res);
         const q = await this.service.markViewed(String(token || ''));
         if (!q || q.status === 'draft' || q.status === 'requested')
             return res.status(404).type('html').send(this.notFoundHtml());
@@ -53,6 +55,7 @@ let QuotationController = class QuotationController {
         return res.type('html').send((0, templates_1.renderQuotePage)(q, cfg));
     }
     async publicRespond(token, body, res) {
+        (0, no_store_1.noStore)(res);
         const action = (body === null || body === void 0 ? void 0 : body.action) === 'decline' ? 'decline' : 'accept';
         const result = await this.service.respond(String(token || ''), action, String((body === null || body === void 0 ? void 0 : body.name) || ''), String((body === null || body === void 0 ? void 0 : body.comment) || ''), String((body === null || body === void 0 ? void 0 : body.v) || ''));
         const q = result.quote || (await this.service.getQuoteByToken(String(token || '')));
@@ -173,6 +176,7 @@ let QuotationController = class QuotationController {
     }
     /** This week's report as HTML, for the Preview button. */
     async digestPreview(ctx, res) {
+        (0, no_store_1.noStore)(res);
         if (denyUnlessAdmin(ctx, res, false))
             return;
         const mail = await this.service.digestPreview();
@@ -451,6 +455,7 @@ let QuotationController = class QuotationController {
     }
     /** Rendered customer email for the preview pane. */
     async preview(ctx, res, id) {
+        (0, no_store_1.noStore)(res);
         if (denyUnlessAdmin(ctx, res, false))
             return;
         const result = await this.service.previewEmail(Number(id));
