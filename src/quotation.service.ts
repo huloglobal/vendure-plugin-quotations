@@ -2,9 +2,11 @@ import { Injectable, OnModuleInit } from '@nestjs/common';
 import {
     ChannelService,
     Logger,
+    Order,
     OrderService,
     Permission,
     RequestContext,
+    Surcharge,
     TransactionalConnection,
 } from '@vendure/core';
 import * as crypto from 'crypto';
@@ -18,6 +20,7 @@ import {
 import { pickCatalogueSource, CatalogueSource } from './catalogue-search';
 import { formatMoney, lineTotal, quoteTotals } from './pricing';
 import { quoteVersion } from './quote-version';
+import { orderLinesMatchQuote, quoteSurchargeFor } from './quote-total';
 import { renderQuoteEmailText, renderQuoteEmailHtml } from './templates';
 import {
     DEFAULT_CONFIG,
@@ -754,21 +757,14 @@ export class QuotationService implements OnModuleInit {
                 }
             }
             const fresh: any = await this.orderService.findOne(octx, draft.id);
-            // The surcharge carries the gross difference (so the total is exact) and the VAT difference as its
-            // tax rate (so the order's net/VAT split matches the quote instead of booking the gap as tax-free).
-            const deltaGross = Number(q.totalPence) - Number(fresh?.totalWithTax || 0);
-            const deltaNet = (Number(q.subTotalPence) - Number(q.discountPence)) - Number(fresh?.total || 0);
-            const deltaTax = deltaGross - deltaNet;
-            const rate = deltaNet !== 0 ? (deltaTax / deltaNet) * 100 : NaN;
-            const taxLines = deltaTax !== 0 && Number.isFinite(rate) && rate > 0 && rate <= 100
-                ? [{ description: `VAT ${Number(q.vatRate)}%`, taxRate: rate }] : [];
-            if (deltaGross !== 0 || q.lines.some((l: any) => !l.productVariantId)) {
+            const surcharge = quoteSurchargeFor(q, { net: Number(fresh?.total || 0), gross: Number(fresh?.totalWithTax || 0) });
+            if (surcharge) {
                 await this.orderService.addSurchargeToOrder(octx, draft.id, {
                     description: `Quotation ${q.reference} pricing`,
-                    listPrice: deltaGross,
+                    listPrice: surcharge.listPrice,
                     listPriceIncludesTax: true,
                     sku: q.reference,
-                    taxLines,
+                    taxLines: surcharge.taxLines,
                 } as any);
             }
             await this.db.query(`UPDATE quotation SET convertedOrderId=?, updatedAt=NOW() WHERE id = ?`, [draft.id, quoteId]);
@@ -779,6 +775,58 @@ export class QuotationService implements OnModuleInit {
             Logger.error(`convert failed for quote ${quoteId}: ${e.message}`, loggerCtx);
             return { ok: false, reason: e.message };
         }
+    }
+
+    /**
+     * Keep a converted draft order at the quoted price when it leaves Draft. Vendure 3.8+
+     * recalculates every order on the transition to ArrangingPayment, so catalogue price or
+     * promotion changes made after the conversion would otherwise move the total away from the
+     * price the customer accepted. Called by the plugin's order process inside the transition's
+     * transaction; re-balances the quote surcharge on the in-memory order, which Vendure saves.
+     * Leaves orders alone that are not from a quote, or whose lines an admin has since changed.
+     * Shipping is not part of a quote and is left as it is.
+     */
+    async keepQuotedTotal(ctx: RequestContext, order: Order): Promise<'not-a-quote' | 'unchanged' | 'lines-changed' | 'repriced'> {
+        if (!order?.id) return 'not-a-quote';
+        const [row] = await this.db.query(`SELECT id FROM quotation WHERE convertedOrderId = ? ORDER BY id DESC LIMIT 1`, [order.id]).catch(() => []);
+        if (!row?.id) return 'not-a-quote';
+        const q = await this.getQuote(Number(row.id));
+        if (!q) return 'not-a-quote';
+        const wantGross = Number(q.totalPence);
+        const wantNet = Number(q.subTotalPence) - Number(q.discountPence);
+        if (Number(order.subTotalWithTax) === wantGross && Number(order.subTotal) === wantNet) return 'unchanged';
+        if (!orderLinesMatchQuote(order.lines || [], q.lines || [])) {
+            Logger.info(`Order ${order.code} (quote ${q.reference}) no longer holds the quoted lines; its total follows the catalogue`, loggerCtx);
+            return 'lines-changed';
+        }
+        const existing = (order.surcharges || []).find(s => s.sku === q.reference);
+        const base = {
+            net: Number(order.subTotal) - (existing ? existing.price : 0),
+            gross: Number(order.subTotalWithTax) - (existing ? existing.priceWithTax : 0),
+        };
+        const next = quoteSurchargeFor(q, base);
+        const repo = this.connection.getRepository(ctx, Surcharge);
+        if (existing) {
+            await repo.remove(existing);
+            order.surcharges = order.surcharges.filter(s => s !== existing);
+        }
+        if (next) {
+            const created = await repo.save(new Surcharge({
+                description: `Quotation ${q.reference} pricing`,
+                listPrice: next.listPrice,
+                listPriceIncludesTax: true,
+                sku: q.reference,
+                taxLines: next.taxLines,
+                order,
+            } as any));
+            order.surcharges = [...(order.surcharges || []), created];
+        }
+        await this.orderService.applyPriceAdjustments(ctx, order);
+        const before = base.gross + (existing ? existing.priceWithTax : 0);
+        await this.logEvent(Number(q.id), 'repriced',
+            `Order ${order.code}: catalogue total moved at checkout (${before} -> ${base.gross + (next ? next.listPrice : 0)} incl. surcharge); quote surcharge re-balanced to keep ${wantGross}`, 'system');
+        Logger.info(`Order ${order.code} kept at the quoted total of quote ${q.reference}`, loggerCtx);
+        return 'repriced';
     }
 
     // ── Customer-initiated quote requests ───────────────────────────────

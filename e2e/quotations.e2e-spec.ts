@@ -303,6 +303,49 @@ run('@huloglobal/vendure-plugin-quotations (MariaDB)', () => {
         expect((await svc().convertToDraftOrder(ctx, q.id, 'e2e')).ok).toBe(false);
     });
 
+    it('the converted draft keeps the quoted total through checkout, even after a catalogue price change', async () => {
+        // Vendure 3.8 recalculates every order (draft orders included) on the transition to
+        // ArrangingPayment, so a catalogue price change after conversion used to move the total.
+        await catalogue();
+        const q = await acceptedQuote(1, 'USD');
+        const ctx = await adminCtx();
+        const res = await svc().convertToDraftOrder(ctx, q.id, 'e2e');
+        expect(res).toMatchObject({ ok: true });
+        const orderId = `T_${res.orderId}`;
+        const { createShippingMethod } = await adminClient.query(gql`mutation {
+            createShippingMethod(input: {
+                code: "qt-free-${res.orderId}", fulfillmentHandler: "manual-fulfillment",
+                checker: { code: "default-shipping-eligibility-checker", arguments: [{ name: "orderMinimum", value: "0" }] },
+                calculator: { code: "default-shipping-calculator", arguments: [
+                    { name: "rate", value: "0" }, { name: "includesTax", value: "auto" }, { name: "taxRate", value: "0" }] },
+                translations: [{ languageCode: en, name: "Free", description: "" }] }) { id } }`);
+        await adminClient.query(gql`mutation ($id: ID!) {
+            setCustomerForDraftOrder(orderId: $id, input: { firstName: "Buyer", lastName: "Org", emailAddress: "buyer-draft@example.org" }) {
+                ... on Order { id } ... on ErrorResult { message } } }`, { id: orderId });
+        await adminClient.query(gql`mutation ($id: ID!) {
+            setDraftOrderShippingAddress(orderId: $id, input: { streetLine1: "1 High St", city: "London", postalCode: "N1", countryCode: "GB" }) { id } }`, { id: orderId });
+        await adminClient.query(gql`mutation ($id: ID!, $m: ID!) {
+            setDraftOrderShippingMethod(orderId: $id, shippingMethodId: $m) { ... on Order { id } ... on ErrorResult { message } } }`,
+            { id: orderId, m: createShippingMethod.id });
+        // The catalogue price moves after the quote was converted.
+        await adminClient.query(gql`mutation ($v: ID!) { updateProductVariants(input: [{ id: $v, price: 12500 }]) { id } }`, { v: variantId });
+        try {
+            const { transitionOrderToState } = await adminClient.query(gql`mutation ($id: ID!) {
+                transitionOrderToState(id: $id, state: "ArrangingPayment") {
+                    ... on Order { id state total totalWithTax } ... on OrderStateTransitionError { transitionError } } }`, { id: orderId });
+            expect(transitionOrderToState.transitionError).toBeUndefined();
+            expect(transitionOrderToState.state).toBe('ArrangingPayment');
+            expect(transitionOrderToState.totalWithTax).toBe(q.totalPence);
+            expect(transitionOrderToState.totalWithTax - transitionOrderToState.total).toBe(q.vatPence);
+            // On 3.8+ the catalogue moved the total and the quote surcharge was re-balanced (logged on the quote).
+            const sessionsRecalc = Number(require('@vendure/core/package.json').version.split('.')[1]) >= 8;
+            const events = (await svc().getQuote(q.id)).events.map((e: any) => e.type);
+            expect(events.includes('repriced')).toBe(sessionsRecalc);
+        } finally {
+            await adminClient.query(gql`mutation ($v: ID!) { updateProductVariants(input: [{ id: $v, price: 10000 }]) { id } }`, { v: variantId });
+        }
+    });
+
     it('a quote in a currency its channel does not sell is refused, not converted at the wrong currency', async () => {
         await catalogue();
         const q = await acceptedQuote(1, 'GBP'); // the default channel sells USD only

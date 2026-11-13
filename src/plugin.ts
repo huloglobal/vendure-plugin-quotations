@@ -7,6 +7,7 @@ import {
 import { QuotationService } from './quotation.service';
 import { QuotationController } from './quotation.controller';
 import { QuotationCrons } from './crons';
+import { quotedTotalOrderProcess } from './quote-total';
 import { QuotationsPluginOptions } from './types';
 
 // eslint-disable-next-line @typescript-eslint/no-var-requires
@@ -50,6 +51,14 @@ export function getOptions(): QuotationsInitOptions { return cachedOptions; }
     imports: [PluginCommonModule],
     controllers: [QuotationController],
     providers: [QuotationService, QuotationCrons],
+    // Vendure 3.8+ recalculates draft orders on the way to ArrangingPayment: keep converted quotes at the quoted price.
+    configuration: config => {
+        config.orderOptions.process = [
+            ...(config.orderOptions.process || []),
+            quotedTotalOrderProcess(injector => injector.get(QuotationService)),
+        ];
+        return config;
+    },
     compatibility: '^3.0.0',
 })
 export class QuotationsPlugin {

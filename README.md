@@ -13,7 +13,10 @@ End-to-end quotation engine for [Vendure](https://www.vendure.io/):
   expires-soon nudge, plus auto-expiry.
 - **Convert** accepted quotes to Vendure draft orders at the exact quoted
   total and VAT (a pricing surcharge reconciles quoted vs catalogue pricing),
-  in the quote's own channel and currency.
+  in the quote's own channel and currency. The price holds through checkout:
+  Vendure 3.8+ recalculates draft orders when they leave Draft, and the plugin
+  re-balances the surcharge so a later catalogue price or promotion change
+  does not move the quoted total (unless an admin has changed the lines).
 - **Receive requests** from your storefront: customers ask for a quote from
   a basket, product page or form, and it lands in your inbox pre-priced.
 

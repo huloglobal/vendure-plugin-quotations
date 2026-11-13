@@ -1,7 +1,7 @@
 import { Body, Controller, Delete, Get, Param, Post, Put, Query, Req, Res } from '@nestjs/common';
 import type { Request, Response } from 'express';
 import { Ctx, Permission, RequestContext } from '@vendure/core';
-import { performSelfUpdate, selfUpdateEnv, evalInstanceId, describeLicence, licenceLifecycleNotice } from '@huloglobal/vendure-licence-sdk';
+import { performSelfUpdate, selfUpdateEnv, evalInstanceId, describeLicence, licenceLifecycleNotice, isAdminApiSession } from '@huloglobal/vendure-licence-sdk';
 
 import { noStore } from './no-store';
 import { QuotationService, PREMIUM_FEATURES } from './quotation.service';
@@ -13,7 +13,7 @@ const BUY_URL = `https://elite.charity/licence/buy/${PLUGIN_ID}`;
 
 function denyUnlessAdmin(ctx: RequestContext, res: Response, write: boolean): boolean {
     const needed = write ? [Permission.UpdateSettings] : [Permission.ReadSettings];
-    if (!ctx.userHasPermissions(needed)) { res.status(403).json({ error: 'forbidden' }); return true; }
+    if (!isAdminApiSession(ctx) || !ctx.userHasPermissions(needed)) { res.status(403).json({ error: 'forbidden' }); return true; }
     return false;
 }
 

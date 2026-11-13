@@ -5,6 +5,33 @@ documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) and this project
 adheres to [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.6] — 2026-11-13
+
+### Fixed
+- **A converted quote keeps its quoted price through checkout on Vendure 3.8+.** Vendure 3.8 recalculates
+  every order, draft orders included, when it moves to `ArrangingPayment`. A draft order converted from a quote
+  then picked up catalogue price or promotion changes made after the conversion: in the e2e test a price rise
+  from 100.00 to 125.00 moved the accepted 168.00 quote to 198.00 at checkout. The plugin now adds an order
+  process that re-balances the quote surcharge right after that recalculation, in the same transaction, so the
+  order total (before shipping) and its VAT split match the quote again; the quote's history records a
+  `repriced` event. Orders whose lines an admin has changed since the conversion follow the catalogue as
+  before. Shipping is not part of a quote and is not touched. No change on Vendure 3.5 to 3.7, where the
+  transition does not recalculate.
+
+### Security
+- **Admin REST routes refuse a Shop-API session on Vendure 3.8+.** Vendure 3.8 binds every session to the
+  API it was created on and refuses Shop-API sessions on the Admin API (GHSA-5fpx-9m35-w745), but it does not
+  check REST routes added by plugins: an administrator's storefront session still carried their admin
+  permissions into the Quotations admin REST routes. Those routes now also require a session created on the Admin API
+  (`isAdminApiSession` from the licence SDK 0.15.6, the same rule as Vendure's own AuthGuard). The admin UI
+  is unaffected; administrators logged in before the 3.8 upgrade log in again once, as Vendure already
+  requires. No change on Vendure 3.5 to 3.7.
+
+### Compatibility
+- **Tested with Vendure 3.8.2** (NestJS 12, `@nestjs/graphql` 14, Apollo Server 5), as well as 3.5 to 3.7.
+  The peer range stays `@vendure/core >=3.5.0 <4.0.0`; nothing here needs 3.8.
+- Requires `@huloglobal/vendure-licence-sdk` ^0.15.6.
+
 ## [0.8.5] — 2026-11-05
 
 ### Package metadata
