@@ -80,6 +80,10 @@ export interface QuoteChannelConfig {
     acceptRequests: boolean;
     /** plain-text acknowledgement emailed to the customer when a request lands */
     requestAckBody: string;
+    /** create a HULO Payments pay link (and e-mail it) as soon as the customer accepts */
+    payLinkOnAccept: boolean;
+    /** attach the quote as a PDF to the quote e-mail */
+    attachPdf: boolean;
 }
 
 /** A customer-initiated request, posted by a storefront (public, unauthenticated). */
@@ -137,6 +141,8 @@ export const DEFAULT_CONFIG: Omit<QuoteChannelConfig, 'channelId' | 'channelCode
         'One of our team will price it up and email your formal quotation shortly, usually within one working day.\n\n' +
         'What you asked for:\n{{summary}}\n\n' +
         'If you need to add anything, just reply to this email.\n\nBest regards,\n{{businessName}}',
+    payLinkOnAccept: false,
+    attachPdf: false,
 };
 
 export interface QuotationsPluginOptions {
@@ -146,4 +152,12 @@ export interface QuotationsPluginOptions {
     disableCron?: boolean;
     /** SMTP override; falls back to SMTP_SERVER/SMTP_PORT/SMTP_USER/SMTP_PASSWORD/SMTP_FROM env */
     smtp?: { host: string; port: number; user: string; pass: string; from: string };
+    /**
+     * Pay links for accepted quotes. Without it, Quotations uses HULO Payments
+     * for Vendure when that plugin is installed (detected at runtime, no
+     * dependency); pass your own provider to use something else.
+     */
+    payLinks?: import('./pay-links').QuotePayLinkProvider;
+    /** Let webhooks reach private / loopback addresses (tests and closed networks only). */
+    allowPrivateWebhooks?: boolean;
 }

@@ -5,6 +5,8 @@ import {
 } from '@huloglobal/vendure-licence-sdk';
 
 import { QuotationService } from './quotation.service';
+import { QuotationProService } from './pro.service';
+import { QuotationPaymentService } from './payment.service';
 import { QuotationController } from './quotation.controller';
 import { QuotationCrons } from './crons';
 import { quotedTotalOrderProcess } from './quote-total';
@@ -29,8 +31,11 @@ const REVOCATION_URL = process.env.HULO_LICENCE_REVOCATION_URL || 'https://elite
 
 export interface QuotationsInitOptions extends QuotationsPluginOptions {
     /** JWT licence from huloglobal.com. Without it the plugin runs in the
-     *  FREE tier: draft, price and preview quotes only — sending, chasers
-     *  and order conversion require a licence (or the 14-day evaluation). */
+     *  FREE tier: build, send, chase and remind, the customer page, PDF,
+     *  storefront requests, "My quotes" and pay links on acceptance. Admin
+     *  conversion to draft orders, templates, follow-up sequences, discount
+     *  approval, webhooks, sales reports, deposits, the weekly report and the
+     *  set-up checklist need a licence (or the 14-day evaluation). */
     licenceKey?: string;
 }
 
@@ -50,7 +55,8 @@ export function getOptions(): QuotationsInitOptions { return cachedOptions; }
 @VendurePlugin({
     imports: [PluginCommonModule],
     controllers: [QuotationController],
-    providers: [QuotationService, QuotationCrons],
+    providers: [QuotationService, QuotationProService, QuotationPaymentService, QuotationCrons],
+    exports: [QuotationService, QuotationProService, QuotationPaymentService],
     // Vendure 3.8+ recalculates draft orders on the way to ArrangingPayment: keep converted quotes at the quoted price.
     configuration: config => {
         config.orderOptions.process = [
@@ -122,6 +128,7 @@ export class QuotationsPlugin {
 
     constructor(private service: QuotationService, private processContext: ProcessContext) {
         this.service.setOptions(cachedOptions);
+        this.service.setPremiumCheck(() => QuotationsPlugin.hasPremiumAccess());
         // Anonymous 30-day aggregates for the (opt-in) evaluation reminder
         // emails and the daily heartbeat — "you sent N quotes" converts far
         // better than generic copy, and licensed installs keep reporting so
@@ -171,16 +178,15 @@ export class QuotationsPlugin {
         });
         QuotationsPlugin.activeLicenceKey = QuotationsPlugin.licenceStatus.valid ? (options.licenceKey || null) : null;
         if (!QuotationsPlugin.licenceStatus.valid) {
-            // Unlicensed: register the install (no premium is granted by this; the 14-day
-            // evaluation. All premium paths stay enabled while it runs;
-            // when it ends the plugin drops to the free tier (configure,
-            // preview + test-send only).
+            // Unlicensed: register the install for the 14-day evaluation. All
+            // premium paths stay enabled while it runs; when it ends the plugin
+            // drops to the free tier (quoting, sending, reminders, pay links).
             if (!QuotationsPlugin.evalClient) {
                 QuotationsPlugin.evalClient = new EvaluationClient({ packageName: PKG_NAME, packageVersion: PKG_VERSION });
                 QuotationsPlugin.evalClient.start();
             }
             // eslint-disable-next-line no-console
-            console.warn(`[${PKG_NAME}] ${QuotationsPlugin.licenceStatus.message} — running in the FREE tier — start the 14-day free trial (card required, nothing charged until day 15) from the plugin's admin page`);
+            console.warn(`[${PKG_NAME}] ${QuotationsPlugin.licenceStatus.message} — running in the FREE tier — the 14-day evaluation of the premium features runs from the plugin's admin page, no card needed`);
         }
         if (!QuotationsPlugin.heartbeat) {
             QuotationsPlugin.heartbeat = new Heartbeat({

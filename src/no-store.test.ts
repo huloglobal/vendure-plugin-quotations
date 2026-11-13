@@ -1,6 +1,7 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { QuotationController } from './quotation.controller';
+import { QuotationsPlugin } from './plugin';
 
 /**
  * The customer quote page (its address carries the quote's secret token)
@@ -39,8 +40,9 @@ function controller() {
         getConfig: async () => ({ accentColor: '#1d4ed8' }),
         digestPreview: async () => ({ html: '<!doctype html><title>Quotations weekly report</title>' }),
         previewEmail: async (id: number) => (id === 7 ? { ok: true, html: '<!doctype html><title>Your quotation Q-2026-0007</title>' } : { ok: false, reason: 'Quote not found' }),
+        pageExtras: async () => ({ pdfUrl: 'https://shop.example.test/quotations/quote/good-token/pdf' }),
     };
-    return new QuotationController(service);
+    return new QuotationController(service, {} as any, { available: () => false } as any);
 }
 
 /** An admin's request context; `allowed: false` is an administrator without ReadSettings. */
@@ -52,6 +54,7 @@ describe('GET /quotations/quote/:token (customer page)', () => {
         await controller().publicQuote('good-token', res);
         expect(res.statusCode).toBe(200);
         expect(String(res.body)).toContain('Q-2026-0007');
+        expect(String(res.body)).toContain('Download PDF');
         expect(headers['cache-control']).toBe('private, no-store');
     });
 
@@ -74,7 +77,10 @@ describe('POST /quotations/quote/:token (accept or decline)', () => {
 });
 
 describe('GET /quotations/digest/preview', () => {
+    afterEach(() => vi.restoreAllMocks());
+
     it('sends the weekly report preview with Cache-Control: private, no-store', async () => {
+        vi.spyOn(QuotationsPlugin, 'hasPremiumAccess').mockReturnValue(true);
         const { res, headers } = fakeRes();
         await controller().digestPreview(ctx(), res);
         expect(res.statusCode).toBe(200);
@@ -86,6 +92,14 @@ describe('GET /quotations/digest/preview', () => {
         const { res, headers } = fakeRes();
         await controller().digestPreview(ctx(false), res);
         expect(res.statusCode).toBe(403);
+        expect(headers['cache-control']).toBe('private, no-store');
+    });
+
+    it('is premium: without a licence or evaluation it answers 402 (still not stored)', async () => {
+        vi.spyOn(QuotationsPlugin, 'hasPremiumAccess').mockReturnValue(false);
+        const { res, headers } = fakeRes();
+        await controller().digestPreview(ctx(), res);
+        expect(res.statusCode).toBe(402);
         expect(headers['cache-control']).toBe('private, no-store');
     });
 });

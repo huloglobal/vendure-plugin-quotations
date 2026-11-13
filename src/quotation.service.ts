@@ -1,11 +1,15 @@
 import { Injectable, OnModuleInit } from '@nestjs/common';
 import {
     ChannelService,
+    Customer,
+    CustomerService,
+    EventBus,
     Logger,
     Order,
     OrderService,
     Permission,
     RequestContext,
+    RequestContextService,
     Surcharge,
     TransactionalConnection,
 } from '@vendure/core';
@@ -21,7 +25,9 @@ import { pickCatalogueSource, CatalogueSource } from './catalogue-search';
 import { formatMoney, lineTotal, quoteTotals } from './pricing';
 import { quoteVersion } from './quote-version';
 import { orderLinesMatchQuote, quoteSurchargeFor } from './quote-total';
-import { renderQuoteEmailText, renderQuoteEmailHtml } from './templates';
+import { renderQuoteEmailText, renderQuoteEmailHtml, renderQuotePage } from './templates';
+import { eventQuote, PUBLISHED_EVENT_TYPES, QuotationEvent, QuotationEventType } from './events';
+import { renderQuotePdf } from './pdf';
 import {
     DEFAULT_CONFIG,
     QuoteChannelConfig,
@@ -38,12 +44,22 @@ const PLUGIN_ID = 'vendure-plugin-quotations';
 const PLUGIN_NAME = 'Quotations';
 const DAY_MS = 86_400_000;
 
-/** What the free tier loses — shown on the admin banners and in the weekly report. */
+/**
+ * What the free tier does not have — shown on the admin banners and in the
+ * weekly report. Free: building, sending (and test-sending, marking as sent),
+ * the customer page with accept/decline, the PDF, storefront requests,
+ * "My quotes", the chaser and expiry reminder, auto-expiry, HULO Payments pay
+ * links on acceptance, EventBus events, KPIs and the 12-month report.
+ */
 export const PREMIUM_FEATURES = [
-    'Send quotes and chasers by email',
-    'Convert accepted quotes to orders',
-    'Storefront quote requests with acknowledgement',
-    'Expiry and chaser automation',
+    'Convert accepted quotes to draft orders from the admin',
+    'Quote templates',
+    'Follow-up sequences',
+    'Discount approval',
+    'Webhooks with Slack and Teams alerts',
+    'Sales reports by staff and source, with CSV export',
+    'Deposits and balance payments',
+    'Weekly report and set-up checklist',
 ];
 
 /** The usage figures this plugin reports (evaluation + heartbeat stats,
@@ -76,6 +92,26 @@ export interface DigestHooks {
     evalState: () => EvaluationState | null;
 }
 
+/** 'send' (to the customer), 'mark_sent' (shared by the store) or 'test' (to staff). */
+export type SendMode = 'send' | 'mark_sent' | 'test';
+/** A check that may hold a send: return a message to refuse it, or null to let it go. */
+export type PreSendGate = (q: any, mode: SendMode, actor: string) => Promise<string | null>;
+/** Told about every trail entry (after it is stored). */
+export type TrailListener = (e: { id: number; quoteId: number; type: string; detail: string; actor: string }) => void;
+
+/**
+ * The weekly report scheduler, held back while premium is off (the report is
+ * a premium feature): ticks do nothing then, and the clock is not moved, so
+ * the report resumes on the next due Monday once a licence is active.
+ */
+class PremiumDigest extends WeeklyDigest {
+    constructor(opts: ConstructorParameters<typeof WeeklyDigest>[0], private premium: () => boolean) { super(opts); }
+    async tick(now: Date = new Date()): Promise<boolean> {
+        if (!this.premium()) return false;
+        return super.tick(now);
+    }
+}
+
 /** statuses a customer can still respond from */
 const OPEN_STATUSES: QuoteStatus[] = ['sent', 'viewed'];
 /** statuses an admin can still edit */
@@ -84,6 +120,8 @@ const EDITABLE_STATUSES: QuoteStatus[] = ['requested', 'draft', 'sent', 'viewed'
 const REQUESTS_PER_HOUR = 10;
 /** request acknowledgements: at most one per recipient per day, and this many per hour per process */
 const ACKS_PER_HOUR = 30;
+/** quote requests per e-mail address per hour, counted in the database (so across processes and restarts) */
+const REQUESTS_PER_EMAIL_PER_HOUR = 10;
 
 @Injectable()
 export class QuotationService implements OnModuleInit {
@@ -100,12 +138,12 @@ export class QuotationService implements OnModuleInit {
     initDigest(hooks: DigestHooks): WeeklyDigest {
         this.digestHooks = hooks;
         if (!this.weeklyDigest) {
-            this.weeklyDigest = new WeeklyDigest({
+            this.weeklyDigest = new PremiumDigest({
                 pluginId: PLUGIN_ID, pluginName: PLUGIN_NAME, prefs: this.prefs,
                 collect: (from, to) => this.collectDigest(from, to),
                 send: (to, mail) => this.sendDigest(to, mail),
                 defaultRecipient: () => this.digestDefaultRecipient(),
-            });
+            }, () => this.isPremium());
         }
         return this.weeklyDigest;
     }
@@ -125,12 +163,47 @@ export class QuotationService implements OnModuleInit {
         private connection: TransactionalConnection,
         private channelService: ChannelService,
         private orderService: OrderService,
+        private eventBus?: EventBus,
+        private requestContextService?: RequestContextService,
+        private customerService?: CustomerService,
     ) {}
 
     private get db() { return adapterFor(this.connection.rawConnection); }
+    /** The SQL adapter (MariaDB/MySQL/Postgres) the companion services share. */
+    get sql() { return this.db; }
 
     setOptions(o: QuotationsPluginOptions) { this.options = o || {}; }
     getOptions() { return this.options; }
+
+    // ── Premium + extension hooks (supplied by the plugin class and the companion services) ──
+    private premiumCheck: () => boolean = () => false;
+    setPremiumCheck(fn: () => boolean) { this.premiumCheck = fn; }
+    /** Licensed, or inside the evaluation. */
+    isPremium(): boolean { try { return !!this.premiumCheck(); } catch { return false; } }
+
+    private preSendGates: PreSendGate[] = [];
+    addPreSendGate(gate: PreSendGate) { this.preSendGates.push(gate); }
+    /** The first refusal from a gate, or null. Test sends go through the gates too (they decide whether to hold them). */
+    async preSend(q: any, mode: SendMode, actor: string): Promise<string | null> {
+        for (const g of this.preSendGates) {
+            const r = await g(q, mode, actor).catch((e: any) => `Could not check the quote before sending: ${e?.message || e}`);
+            if (r) return r;
+        }
+        return null;
+    }
+
+    private trailListeners: TrailListener[] = [];
+    onTrail(fn: TrailListener) { this.trailListeners.push(fn); }
+
+    /** A request context on the quote's channel for work no admin started (the customer page, the cron, payment events). */
+    async systemCtx(channelId: number): Promise<RequestContext> {
+        const channel: any = await this.channelService.findOne(RequestContext.empty(), channelId).catch(() => undefined)
+            || await this.channelService.getDefaultChannel().catch(() => undefined);
+        if (this.requestContextService && channel) {
+            return this.requestContextService.create({ apiType: 'admin', channelOrToken: channel });
+        }
+        return RequestContext.empty();
+    }
 
     async onModuleInit() {
         await this.ensureSchema();
@@ -221,6 +294,17 @@ export class QuotationService implements OnModuleInit {
         await this.db.query(`ALTER TABLE quotation ADD COLUMN IF NOT EXISTS requestMessage VARCHAR(2000) NOT NULL DEFAULT ''`);
         await this.db.query(`ALTER TABLE quotation ADD COLUMN IF NOT EXISTS requestSource VARCHAR(64) NOT NULL DEFAULT ''`);
         await this.db.query(`ALTER TABLE quotation ADD COLUMN IF NOT EXISTS requestedAt DATETIME NULL`);
+        // 0.9.0: validity counted from the send, payment (pay link + paid), My quotes and payment lookups.
+        await this.db.query(`ALTER TABLE quotation ADD COLUMN IF NOT EXISTS validityDays INT NULL`);
+        await this.db.query(`ALTER TABLE quotation ADD COLUMN IF NOT EXISTS paidAt DATETIME NULL`);
+        await this.db.query(`ALTER TABLE quotation ADD COLUMN IF NOT EXISTS payUrl VARCHAR(1000) NOT NULL DEFAULT ''`);
+        await this.db.query(`ALTER TABLE quotation ADD COLUMN IF NOT EXISTS payRef VARCHAR(190) NOT NULL DEFAULT ''`);
+        await this.db.query(`ALTER TABLE quotation ADD COLUMN IF NOT EXISTS payProvider VARCHAR(120) NOT NULL DEFAULT ''`);
+        await this.db.query(`ALTER TABLE quotation ADD INDEX IF NOT EXISTS idx_q_order (convertedOrderId)`).catch(() => undefined);
+        await this.db.query(`ALTER TABLE quotation ADD INDEX IF NOT EXISTS idx_q_customer (customerId)`).catch(() => undefined);
+        await this.db.query(`ALTER TABLE quotation ADD INDEX IF NOT EXISTS idx_q_requested (customerEmail, requestedAt)`).catch(() => undefined);
+        await this.db.query(`ALTER TABLE quotation_config ADD COLUMN IF NOT EXISTS payLinkOnAccept TINYINT NOT NULL DEFAULT 0`);
+        await this.db.query(`ALTER TABLE quotation_config ADD COLUMN IF NOT EXISTS attachPdf TINYINT NOT NULL DEFAULT 0`);
         await this.db.query(`
             CREATE TABLE IF NOT EXISTS quotation_line (
                 id INT AUTO_INCREMENT PRIMARY KEY,
@@ -275,6 +359,8 @@ export class QuotationService implements OnModuleInit {
             footerNote: row.footerNote ?? '',
             acceptRequests: !!Number(row.acceptRequests ?? 1),
             requestAckBody: row.requestAckBody || DEFAULT_CONFIG.requestAckBody,
+            payLinkOnAccept: !!Number(row.payLinkOnAccept ?? 0),
+            attachPdf: !!Number(row.attachPdf ?? 0),
         };
     }
 
@@ -298,8 +384,8 @@ export class QuotationService implements OnModuleInit {
             `INSERT INTO quotation_config (channelId, numberPrefix, nextNumber, defaultValidityDays, defaultVatRate, defaultTerms,
                 businessName, replyTo, notifyEmail, currency, logoUrl, accentColor, chaserEnabled, chaserAfterDays,
                 expiryReminderDays, emailSubject, emailBody, notifyOnView, websiteUrl, phone, addressText, footerNote,
-                acceptRequests, requestAckBody)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                acceptRequests, requestAckBody, payLinkOnAccept, attachPdf)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON DUPLICATE KEY UPDATE numberPrefix=VALUES(numberPrefix), defaultValidityDays=VALUES(defaultValidityDays),
                 defaultVatRate=VALUES(defaultVatRate), defaultTerms=VALUES(defaultTerms), businessName=VALUES(businessName),
                 replyTo=VALUES(replyTo), notifyEmail=VALUES(notifyEmail), currency=VALUES(currency), logoUrl=VALUES(logoUrl),
@@ -307,7 +393,8 @@ export class QuotationService implements OnModuleInit {
                 expiryReminderDays=VALUES(expiryReminderDays), emailSubject=VALUES(emailSubject), emailBody=VALUES(emailBody),
                 notifyOnView=VALUES(notifyOnView), websiteUrl=VALUES(websiteUrl), phone=VALUES(phone),
                 addressText=VALUES(addressText), footerNote=VALUES(footerNote),
-                acceptRequests=VALUES(acceptRequests), requestAckBody=VALUES(requestAckBody)`,
+                acceptRequests=VALUES(acceptRequests), requestAckBody=VALUES(requestAckBody),
+                payLinkOnAccept=VALUES(payLinkOnAccept), attachPdf=VALUES(attachPdf)`,
             [c.channelId, c.numberPrefix || 'Q-', Math.max(1, Number(c.nextNumber) || 1),
              Math.max(1, Number(c.defaultValidityDays) || 30), Number(c.defaultVatRate) || 0, String(c.defaultTerms || '').slice(0, 4000),
              c.businessName || '', c.replyTo || '', c.notifyEmail || '', (c.currency || 'GBP').toUpperCase().slice(0, 3),
@@ -315,7 +402,8 @@ export class QuotationService implements OnModuleInit {
              Math.max(0, Number(c.expiryReminderDays) || 0), String(c.emailSubject || '').slice(0, 300), String(c.emailBody || '').slice(0, 4000), c.notifyOnView ? 1 : 0,
              String(c.websiteUrl || '').slice(0, 300), String(c.phone || '').slice(0, 64),
              String(c.addressText || '').slice(0, 500), String(c.footerNote || '').slice(0, 500),
-             c.acceptRequests === false ? 0 : 1, String(c.requestAckBody || '').slice(0, 4000)],
+             c.acceptRequests === false ? 0 : 1, String(c.requestAckBody || '').slice(0, 4000),
+             c.payLinkOnAccept ? 1 : 0, c.attachPdf ? 1 : 0],
             { conflictColumns: ['channelId'] },
         );
     }
@@ -370,13 +458,14 @@ export class QuotationService implements OnModuleInit {
         const totals = quoteTotals(lines, discountType, discountValue, vatRate);
         const reference = await this.nextReference(channelId);
         const token = crypto.randomBytes(24).toString('hex');
-        const validityDays = Math.max(1, Number(input.validityDays) || cfg.defaultValidityDays);
+        // The validity period; it starts afresh when the quote is first sent (see sendQuote / markSent).
+        const validityDays = Math.min(365, Math.max(1, Math.floor(Number(input.validityDays) || cfg.defaultValidityDays || 30)));
         const res = await this.db.query(
             `INSERT INTO quotation (channelId, reference, status, token, customerId, customerName, customerEmail,
                 customerCompany, customerPhone, notes, internalNotes, terms, vatRate, discountType, discountValue,
                 currency, validUntil, subTotalPence, discountPence, vatPence, totalPence, createdBy,
-                preparedByName, preparedByEmail, createdAt, updatedAt)
-             VALUES (?, ?, 'draft', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, DATE_ADD(NOW(), INTERVAL ? DAY), ?, ?, ?, ?, ?, ?, ?, NOW(), NOW())`,
+                preparedByName, preparedByEmail, validityDays, createdAt, updatedAt)
+             VALUES (?, ?, 'draft', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, DATE_ADD(NOW(), INTERVAL ? DAY), ?, ?, ?, ?, ?, ?, ?, ?, NOW(), NOW())`,
             [channelId, reference, token, input.customerId || null,
              String(input.customerName || '').slice(0, 190), String(input.customerEmail || '').toLowerCase().slice(0, 190),
              String(input.customerCompany || '').slice(0, 190), String(input.customerPhone || '').slice(0, 64),
@@ -384,7 +473,8 @@ export class QuotationService implements OnModuleInit {
              vatRate, discountType, discountValue, (input.currency || cfg.currency || 'GBP').toUpperCase().slice(0, 3),
              validityDays, totals.subTotalPence, totals.discountPence, totals.vatPence, totals.totalPence,
              actor.slice(0, 190),
-             String((input as any).preparedByName || '').slice(0, 190), String((input as any).preparedByEmail || '').toLowerCase().slice(0, 190)],
+             String((input as any).preparedByName || '').slice(0, 190), String((input as any).preparedByEmail || '').toLowerCase().slice(0, 190),
+             validityDays],
             { needInsertId: true },
         );
         const quoteId = Number(res.insertId);
@@ -424,6 +514,7 @@ export class QuotationService implements OnModuleInit {
             `UPDATE quotation SET customerId=?, customerName=?, customerEmail=?, customerCompany=?, customerPhone=?,
                 notes=?, internalNotes=?, terms=?, vatRate=?, discountType=?, discountValue=?, currency=?,
                 validUntil=${touchValidity ? 'DATE_ADD(NOW(), INTERVAL ? DAY)' : 'validUntil'},
+                validityDays=${touchValidity ? '?' : 'validityDays'},
                 subTotalPence=?, discountPence=?, vatPence=?, totalPence=?,
                 preparedByName=?, preparedByEmail=?, updatedAt=NOW()
              WHERE id = ?`,
@@ -432,7 +523,7 @@ export class QuotationService implements OnModuleInit {
              String(input.customerPhone || '').slice(0, 64), String(input.notes || '').slice(0, 20_000), String(input.internalNotes || '').slice(0, 20_000),
              String(input.terms ?? existing.terms ?? '').slice(0, 20_000), vatRate, discountType, discountValue,
              (input.currency || existing.currency).toUpperCase().slice(0, 3),
-             ...(touchValidity ? [Math.max(1, Math.floor(newValidity))] : []),
+             ...(touchValidity ? [Math.min(365, Math.max(1, Math.floor(newValidity))), Math.min(365, Math.max(1, Math.floor(newValidity)))] : []),
              totals.subTotalPence, totals.discountPence, totals.vatPence, totals.totalPence,
              String((input as any).preparedByName || '').slice(0, 190), String((input as any).preparedByEmail || '').toLowerCase().slice(0, 190),
              quoteId]);
@@ -445,8 +536,12 @@ export class QuotationService implements OnModuleInit {
         const q = await this.getQuote(quoteId);
         if (!q) return;
         if (q.status !== 'draft' && q.status !== 'requested') throw new Error('Only draft quotes and requests can be deleted — cancel instead');
+        await this.publishEvent({ ...q, status: 'deleted' }, 'deleted', `Quote ${q.reference} deleted`);
         await this.db.query(`DELETE FROM quotation_line WHERE quoteId = ?`, [quoteId]);
         await this.db.query(`DELETE FROM quotation_event WHERE quoteId = ?`, [quoteId]);
+        for (const t of ['quotation_followup', 'quotation_approval', 'quotation_deposit']) {
+            await this.db.query(`DELETE FROM ${t} WHERE quoteId = ?`, [quoteId]).catch(() => undefined);
+        }
         await this.db.query(`DELETE FROM quotation WHERE id = ?`, [quoteId]);
     }
 
@@ -467,7 +562,7 @@ export class QuotationService implements OnModuleInit {
             customerCompany: q.customerCompany, customerPhone: q.customerPhone,
             notes: q.notes, internalNotes: q.internalNotes, terms: q.terms,
             vatRate: q.vatRate, discountType: q.discountType, discountValue: q.discountValue,
-            currency: q.currency, validityDays: 30,
+            currency: q.currency, validityDays: this.validityDaysOf(q),
             lines: q.lines.map((l: any) => ({
                 productVariantId: l.productVariantId, sku: l.sku, description: l.description,
                 quantity: l.quantity, unitPricePence: l.unitPricePence, lineDiscountPercent: l.lineDiscountPercent,
@@ -524,10 +619,34 @@ export class QuotationService implements OnModuleInit {
         return { items, totalItems: Number(count?.n || 0), page, perPage };
     }
 
-    private async logEvent(quoteId: number, type: string, detail: string, actor = ''): Promise<void> {
-        await this.db.query(
+    /**
+     * Add an entry to the quote's activity trail, then tell the listeners
+     * (webhooks, pay links) and publish a {@link QuotationEvent} on the
+     * EventBus for the types subscribers care about.
+     */
+    async logEvent(quoteId: number, type: string, detail: string, actor = ''): Promise<void> {
+        const res = await this.db.query(
             `INSERT INTO quotation_event (quoteId, type, detail, actor, createdAt) VALUES (?, ?, ?, ?, NOW())`,
-            [quoteId, type.slice(0, 24), detail.slice(0, 1000), actor.slice(0, 190)]).catch(() => undefined);
+            [quoteId, type.slice(0, 24), detail.slice(0, 1000), actor.slice(0, 190)], { needInsertId: true }).catch(() => null);
+        const id = Number(res?.insertId || 0);
+        for (const fn of this.trailListeners) {
+            try { fn({ id, quoteId, type, detail, actor }); } catch (e: any) { Logger.warn(`trail listener failed: ${e?.message}`, loggerCtx); }
+        }
+        if (PUBLISHED_EVENT_TYPES.has(type)) void this.publishEvent(quoteId, type as QuotationEventType, detail, actor);
+    }
+
+    /** Publish a QuotationEvent (never throws; subscribers run after this request's work). */
+    async publishEvent(quoteIdOrQuote: number | any, type: QuotationEventType, detail: string, actor = ''): Promise<void> {
+        if (!this.eventBus) return;
+        try {
+            const q = typeof quoteIdOrQuote === 'object' ? quoteIdOrQuote
+                : (await this.db.query(`SELECT * FROM quotation WHERE id = ?`, [quoteIdOrQuote]))[0];
+            if (!q) return;
+            const ctx = await this.systemCtx(Number(q.channelId) || 1);
+            await this.eventBus.publish(new QuotationEvent(ctx, type, eventQuote(q), detail, actor));
+        } catch (e: any) {
+            Logger.warn(`could not publish the ${type} quotation event: ${e?.message}`, loggerCtx);
+        }
     }
 
     // ── Sending ─────────────────────────────────────────────────────────
@@ -577,34 +696,95 @@ export class QuotationService implements OnModuleInit {
         ]).finally(() => clearTimeout(timer));
     }
 
+    /**
+     * The quote's validity period in days: as set in the editor, else derived
+     * from the stored dates (quotes made before 0.9.0), else the channel default.
+     */
+    validityDaysOf(q: any, cfg?: QuoteChannelConfig): number {
+        let d = Number(q.validityDays || 0);
+        if (d < 1 && q.validUntil && q.createdAt) d = Math.round((new Date(q.validUntil).getTime() - new Date(q.createdAt).getTime()) / DAY_MS);
+        if (d < 1) d = Number(cfg?.defaultValidityDays || DEFAULT_CONFIG.defaultValidityDays);
+        return Math.max(1, Math.min(365, Math.floor(d)));
+    }
+
+    /**
+     * E-mail the quote to the customer and open it for their response. A
+     * first send (draft or request) starts the validity period, so the e-mail
+     * (and its PDF) carry the new date; a resend keeps the date, and a quote
+     * whose date has passed must be extended first. Free.
+     */
     async sendQuote(quoteId: number, actor: string): Promise<{ ok: boolean; reason?: string }> {
         const q = await this.getQuote(quoteId);
         if (!q) return { ok: false, reason: 'Quote not found' };
-        if (!q.customerEmail) return { ok: false, reason: 'The quote has no customer email' };
+        if (!q.customerEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(q.customerEmail)) return { ok: false, reason: 'The quote has no valid customer email' };
         if (['accepted', 'declined', 'converted', 'cancelled', 'expired'].includes(q.status)) {
             return { ok: false, reason: `A ${q.status} quote cannot be sent` };
         }
+        const held = await this.preSend(q, 'send', actor);
+        if (held) return { ok: false, reason: held };
         const cfg = await this.getConfig(q.channelId);
+        const first = q.status === 'draft' || q.status === 'requested';
+        const days = this.validityDaysOf(q, cfg);
+        if (first) {
+            q.validUntil = new Date(Date.now() + days * DAY_MS);
+        } else if (q.validUntil && new Date(q.validUntil).getTime() <= Date.now()) {
+            return { ok: false, reason: `This quote's validity ended on ${new Date(q.validUntil).toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric' })}. Extend it first, then send it again.` };
+        }
         const res = await this.deliverEmail(q, cfg, 'quote');
         if (!res.ok) return res;
-        await this.db.query(`UPDATE quotation SET status='sent', sentAt=NOW(), updatedAt=NOW() WHERE id = ?`, [quoteId]);
-        await this.logEvent(quoteId, 'sent', `Sent to ${q.customerEmail}`, actor);
+        if (first) {
+            await this.db.query(
+                `UPDATE quotation SET status='sent', sentAt=NOW(), validUntil=DATE_ADD(NOW(), INTERVAL ? DAY), validityDays=?, expiryReminderSentAt=NULL, updatedAt=NOW()
+                 WHERE id = ? AND status IN ('draft','requested')`, [days, days, quoteId]);
+        } else {
+            await this.db.query(`UPDATE quotation SET sentAt=NOW(), updatedAt=NOW() WHERE id = ? AND status IN ('sent','viewed')`, [quoteId]);
+        }
+        const until = new Date(q.validUntil).toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric' });
+        await this.logEvent(quoteId, 'sent', first ? `Sent to ${q.customerEmail}; valid until ${until}` : `Sent again to ${q.customerEmail}`, actor);
         return { ok: true };
     }
 
-    private async deliverEmail(q: any, cfg: QuoteChannelConfig, kind: 'quote' | 'chaser' | 'expiry', overrideTo?: string): Promise<{ ok: boolean; reason?: string }> {
-        const smtp = this.smtpSettings();
-        if (!smtp) return { ok: false, reason: 'SMTP is not configured (SMTP_SERVER / SMTP_USER env or plugin options)' };
-        const url = this.quoteUrl(q.token);
-        const vars = {
+    /**
+     * The store shared the quote itself (the PDF, or the customer link by its
+     * own e-mail): open it for the customer's response without e-mailing.
+     * Only a draft or a request moves, and its validity starts now. Free.
+     */
+    async markSent(quoteId: number, actor: string): Promise<{ ok: boolean; reason?: string }> {
+        const q = await this.getQuote(quoteId);
+        if (!q) return { ok: false, reason: 'Quote not found' };
+        const held = await this.preSend(q, 'mark_sent', actor);
+        if (held) return { ok: false, reason: held };
+        const cfg = await this.getConfig(q.channelId);
+        const days = this.validityDaysOf(q, cfg);
+        const res = await this.db.query(
+            `UPDATE quotation SET status='sent', sentAt=NOW(), validUntil=DATE_ADD(NOW(), INTERVAL ? DAY), validityDays=?, expiryReminderSentAt=NULL, updatedAt=NOW()
+             WHERE id = ? AND status IN ('draft','requested')`, [days, days, quoteId], { needAffected: true });
+        if (Number(res?.affectedRows || 0) !== 1) {
+            const now = await this.getQuote(quoteId);
+            if (now && OPEN_STATUSES.includes(now.status)) return { ok: false, reason: 'This quote is already marked as sent: the customer can open the link.' };
+            if (now?.status === 'expired') return { ok: false, reason: 'This quote has expired. Extend it to open it for the customer again.' };
+            return { ok: false, reason: `A ${now?.status || 'missing'} quote cannot be marked as sent.` };
+        }
+        const until = new Date(Date.now() + days * DAY_MS).toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric' });
+        await this.logEvent(quoteId, 'sent', `Marked as sent (shared by the store); valid until ${until}`, actor);
+        return { ok: true };
+    }
+
+    /** The {{placeholders}} every customer e-mail can use. */
+    emailVars(q: any, cfg: QuoteChannelConfig, extra: Record<string, string> = {}): Record<string, string> {
+        return {
             reference: q.reference,
             customerName: q.customerName || 'there',
             businessName: cfg.businessName || 'our team',
             staffName: q.preparedByName || cfg.businessName || 'our team',
             total: formatMoney(q.totalPence, q.currency),
             validUntil: q.validUntil ? new Date(q.validUntil).toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric' }) : '',
-            quoteUrl: url,
+            quoteUrl: this.quoteUrl(q.token),
+            ...extra,
         };
+    }
+
+    private async deliverEmail(q: any, cfg: QuoteChannelConfig, kind: 'quote' | 'chaser' | 'expiry', overrideTo?: string): Promise<{ ok: boolean; reason?: string }> {
         let subject = cfg.emailSubject || DEFAULT_CONFIG.emailSubject;
         let body = cfg.emailBody || DEFAULT_CONFIG.emailBody;
         if (kind === 'chaser') {
@@ -614,25 +794,54 @@ export class QuotationService implements OnModuleInit {
             subject = `Your quotation {{reference}} expires soon`;
             body = 'Hi {{customerName}},\n\nA quick heads-up: quotation {{reference}} for {{total}} expires on {{validUntil}}.\n\nAccept it online here:\n\n{{quoteUrl}}\n\nIf the timing does not work, reply and we will extend it.\n\nBest regards,\n{{businessName}}';
         }
-        const render = (t: string) => t.replace(/\{\{(\w+)\}\}/g, (_m, k) => (vars as any)[k] ?? '');
+        return this.emailCustomer(q, cfg, subject, body, { to: overrideTo, test: !!overrideTo, attachPdf: cfg.attachPdf });
+    }
+
+    /**
+     * One e-mail to the customer (or `to`, for a test), as the member of staff
+     * who prepared the quote: their name fronts the From header and replies go
+     * straight to them. Templates use {{placeholders}} (see emailVars).
+     */
+    async emailCustomer(q: any, cfg: QuoteChannelConfig, subjectTpl: string, bodyTpl: string,
+        opts: { to?: string; test?: boolean; attachPdf?: boolean; button?: { url: string; label: string }; vars?: Record<string, string> } = {}): Promise<{ ok: boolean; reason?: string }> {
+        const smtp = this.smtpSettings();
+        if (!smtp) return { ok: false, reason: 'SMTP is not configured (SMTP_SERVER / SMTP_USER env or plugin options)' };
+        const url = this.quoteUrl(q.token);
+        const vars = this.emailVars(q, cfg, opts.vars);
+        const render = (t: string) => String(t || '').replace(/\{\{(\w+)\}\}/g, (_m, k) => vars[k] ?? '');
         try {
             const transporter = this.transporter(smtp);
-            // Send as the member of staff who prepared the quote: their name
-            // fronts the From header and replies go straight to them.
             const senderName = q.preparedByName
                 ? (cfg.businessName ? `${q.preparedByName} — ${cfg.businessName}` : q.preparedByName)
                 : (cfg.businessName || '');
             await this.sendWithDeadline(transporter, {
-                from: senderName ? `"${senderName.replace(/"/g, "'")}" <${smtp.from}>` : smtp.from,
-                to: overrideTo || q.customerEmail,
+                from: senderName ? `"${senderName.replace(/["\r\n]/g, "'")}" <${smtp.from}>` : smtp.from,
+                to: opts.to || q.customerEmail,
                 replyTo: q.preparedByEmail || cfg.replyTo || undefined,
-                subject: (overrideTo ? '[TEST] ' : '') + render(subject),
-                text: renderQuoteEmailText(render(body)),
-                html: renderQuoteEmailHtml(render(body), q, cfg, url),
+                subject: ((opts.test ? '[TEST] ' : '') + render(subjectTpl)).replace(/[\r\n]+/g, ' '),
+                text: renderQuoteEmailText(render(bodyTpl)),
+                html: renderQuoteEmailHtml(render(bodyTpl), q, cfg, opts.button?.url || url, opts.button?.label),
+                attachments: opts.attachPdf
+                    ? [{ filename: `Quotation-${String(q.reference).replace(/[^A-Za-z0-9._-]/g, '_')}.pdf`, content: renderQuotePdf(q, cfg, url), contentType: 'application/pdf' }]
+                    : undefined,
             });
             return { ok: true };
         } catch (e: any) {
             return { ok: false, reason: e.message };
+        }
+    }
+
+    /** A plain-text note to members of staff (approvals). Never throws. */
+    async mailStaff(to: string[], subject: string, text: string): Promise<boolean> {
+        const smtp = this.smtpSettings();
+        const list = [...new Set(to.map(t => String(t || '').trim().toLowerCase()).filter(t => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(t)))].slice(0, 50);
+        if (!smtp || !list.length) return false;
+        try {
+            await this.sendWithDeadline(this.transporter(smtp), { from: smtp.from, to: list.join(', '), subject: subject.replace(/[\r\n]+/g, ' '), text });
+            return true;
+        } catch (e: any) {
+            Logger.warn(`staff e-mail failed: ${e?.message}`, loggerCtx);
+            return false;
         }
     }
 
@@ -723,7 +932,7 @@ export class QuotationService implements OnModuleInit {
      * "Quotation …" surcharge, so the draft order total equals the quote
      * total exactly. The admin completes the draft as usual.
      */
-    async convertToDraftOrder(ctx: RequestContext, quoteId: number, actor: string): Promise<{ ok: boolean; reason?: string; orderId?: number; orderCode?: string }> {
+    async convertToDraftOrder(ctx: RequestContext, quoteId: number, actor: string, opts: { system?: boolean } = {}): Promise<{ ok: boolean; reason?: string; orderId?: number; orderCode?: string }> {
         const q = await this.getQuote(quoteId);
         if (!q) return { ok: false, reason: 'Quote not found' };
         if (q.status !== 'accepted') return { ok: false, reason: 'Only accepted quotes can be converted' };
@@ -739,7 +948,8 @@ export class QuotationService implements OnModuleInit {
             req: ctx.req, apiType: ctx.apiType, channel, session: ctx.session, languageCode: ctx.languageCode,
             currencyCode: currency as any, isAuthorized: ctx.isAuthorized, authorizedAsOwnerOnly: ctx.authorizedAsOwnerOnly,
         });
-        if (!octx.userHasPermissions([Permission.CreateOrder])) {
+        // The pay link on acceptance converts on the customer's click: no administrator, no permission to check.
+        if (!opts.system && !octx.userHasPermissions([Permission.CreateOrder])) {
             return { ok: false, reason: `You need the CreateOrder permission on channel ${channel.code} to convert this quote` };
         }
         // Claim the quote before creating anything, so a double click or a retried request cannot make two draft orders.
@@ -767,6 +977,7 @@ export class QuotationService implements OnModuleInit {
                     taxLines: surcharge.taxLines,
                 } as any);
             }
+            await this.attachCustomer(octx, Number(draft.id), q);
             await this.db.query(`UPDATE quotation SET convertedOrderId=?, updatedAt=NOW() WHERE id = ?`, [draft.id, quoteId]);
             await this.logEvent(quoteId, 'converted', `Draft order ${fresh?.code || draft.id} created`, actor);
             return { ok: true, orderId: Number(draft.id), orderCode: fresh?.code };
@@ -774,6 +985,33 @@ export class QuotationService implements OnModuleInit {
             await revert();
             Logger.error(`convert failed for quote ${quoteId}: ${e.message}`, loggerCtx);
             return { ok: false, reason: e.message };
+        }
+    }
+
+    /**
+     * Put the quote's customer on the draft order: the linked account, else an
+     * existing customer with the quote's e-mail address (never renamed), else
+     * a new guest customer. Best effort: a failure leaves the draft without a
+     * customer, as before, for the admin to set.
+     */
+    private async attachCustomer(ctx: RequestContext, orderId: number, q: any): Promise<void> {
+        try {
+            const repo = this.connection.getRepository(ctx, Customer);
+            let customer: any = null;
+            if (q.customerId) customer = await repo.findOne({ where: { id: q.customerId } as any });
+            const email = String(q.customerEmail || '').trim().toLowerCase();
+            if (!customer && email) customer = await repo.findOne({ where: { emailAddress: email } as any });
+            if (!customer && email && this.customerService) {
+                const parts = String(q.customerName || '').trim().split(/\s+/);
+                const created: any = await this.customerService.createOrUpdate(ctx, {
+                    emailAddress: email, firstName: parts[0] || '', lastName: parts.slice(1).join(' ') || '',
+                    phoneNumber: q.customerPhone || undefined,
+                } as any, false);
+                if (created && !created.errorCode) customer = created;
+            }
+            if (customer?.id && !customer.deletedAt) await this.orderService.addCustomerToOrder(ctx, orderId, customer);
+        } catch (e: any) {
+            Logger.warn(`could not put the customer of quote ${q.reference} on its draft order: ${e?.message}`, loggerCtx);
         }
     }
 
@@ -901,13 +1139,27 @@ export class QuotationService implements OnModuleInit {
      * gets an acknowledgement carrying the reference. Never throws for
      * bots: honeypot hits look successful and persist nothing.
      */
-    async createRequest(channelId: number, input: QuoteRequestInput, clientKey: string): Promise<{ ok: boolean; reference?: string; reason?: string }> {
+    /** Requests from this address in the last hour, from the database (shared by every process, kept across restarts). */
+    private async recentRequestsFor(email: string): Promise<number> {
+        const [row] = await this.db.query(
+            `SELECT COUNT(*) AS n FROM quotation WHERE customerEmail = ? AND requestedAt IS NOT NULL AND requestedAt > DATE_SUB(NOW(), INTERVAL 1 HOUR)`,
+            [email]).catch(() => [{ n: 0 }]);
+        return Number(row?.n || 0);
+    }
+
+    /**
+     * `customerId` is the signed-in storefront customer, when the request
+     * carried a shop session: the request is then linked to that account (and
+     * shows under "My quotes"). Guest requests are never linked by e-mail.
+     */
+    async createRequest(channelId: number, input: QuoteRequestInput, clientKey: string, customerId: number | null = null): Promise<{ ok: boolean; reference?: string; reason?: string }> {
         const cfg = await this.getConfig(channelId);
         if (!cfg.acceptRequests) return { ok: false, reason: 'Quote requests are not accepted on this channel' };
         if (input.website) return { ok: true, reference: '' };
         const email = String(input.email || '').trim().toLowerCase().slice(0, 190);
         if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return { ok: false, reason: 'Please enter a valid email address' };
         if (!this.requestAllowed(clientKey || email) || !this.requestAllowed(`email:${email}`)) return { ok: false, reason: 'Too many requests — please try again later' };
+        if (await this.recentRequestsFor(email) >= REQUESTS_PER_EMAIL_PER_HOUR) return { ok: false, reason: 'Too many requests — please try again later' };
         const message = String(input.message || '').trim().slice(0, 2000);
         const source = String(input.source || 'storefront').trim().slice(0, 64);
         const rawLines = Array.isArray(input.lines) ? input.lines.slice(0, 50) : [];
@@ -916,10 +1168,8 @@ export class QuotationService implements OnModuleInit {
             if (!message) return { ok: false, reason: 'Tell us what you need a quote for' };
             lines = [{ productVariantId: null, sku: '', description: `Customer enquiry — see request: ${message.slice(0, 120)}`, quantity: 1, unitPricePence: 0 }];
         }
-        const [existingCustomer] = await this.db.query(
-            `SELECT id FROM customer WHERE \`emailAddress\` = ? AND \`deletedAt\` IS NULL LIMIT 1`, [email]).catch(() => []);
         const q = await this.createQuote(channelId, {
-            customerId: existingCustomer?.id ? Number(existingCustomer.id) : null,
+            customerId: customerId || null,
             customerName: String(input.name || '').trim().slice(0, 190) || email,
             customerEmail: email,
             customerCompany: String(input.company || '').trim().slice(0, 190),
@@ -1076,12 +1326,96 @@ export class QuotationService implements OnModuleInit {
             [like, like, like]).catch(() => []);
     }
 
-    /** Send the real quote email to a staff address instead of the customer. */
+    /** Send the real quote email to a staff address instead of the customer. The quote does not change. Free. */
     async testSend(quoteId: number, to: string): Promise<{ ok: boolean; reason?: string }> {
         const q = await this.getQuote(quoteId);
         if (!q) return { ok: false, reason: 'Quote not found' };
+        const held = await this.preSend(q, 'test', to);
+        if (held) return { ok: false, reason: held };
         const cfg = await this.getConfig(q.channelId);
         return this.deliverEmail(q, cfg, 'quote', to);
+    }
+
+    /**
+     * The customer quote page exactly as the customer would see it, for staff:
+     * it does not count as an opening and its accept form is switched off.
+     */
+    async staffPreviewHtml(quoteId: number): Promise<string | null> {
+        const q = await this.getQuote(quoteId);
+        if (!q) return null;
+        const cfg = await this.getConfig(q.channelId);
+        if (q.status === 'draft' || q.status === 'requested') {
+            // Not sent yet: show the dates the customer will get when it goes out now.
+            q.validUntil = new Date(Date.now() + this.validityDaysOf(q, cfg) * DAY_MS);
+            q.status = 'sent';
+        }
+        return renderQuotePage(q, cfg, { preview: true, extra: await this.pageExtras(q) });
+    }
+
+    /** Payment / deposit text and buttons for the customer page (filled in by the payment service). */
+    pageExtrasProvider: ((q: any) => Promise<{ payUrl?: string; payLabel?: string; paid?: boolean; depositText?: string }>) | null = null;
+    async pageExtras(q: any): Promise<{ payUrl?: string; payLabel?: string; paid?: boolean; depositText?: string; pdfUrl?: string }> {
+        const base = this.pageExtrasProvider ? await this.pageExtrasProvider(q).catch(() => ({})) : {};
+        return { ...base, pdfUrl: q.token ? `${this.quoteUrl(q.token)}/pdf` : undefined };
+    }
+
+    /**
+     * The quote as a PDF (free). The "accept online" line is printed while the
+     * customer can still respond. Drafts render with the dates they would get
+     * if sent now.
+     */
+    async quotePdf(quoteId: number | null, token?: string): Promise<{ filename: string; pdf: Buffer } | null> {
+        const q = quoteId ? await this.getQuote(quoteId) : token ? await this.getQuoteByToken(token) : null;
+        if (!q) return null;
+        const cfg = await this.getConfig(q.channelId);
+        if (q.status === 'draft' || q.status === 'requested') q.validUntil = new Date(Date.now() + this.validityDaysOf(q, cfg) * DAY_MS);
+        const extras = this.pageExtrasProvider ? await this.pageExtrasProvider(q).catch(() => ({} as any)) : {} as any;
+        const acceptUrl = OPEN_STATUSES.includes(q.status) ? this.quoteUrl(q.token) : null;
+        return {
+            filename: `Quotation-${String(q.reference).replace(/[^A-Za-z0-9._-]/g, '_')}.pdf`,
+            pdf: renderQuotePdf(q, cfg, acceptUrl, { depositText: extras?.depositText }),
+        };
+    }
+
+    // ── "My quotes" for signed-in customers ─────────────────────────────
+    /** The customer id behind a storefront session's user, or null. */
+    async customerIdForUser(userId: number | string | null | undefined): Promise<number | null> {
+        if (!userId) return null;
+        const [row] = await this.db.query(`SELECT id FROM customer WHERE \`userId\` = ? AND \`deletedAt\` IS NULL LIMIT 1`, [Number(userId)]).catch(() => []);
+        return row?.id ? Number(row.id) : null;
+    }
+
+    /**
+     * Quotes linked to one customer account (customerId), never matched by
+     * e-mail: each row carries the quote's secret link. Drafts are the store's
+     * work in progress and never shown; requests show as "awaiting price".
+     */
+    async quotesForCustomer(customerId: number, channelId?: number | null): Promise<any[]> {
+        if (!customerId) return [];
+        const params: any[] = [customerId];
+        let chan = '';
+        if (channelId) { chan = ' AND channelId = ?'; params.push(channelId); }
+        const rows = await this.db.query(
+            `SELECT id, channelId, reference, status, token, currency, totalPence, validUntil, sentAt, createdAt, respondedAt, paidAt, payUrl, convertedOrderId
+             FROM quotation WHERE customerId = ?${chan} AND status <> 'draft' ORDER BY id DESC LIMIT 100`, params);
+        const out: any[] = [];
+        for (const r of rows) {
+            const extras = this.pageExtrasProvider ? await this.pageExtrasProvider(r).catch(() => ({} as any)) : {} as any;
+            const visible = r.status !== 'requested';
+            out.push({
+                id: Number(r.id), reference: r.reference, status: r.status,
+                statusLabel: r.paidAt || extras?.paid ? 'Paid' : r.status === 'requested' ? 'Awaiting price' : r.status,
+                date: r.sentAt || r.createdAt,
+                validUntil: r.status === 'requested' ? null : r.validUntil,
+                totalPence: r.status === 'requested' ? null : Number(r.totalPence), currency: r.currency,
+                url: visible ? this.quoteUrl(r.token) : null,
+                pdfUrl: visible ? `${this.quoteUrl(r.token)}/pdf` : null,
+                payUrl: !r.paidAt && extras?.payUrl ? extras.payUrl : null,
+                paid: !!(r.paidAt || extras?.paid),
+                canRespond: OPEN_STATUSES.includes(r.status),
+            });
+        }
+        return out;
     }
 
     /** The customer email, rendered for preview. */
@@ -1130,31 +1464,50 @@ export class QuotationService implements OnModuleInit {
     }
 
     // ── Crons ───────────────────────────────────────────────────────────
-    async expireOverdue(): Promise<number> {
-        const res = await this.db.query(
-            `UPDATE quotation SET status='expired', updatedAt=NOW()
-             WHERE status IN ('sent','viewed') AND validUntil IS NOT NULL AND validUntil < NOW()`,
-            undefined, { needAffected: true });
-        const n = Number(res?.affectedRows || 0);
+    /** Expire quotes whose validity has passed (free), one by one so each gets its trail entry and event. */
+    async expireOverdue(batch = 500): Promise<number> {
+        const rows = await this.db.query(
+            `SELECT id FROM quotation WHERE status IN ('sent','viewed') AND validUntil IS NOT NULL AND validUntil < NOW() ORDER BY id LIMIT ${Math.max(1, Math.min(5000, batch))}`);
+        let n = 0;
+        for (const r of rows) {
+            const res = await this.db.query(
+                `UPDATE quotation SET status='expired', updatedAt=NOW() WHERE id = ? AND status IN ('sent','viewed') AND validUntil IS NOT NULL AND validUntil < NOW()`,
+                [r.id], { needAffected: true });
+            if (Number(res?.affectedRows || 0) === 1) {
+                n++;
+                await this.logEvent(Number(r.id), 'expired', 'Validity ended');
+            }
+        }
         if (n) Logger.info(`marked ${n} quote(s) expired`, loggerCtx);
         return n;
     }
 
+    /** Claim one reminder (its column still empty), send it, and release the claim when the e-mail fails. */
+    private async remind(r: any, cfg: QuoteChannelConfig, column: 'chaserSentAt' | 'expiryReminderSentAt', kind: 'chaser' | 'expiry'): Promise<boolean> {
+        const claim = await this.db.query(
+            `UPDATE quotation SET ${column} = NOW() WHERE id = ? AND ${column} IS NULL`, [r.id], { needAffected: true });
+        if (Number(claim?.affectedRows || 0) !== 1) return false;
+        const q = await this.getQuote(Number(r.id));
+        const res = q ? await this.deliverEmail(q, cfg, kind) : { ok: false };
+        if (res.ok) return true;
+        await this.db.query(`UPDATE quotation SET ${column} = NULL WHERE id = ?`, [r.id]).catch(() => undefined);
+        return false;
+    }
+
+    /** The hourly reminders (free): one chaser for an unopened quote, one expires-soon reminder. */
     async runChasers(): Promise<{ chasers: number; expiryReminders: number }> {
         const out = { chasers: 0, expiryReminders: 0 };
         const configs = await this.getAllConfigs();
         for (const cfg of configs) {
             if (cfg.chaserEnabled) {
                 const rows = await this.db.query(
-                    `SELECT * FROM quotation
-                     WHERE channelId = ? AND status = 'sent' AND chaserSentAt IS NULL
+                    `SELECT id FROM quotation
+                     WHERE channelId = ? AND status = 'sent' AND viewedAt IS NULL AND chaserSentAt IS NULL
                        AND sentAt IS NOT NULL AND sentAt < DATE_SUB(NOW(), INTERVAL ? DAY)
-                       AND (validUntil IS NULL OR validUntil > NOW()) LIMIT 25`,
+                       AND (validUntil IS NULL OR validUntil > NOW()) ORDER BY id LIMIT 25`,
                     [cfg.channelId, cfg.chaserAfterDays]);
                 for (const r of rows) {
-                    const res = await this.deliverEmail(r, cfg, 'chaser');
-                    if (res.ok) {
-                        await this.db.query(`UPDATE quotation SET chaserSentAt=NOW() WHERE id = ?`, [r.id]);
+                    if (await this.remind(r, cfg, 'chaserSentAt', 'chaser')) {
                         await this.logEvent(r.id, 'chaser_sent', 'Unopened-quote reminder emailed');
                         out.chasers++;
                     }
@@ -1162,15 +1515,13 @@ export class QuotationService implements OnModuleInit {
             }
             if (cfg.expiryReminderDays > 0) {
                 const rows = await this.db.query(
-                    `SELECT * FROM quotation
+                    `SELECT id FROM quotation
                      WHERE channelId = ? AND status IN ('sent','viewed') AND expiryReminderSentAt IS NULL
                        AND validUntil IS NOT NULL AND validUntil > NOW()
-                       AND validUntil < DATE_ADD(NOW(), INTERVAL ? DAY) LIMIT 25`,
+                       AND validUntil < DATE_ADD(NOW(), INTERVAL ? DAY) ORDER BY validUntil LIMIT 25`,
                     [cfg.channelId, cfg.expiryReminderDays]);
                 for (const r of rows) {
-                    const res = await this.deliverEmail(r, cfg, 'expiry');
-                    if (res.ok) {
-                        await this.db.query(`UPDATE quotation SET expiryReminderSentAt=NOW() WHERE id = ?`, [r.id]);
+                    if (await this.remind(r, cfg, 'expiryReminderSentAt', 'expiry')) {
                         await this.logEvent(r.id, 'expiry_reminder_sent', 'Expiry reminder emailed');
                         out.expiryReminders++;
                     }
@@ -1181,11 +1532,35 @@ export class QuotationService implements OnModuleInit {
     }
 
     // ── Stats ───────────────────────────────────────────────────────────
+    /** Per-currency sums: money is never added across currencies. */
+    private static byCurrency(rows: any[], value = 'value'): Record<string, number> {
+        const out: Record<string, number> = {};
+        for (const r of rows) {
+            const v = Number(r?.[value] || 0);
+            if (!v) continue;
+            const c = String(r.currency || 'GBP').toUpperCase();
+            out[c] = (out[c] || 0) + v;
+        }
+        return Object.fromEntries(Object.entries(out).sort(([a], [b]) => a.localeCompare(b)));
+    }
+
+    /**
+     * KPIs for the Quotes tab. Money is reported per currency (B5): every
+     * value is a `{ GBP: …, EUR: … }` map in minor units.
+     */
     async stats(channelId: number | null): Promise<any> {
         const where = channelId ? 'WHERE channelId = ?' : '';
         const params = channelId ? [channelId] : [];
-        const byStatus = await this.db.query(
-            `SELECT status, COUNT(*) AS n, SUM(totalPence) AS value FROM quotation ${where} GROUP BY status`, params);
+        const rows = await this.db.query(
+            `SELECT status, currency, COUNT(*) AS n, SUM(totalPence) AS value FROM quotation ${where} GROUP BY status, currency`, params);
+        const statusMap = new Map<string, { status: string; n: number; rows: any[] }>();
+        for (const r of rows) {
+            const e = statusMap.get(r.status) || { status: r.status, n: 0, rows: [] as any[] };
+            e.n += Number(r.n || 0); e.rows.push(r);
+            statusMap.set(r.status, e);
+        }
+        const byStatus = [...statusMap.values()].map(e => ({ status: e.status, n: e.n, valueByCurrency: QuotationService.byCurrency(e.rows) }));
+        const pipeline = QuotationService.byCurrency(rows.filter((r: any) => r.status === 'sent' || r.status === 'viewed'));
         const [resp] = await this.db.query(
             `SELECT COUNT(*) AS n, AVG(TIMESTAMPDIFF(SECOND, sentAt, respondedAt)) AS avgSeconds
              FROM quotation ${where ? where + ' AND' : 'WHERE'} respondedAt IS NOT NULL AND sentAt IS NOT NULL`, params);
@@ -1195,43 +1570,107 @@ export class QuotationService implements OnModuleInit {
         const sent30 = Number(last30?.sent || 0);
         const [req] = await this.db.query(
             `SELECT COUNT(*) AS n, MIN(requestedAt) AS oldest FROM quotation ${where ? where + ' AND' : 'WHERE'} status = 'requested'`, params);
-        // Value won: quotes the customer accepted in the last 30 days (by response date, not send date).
-        const [won30] = await this.db.query(
-            `SELECT SUM(CASE WHEN status IN ('accepted','converted') THEN totalPence ELSE 0 END) AS wonPence,
-                    SUM(CASE WHEN status IN ('accepted','converted') THEN 1 ELSE 0 END) AS accepted
-             FROM quotation ${where ? where + ' AND' : 'WHERE'} respondedAt > DATE_SUB(NOW(), INTERVAL 30 DAY)`, params).catch(() => [null]);
+        // Value won: quotes the customer accepted in the last 30 days (by response date, not send date), per currency.
+        const won30 = await this.db.query(
+            `SELECT currency, COUNT(*) AS n, SUM(totalPence) AS value
+             FROM quotation ${where ? where + ' AND' : 'WHERE'} respondedAt > DATE_SUB(NOW(), INTERVAL 30 DAY) AND status IN ('accepted','converted')
+             GROUP BY currency`, params).catch(() => []);
         return {
             byStatus,
+            pipelineByCurrency: pipeline,
             requests: { open: Number(req?.n || 0), oldestAt: req?.oldest || null },
             avgResponseHours: resp?.avgSeconds ? Math.round(Number(resp.avgSeconds) / 360) / 10 : null,
             last30: {
                 sent: sent30, won: Number(last30?.won || 0),
                 winRate: sent30 ? Math.round((Number(last30?.won || 0) / sent30) * 100) : null,
-                valueWonPence: Number(won30?.wonPence || 0), accepted: Number(won30?.accepted || 0),
+                valueWonByCurrency: QuotationService.byCurrency(won30),
+                accepted: won30.reduce((a: number, r: any) => a + Number(r.n || 0), 0),
             },
         };
     }
 
+    /**
+     * The last 12 calendar months (free): per month, quotes created, sent and
+     * accepted, the win rate on quotes sent that month, and the value won per
+     * currency (by the month the customer accepted).
+     */
+    async monthlyReport(channelId: number | null, now: Date = new Date()): Promise<{ months: any[]; currencies: string[] }> {
+        const start = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - 11, 1));
+        const chan = channelId ? ' AND channelId = ?' : '';
+        const p = (extra: any[] = []) => [start, ...(channelId ? [channelId] : []), ...extra];
+        const created = await this.db.query(
+            `SELECT EXTRACT(YEAR FROM createdAt) AS y, EXTRACT(MONTH FROM createdAt) AS m, COUNT(*) AS n
+             FROM quotation WHERE createdAt >= ?${chan} GROUP BY EXTRACT(YEAR FROM createdAt), EXTRACT(MONTH FROM createdAt)`, p());
+        const sent = await this.db.query(
+            `SELECT EXTRACT(YEAR FROM sentAt) AS y, EXTRACT(MONTH FROM sentAt) AS m, COUNT(*) AS n,
+                    SUM(CASE WHEN status IN ('accepted','converted') THEN 1 ELSE 0 END) AS won
+             FROM quotation WHERE sentAt >= ?${chan} GROUP BY EXTRACT(YEAR FROM sentAt), EXTRACT(MONTH FROM sentAt)`, p());
+        const won = await this.db.query(
+            `SELECT EXTRACT(YEAR FROM respondedAt) AS y, EXTRACT(MONTH FROM respondedAt) AS m, currency, COUNT(*) AS n, SUM(totalPence) AS value
+             FROM quotation WHERE respondedAt >= ?${chan} AND status IN ('accepted','converted')
+             GROUP BY EXTRACT(YEAR FROM respondedAt), EXTRACT(MONTH FROM respondedAt), currency`, p());
+        const key = (y: any, m: any) => `${Number(y)}-${String(Number(m)).padStart(2, '0')}`;
+        const months: any[] = [];
+        for (let i = 0; i < 12; i++) {
+            const d = new Date(Date.UTC(start.getUTCFullYear(), start.getUTCMonth() + i, 1));
+            months.push({ month: key(d.getUTCFullYear(), d.getUTCMonth() + 1), created: 0, sent: 0, sentWon: 0, accepted: 0, winRatePct: null as number | null, wonByCurrency: {} as Record<string, number> });
+        }
+        const at = (y: any, m: any) => months.find(x => x.month === key(y, m));
+        for (const r of created) { const e = at(r.y, r.m); if (e) e.created += Number(r.n || 0); }
+        for (const r of sent) { const e = at(r.y, r.m); if (e) { e.sent += Number(r.n || 0); e.sentWon += Number(r.won || 0); } }
+        const currencies = new Set<string>();
+        for (const r of won) {
+            const e = at(r.y, r.m);
+            if (!e) continue;
+            e.accepted += Number(r.n || 0);
+            const c = String(r.currency || 'GBP').toUpperCase();
+            if (Number(r.value || 0)) { e.wonByCurrency[c] = (e.wonByCurrency[c] || 0) + Number(r.value); currencies.add(c); }
+        }
+        for (const e of months) e.winRatePct = e.sent ? Math.round((e.sentWon / e.sent) * 1000) / 10 : null;
+        return { months, currencies: [...currencies].sort() };
+    }
+
     // ── Usage figures (evaluation + heartbeat stats, weekly report, widget) ──
+    /** The store's main currency: the default channel's, else the first channel config's, else GBP. */
+    async primaryCurrency(): Promise<string> {
+        try {
+            const ch: any = await this.channelService.getDefaultChannel();
+            if (ch?.defaultCurrencyCode) return String(ch.defaultCurrencyCode).toUpperCase();
+            const cfg = await this.getConfig(Number(ch?.id) || 1);
+            return String(cfg.currency || 'GBP').toUpperCase();
+        } catch { return 'GBP'; }
+    }
+
+    /** Value won (accepted, by response date) in `[from, to)`, per currency. */
+    async periodWonByCurrency(from: Date, to: Date): Promise<Record<string, number>> {
+        const rows = await this.db.query(
+            `SELECT currency, SUM(totalPence) AS value FROM quotation
+             WHERE respondedAt >= ? AND respondedAt < ? AND status IN ('accepted','converted') GROUP BY currency`, [from, to]).catch(() => []);
+        return QuotationService.byCurrency(rows);
+    }
+
     /**
      * Counts for one period `[from, to)`:
      *  - quotesCreated / quotesSent / requestsReceived — by their own timestamp
-     *  - quotesAccepted + valueWonPence — accepted (or since converted) with the
-     *    customer's response inside the period
+     *  - quotesAccepted — accepted (or since converted) with the customer's
+     *    response inside the period
+     *  - valueWonPence — the value of those, in the store's main currency only
+     *    (never summed across currencies; see periodWonByCurrency for the rest)
      *  - winRatePct — of the quotes *sent* in the period, the share accepted so far
      * Every event also bumps `updatedAt`, so the scan is bounded by it.
      */
     async periodStats(from: Date, to: Date): Promise<Record<string, number>> {
         try {
+            const currency = await this.primaryCurrency();
             const [row] = await this.db.query(
                 `SELECT SUM(CASE WHEN createdAt >= ? AND createdAt < ? THEN 1 ELSE 0 END) AS created,
                         SUM(CASE WHEN sentAt >= ? AND sentAt < ? THEN 1 ELSE 0 END) AS sent,
                         SUM(CASE WHEN sentAt >= ? AND sentAt < ? AND status IN ('accepted','converted') THEN 1 ELSE 0 END) AS sentWon,
                         SUM(CASE WHEN respondedAt >= ? AND respondedAt < ? AND status IN ('accepted','converted') THEN 1 ELSE 0 END) AS accepted,
-                        SUM(CASE WHEN respondedAt >= ? AND respondedAt < ? AND status IN ('accepted','converted') THEN totalPence ELSE 0 END) AS wonPence,
+                        SUM(CASE WHEN respondedAt >= ? AND respondedAt < ? AND status IN ('accepted','converted') AND currency = ? THEN totalPence ELSE 0 END) AS wonPence,
                         SUM(CASE WHEN requestedAt >= ? AND requestedAt < ? THEN 1 ELSE 0 END) AS requests
                  FROM quotation WHERE updatedAt >= ?`,
-                [from, to, from, to, from, to, from, to, from, to, from, to, from]);
+                [from, to, from, to, from, to, from, to, from, to, currency, from, to, from]);
             const n = (v: any) => Number(v || 0);
             const sent = n(row?.sent);
             return {
@@ -1255,29 +1694,50 @@ export class QuotationService implements OnModuleInit {
         return this.periodStats(new Date(now.getTime() - 30 * DAY_MS), now);
     }
 
-    private toDigestStats(current: Record<string, number>, previous?: Record<string, number>): DigestStat[] {
-        return STAT_DEFS.map(d => ({
-            key: d.key, label: d.label, format: d.format,
-            value: Number(current[d.key] || 0),
-            previous: previous ? Number(previous[d.key] || 0) : null,
-        }));
+    /**
+     * The figures as report lines. Value won is one line per currency when
+     * quotes were won in more than one currency, or in a currency other than
+     * GBP (the report's money format): never one sum across currencies.
+     */
+    private toDigestStats(current: Record<string, number>, previous?: Record<string, number>, wonByCurrency?: Record<string, number>): DigestStat[] {
+        const out: DigestStat[] = [];
+        for (const d of STAT_DEFS) {
+            const won = wonByCurrency ? Object.entries(wonByCurrency).filter(([, v]) => v) : [];
+            if (d.key === 'valueWonPence' && (won.length > 1 || (won.length === 1 && won[0][0] !== 'GBP'))) {
+                out.push({
+                    key: d.key, label: d.label, format: 'text',
+                    value: won.length, previous: null,
+                    text: won.map(([c, v]) => formatMoney(v, c)).join(' + '),
+                });
+                continue;
+            }
+            out.push({
+                key: d.key, label: d.label, format: d.format,
+                value: d.key === 'valueWonPence' && wonByCurrency ? Number(wonByCurrency.GBP || 0) : Number(current[d.key] || 0),
+                previous: previous ? Number(previous[d.key] || 0) : null,
+            });
+        }
+        return out;
     }
 
     /** Top three non-zero 30-day figures, formatted for the admin banner. */
     async recentStats(): Promise<{ label: string; value: string }[]> {
-        const stats = this.toDigestStats(await this.evalStats());
+        const now = new Date();
+        const from = new Date(now.getTime() - 30 * DAY_MS);
+        const stats = this.toDigestStats(await this.evalStats(), undefined, await this.periodWonByCurrency(from, now));
         return stats.filter(s => s.value > 0).slice(0, 3).map(s => ({ label: s.label, value: formatStat(s) }));
     }
 
-    /** Three headline figures for the dashboard widget (last 7 days). */
+    /** Three headline figures for the dashboard widget (last 7 days); value won per currency. */
     async widgetStats(): Promise<{ label: string; value: string }[]> {
         const now = new Date();
-        const s = await this.periodStats(new Date(now.getTime() - 7 * DAY_MS), now);
-        const stat = (key: string, label: string): { label: string; value: string } => {
-            const def = STAT_DEFS.find(d => d.key === key)!;
-            return { label, value: formatStat({ key, label, format: def.format, value: Number(s[key] || 0) }) };
+        const from = new Date(now.getTime() - 7 * DAY_MS);
+        const stats = this.toDigestStats(await this.periodStats(from, now), undefined, await this.periodWonByCurrency(from, now));
+        const pick = (key: string, label: string) => {
+            const st = stats.find(x => x.key === key)!;
+            return { label, value: formatStat(st) };
         };
-        return [stat('quotesSent', 'Quotes sent'), stat('quotesAccepted', 'Accepted'), stat('valueWonPence', 'Value won')];
+        return [pick('quotesSent', 'Quotes sent'), pick('quotesAccepted', 'Accepted'), pick('valueWonPence', 'Value won')];
     }
 
     // ── Set-up checklist ────────────────────────────────────────────────
@@ -1340,10 +1800,11 @@ export class QuotationService implements OnModuleInit {
     // ── Weekly report ───────────────────────────────────────────────────
     private async collectDigest(from: Date, to: Date): Promise<Omit<DigestInput, 'periodStart' | 'periodEnd' | 'pluginName' | 'shortId'>> {
         const hooks = this.digestHooks;
-        const [current, previous, setup] = await Promise.all([
+        const [current, previous, setup, won] = await Promise.all([
             this.periodStats(from, to),
             this.periodStats(new Date(from.getTime() - (to.getTime() - from.getTime())), from),
             this.setupChecklist(),
+            this.periodWonByCurrency(from, to),
         ]);
         const adminUrl = this.adminUrl();
         const tips: DigestTip[] = setup.items.filter(i => !i.done).slice(0, 3)
@@ -1356,7 +1817,7 @@ export class QuotationService implements OnModuleInit {
         } catch { storeName = null; }
         const status = hooks?.licence() ?? null;
         return {
-            stats: this.toDigestStats(current, previous),
+            stats: this.toDigestStats(current, previous, won),
             tips,
             tier: hooks?.tier() ?? 'free',
             licence: describeLicence(status),

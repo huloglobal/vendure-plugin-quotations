@@ -31,6 +31,8 @@ const VENDURE_STAND_INS = [
     `CREATE TABLE customer ("id" SERIAL PRIMARY KEY, "firstName" VARCHAR(255), "lastName" VARCHAR(255), "emailAddress" VARCHAR(255), "phoneNumber" VARCHAR(255), "title" VARCHAR(255), "userId" INT, "createdAt" TIMESTAMP, "updatedAt" TIMESTAMP, "deletedAt" TIMESTAMP)`,
     `CREATE TABLE address ("id" SERIAL PRIMARY KEY, "customerId" INT, "company" VARCHAR(255), "postalCode" VARCHAR(255), "countryCode" VARCHAR(255))`,
     `CREATE TABLE administrator ("id" SERIAL PRIMARY KEY, "firstName" VARCHAR(255), "lastName" VARCHAR(255), "emailAddress" VARCHAR(255), "userId" INT, "deletedAt" TIMESTAMP)`,
+    `CREATE TABLE role ("id" SERIAL PRIMARY KEY, "code" VARCHAR(255), "permissions" TEXT)`,
+    `CREATE TABLE user_roles_role ("userId" INT, "roleId" INT, PRIMARY KEY ("userId", "roleId"))`,
     `CREATE TABLE "user" ("id" SERIAL PRIMARY KEY, "identifier" VARCHAR(255), "verified" BOOLEAN, "deletedAt" TIMESTAMP)`,
     `CREATE TABLE "order" ("id" SERIAL PRIMARY KEY, "code" VARCHAR(255), "state" VARCHAR(255), "active" BOOLEAN, "customerId" INT, "orderPlacedAt" TIMESTAMP, "subTotalWithTax" INT, "totalWithTax" INT, "currencyCode" VARCHAR(255), "customFieldsIp" VARCHAR(255), "createdAt" TIMESTAMP, "updatedAt" TIMESTAMP)`,
     `CREATE TABLE order_channels_channel ("orderId" INT, "channelId" INT, PRIMARY KEY ("orderId", "channelId"))`,
@@ -45,6 +47,10 @@ const INTERPOLATIONS: Record<string, string | string[]> = {
     perPage: '20',
     '(page - 1) * perPage': '0',
     "conds.join(' OR ')": 'pv.id IN (?)',
+    column: 'chaserSentAt',
+    chan: ' AND channelId = ?',
+    t: 'quotation_followup',
+    MAX_TEMPLATES: '500',
 };
 
 const SQL_START = /^\s*(SELECT|INSERT|UPDATE|DELETE|CREATE|ALTER|DROP|WITH)\b/;

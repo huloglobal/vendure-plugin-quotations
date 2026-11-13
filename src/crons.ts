@@ -2,7 +2,8 @@ import { Injectable } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { Logger, ProcessContext } from '@vendure/core';
 import { QuotationService } from './quotation.service';
-import { QuotationsPlugin, getOptions } from './plugin';
+import { QuotationProService } from './pro.service';
+import { getOptions } from './plugin';
 
 const loggerCtx = 'Quotations';
 
@@ -11,15 +12,15 @@ const HOURLY_DEADLINE_MS = 15 * 60_000;
 
 @Injectable()
 export class QuotationCrons {
-    constructor(private service: QuotationService, private processContext: ProcessContext) {}
+    constructor(private service: QuotationService, private pro: QuotationProService, private processContext: ProcessContext) {}
 
     /** Concurrency guard — duplicate same-tick invocations exit immediately
      *  (schedule explorers have been observed double-firing handlers, and
      *  overlapping runs could double-send chaser emails). */
     private runInFlight = false;
 
-    /** Hourly: expire overdue quotes (free tier — data correctness), then
-     *  send chasers/expiry reminders (premium only — they email customers). */
+    /** Hourly: expire overdue quotes, send the chaser and expiry reminders
+     *  (all free), then the premium follow-up sequences and webhook retries. */
     @Cron(CronExpression.EVERY_HOUR)
     async hourly() {
         if (this.processContext.isServer) return;
@@ -33,13 +34,16 @@ export class QuotationCrons {
         let step = 'expireOverdue';
         const run = (async () => {
             await this.service.expireOverdue();
-            if (QuotationsPlugin.hasPremiumAccess()) {
-                step = 'runChasers';
-                const r = await this.service.runChasers();
-                if (r.chasers || r.expiryReminders) {
-                    Logger.info(`sent ${r.chasers} chaser(s) + ${r.expiryReminders} expiry reminder(s)`, loggerCtx);
-                }
+            step = 'runChasers';
+            const r = await this.service.runChasers();
+            if (r.chasers || r.expiryReminders) {
+                Logger.info(`sent ${r.chasers} chaser(s) + ${r.expiryReminders} expiry reminder(s)`, loggerCtx);
             }
+            step = 'runFollowUps';
+            const f = await this.pro.runFollowUps();
+            if (f) Logger.info(`sent ${f} follow-up e-mail(s)`, loggerCtx);
+            step = 'webhooks';
+            await this.pro.hourlyWebhooks();
         })();
         let timer: NodeJS.Timeout | undefined;
         const deadline = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error(`hourly run exceeded ${HOURLY_DEADLINE_MS / 60_000} min in ${step}`)), HOURLY_DEADLINE_MS); });

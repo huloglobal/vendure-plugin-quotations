@@ -17,7 +17,7 @@ export function renderQuoteEmailText(body: string): string {
 }
 
 /** Simple, mail-client-safe HTML wrapper around the (already rendered) body. */
-export function renderQuoteEmailHtml(body: string, q: any, cfg: QuoteChannelConfig, url: string): string {
+export function renderQuoteEmailHtml(body: string, q: any, cfg: QuoteChannelConfig, url: string, buttonLabel?: string): string {
     const accent = cfg.accentColor || '#1d4ed8';
     const paragraphs = body
         .split(/\n{2,}/)
@@ -32,7 +32,7 @@ export function renderQuoteEmailHtml(body: string, q: any, cfg: QuoteChannelConf
   <div style="padding:26px 28px">
     ${paragraphs}
     <table role="presentation" cellpadding="0" cellspacing="0" style="margin:18px 0"><tr><td style="border-radius:8px;background:${esc(accent)}">
-      <a href="${esc(url)}" style="display:inline-block;padding:13px 26px;color:#ffffff;text-decoration:none;font-weight:bold">View & respond to quote ${esc(q.reference)} →</a>
+      <a href="${esc(url)}" style="display:inline-block;padding:13px 26px;color:#ffffff;text-decoration:none;font-weight:bold">${esc(buttonLabel || `View & respond to quote ${q.reference}`)} →</a>
     </td></tr></table>
     <p style="font-size:12px;color:#6b7280;margin:18px 0 0">Total: <strong>${esc(formatMoney(q.totalPence, q.currency))}</strong> inc. VAT · valid until ${esc(fmtDate(q.validUntil))}</p>
   </div>
@@ -47,8 +47,21 @@ export function renderQuoteEmailHtml(body: string, q: any, cfg: QuoteChannelConf
 }
 
 /** The public customer-facing quote page (view / accept / decline / print). */
-export function renderQuotePage(q: any, cfg: QuoteChannelConfig, opts: { message?: string; done?: boolean } = {}): string {
+export interface QuotePageExtras {
+    /** HULO Payments (or host) pay link for what is due now */
+    payUrl?: string;
+    /** what the pay button pays, e.g. "Pay the deposit of £500.00" */
+    payLabel?: string;
+    paid?: boolean;
+    /** "A deposit of £500.00 (25%) is due on acceptance; the balance of £1,500.00 follows." */
+    depositText?: string;
+    pdfUrl?: string;
+}
+
+export function renderQuotePage(q: any, cfg: QuoteChannelConfig, opts: { message?: string; done?: boolean; preview?: boolean; extra?: QuotePageExtras } = {}): string {
     const accent = cfg.accentColor || '#1d4ed8';
+    const extra = opts.extra || {};
+    const safeUrl = (u?: string) => (u && /^https?:\/\//i.test(u) ? u : '');
     const money = (p: number) => formatMoney(p, q.currency);
     const open = ['sent', 'viewed'].includes(q.status);
     const expired = q.status === 'expired' || (q.validUntil && new Date(q.validUntil) < new Date() && open);
@@ -105,6 +118,11 @@ export function renderQuotePage(q: any, cfg: QuoteChannelConfig, opts: { message
   .banner { margin:0 0 20px; padding:12px 16px; border-radius:10px; font-size:14px; }
   .banner.ok { background:#ecfdf5; border:1px solid #6ee7b7; color:#047857; }
   .banner.warn { background:#fffbeb; border:1px solid #fde68a; color:#92400e; }
+  .banner.info { background:#eff6ff; border:1px solid #bfdbfe; color:#1e40af; }
+  .paybox { margin:0 0 20px; padding:14px 18px; border-radius:10px; background:#f0fdf4; border:1px solid #86efac; display:flex; justify-content:space-between; align-items:center; gap:12px; flex-wrap:wrap; font-weight:600; }
+  .paybtn { background:#059669; color:#fff; text-decoration:none; padding:10px 20px; border-radius:8px; font-weight:700; }
+  .toolbar { gap:8px; }
+  .toolbar .tbtn { background:#fff; border:1px solid #d1d5db; border-radius:8px; padding:8px 16px; font-size:13px; color:inherit; text-decoration:none; }
   .respond { margin:26px 0 0; padding:20px; background:#f8fafc; border:1px solid #e5e7eb; border-radius:12px; }
   .respond h3 { margin:0 0 10px; font-size:16px; }
   .respond input[type=text], .respond textarea { width:100%; box-sizing:border-box; padding:11px 12px; font-size:15px; border:1px solid #d1d5db; border-radius:8px; margin:0 0 10px; font-family:inherit; }
@@ -116,16 +134,19 @@ export function renderQuotePage(q: any, cfg: QuoteChannelConfig, opts: { message
   .toolbar button { background:#fff; border:1px solid #d1d5db; border-radius:8px; padding:8px 16px; cursor:pointer; font-size:13px; }
   @media print {
     body { background:#fff; }
-    .toolbar, .respond, .banner { display:none !important; }
+    .toolbar, .respond, .banner, .paybox { display:none !important; }
     .card { border:0; box-shadow:none; }
   }
 </style>
 </head>
 <body>
 <div class="page">
-  <div class="toolbar"><button onclick="window.print()">Print / save as PDF</button></div>
+  <div class="toolbar">${extra.pdfUrl && !opts.preview ? `<a class="tbtn" href="${esc(extra.pdfUrl)}">Download PDF</a>` : ''}<button onclick="window.print()">Print</button></div>
+  ${opts.preview ? `<div class="banner info">Staff preview: this is the page the customer sees. Opening it here does not count as the customer opening it, and the accept form is switched off.</div>` : ''}
   ${opts.message ? `<div class="banner ${opts.done ? 'ok' : 'warn'}">${esc(opts.message)}</div>` : ''}
   ${statusBanner}
+  ${extra.paid ? `<div class="banner ok">Paid in full — thank you.</div>`
+        : safeUrl(extra.payUrl) && (q.status === 'accepted' || q.status === 'converted') ? `<div class="paybox"><div>${esc(extra.payLabel || 'Pay securely online')}</div><a class="paybtn" href="${esc(safeUrl(extra.payUrl))}" rel="noopener">${esc(extra.payLabel ? 'Pay now' : 'Pay now')} →</a></div>` : ''}
   <div class="card">
     <div class="head">
       ${cfg.logoUrl ? `<img src="${esc(cfg.logoUrl)}" alt="${esc(cfg.businessName)}">` : `<span class="biz">${esc(cfg.businessName || 'Quotation')}</span>`}
@@ -149,9 +170,11 @@ export function renderQuotePage(q: any, cfg: QuoteChannelConfig, opts: { message
         <div><span>VAT (${esc(Number(q.vatRate).toFixed(1).replace(/\.0$/, ''))}%)</span><span>${esc(money(q.vatPence))}</span></div>
         <div class="grand"><span>Total</span><span>${esc(money(q.totalPence))}</span></div>
       </div>
+      ${extra.depositText ? `<div class="notes"><strong>${esc(extra.depositText)}</strong></div>` : ''}
       ${q.notes ? `<div class="notes"><h3>Notes</h3><div>${esc(q.notes).replace(/\n/g, '<br>')}</div></div>` : ''}
       ${q.terms ? `<div class="terms"><h3>Terms</h3><div>${esc(q.terms).replace(/\n/g, '<br>')}</div></div>` : ''}
-      ${open && !expired ? `
+      ${open && !expired && opts.preview ? `<div class="respond"><h3>Ready to go ahead?</h3><p class="sig-note">The customer types their name here and clicks Accept or Decline. Switched off in the staff preview.</p></div>` : ''}
+      ${open && !expired && !opts.preview ? `
       <div class="respond">
         <h3>Ready to go ahead?</h3>
         <form method="post" action="">
