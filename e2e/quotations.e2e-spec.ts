@@ -1,9 +1,33 @@
-import { Logger, mergeConfig, RequestContextService, TransactionalConnection, User } from '@vendure/core';
+import * as http from 'http';
+import {
+    EventBus, LanguageCode, Logger, mergeConfig, OrderService, PaymentMethodHandler, PaymentService, RequestContextService, TransactionalConnection, User,
+} from '@vendure/core';
 import gql from 'graphql-tag';
 import { createTestEnvironment, registerInitializer, MysqlInitializer, testConfig } from '@vendure/testing';
 import { initialData } from '../../../e2e-shared/initial-data';
 import { QuotationsPlugin } from '../src/plugin';
 import { QuotationService } from '../src/quotation.service';
+import { QuotationProService } from '../src/pro.service';
+import { QuotationPaymentService } from '../src/payment.service';
+import { QuotationEvent } from '../src/events';
+
+/** Settles at once: stands in for a real provider in the deposit / balance tests. */
+const testPayHandler = new PaymentMethodHandler({
+    code: 'qt-test-pay',
+    description: [{ languageCode: LanguageCode.en, value: 'Quotations e2e payment' }],
+    args: {},
+    createPayment: (_ctx, _order, amount, _args, metadata) => ({ amount, state: 'Settled' as const, transactionId: `tx-${Date.now()}-${Math.random()}`, metadata }),
+    settlePayment: () => ({ success: true }),
+});
+
+/** The pay links handed out, as the host's own payLinks provider would. */
+const payLinks: any[] = [];
+const fakePayLinks = {
+    async create(_ctx: any, input: any) {
+        payLinks.push(input);
+        return { url: `https://pay.example.test/${input.reference}`, ref: `ref-${input.reference}`, provider: 'e2e' };
+    },
+};
 
 /**
  * Quotations targets MySQL/MariaDB and PostgreSQL through the SDK's SQL
@@ -41,9 +65,16 @@ run('@huloglobal/vendure-plugin-quotations (MariaDB)', () => {
             publicBaseUrl: BASE, disableCron: true,
             // Never reaches a server: the transport is replaced by a recorder below.
             smtp: { host: 'smtp.invalid', port: 587, user: 'e2e', pass: 'e2e', from: 'quotes@example.test' },
+            payLinks: fakePayLinks,
+            // The webhook receiver in this suite listens on 127.0.0.1.
+            allowPrivateWebhooks: true,
         })],
+        paymentOptions: { paymentMethodHandlers: [testPayHandler] },
     });
-    const { server, adminClient } = createTestEnvironment(config);
+    const { server, adminClient, shopClient } = createTestEnvironment(config);
+    const setPremium = (on: boolean) => { premiumSpy?.mockRestore(); premiumSpy = jest.spyOn(QuotationsPlugin, 'hasPremiumAccess').mockReturnValue(on); };
+    let premiumSpy: jest.SpyInstance | null = null;
+    afterEach(() => { premiumSpy?.mockRestore(); premiumSpy = null; });
     const mails: any[] = [];
     beforeAll(async () => {
         await server.init({ initialData, productsCsvPath: '', customerCount: 0 } as any);
@@ -387,13 +418,383 @@ run('@huloglobal/vendure-plugin-quotations (MariaDB)', () => {
         expect(cacheControl(declined)).toBe('private, no-store');
         await adminClient.asSuperAdmin();
         const auth = { authorization: `Bearer ${adminClient.getAuthToken()}` };
-        for (const p of ['digest/preview', `quotes/${q.id}/preview`]) {
+        setPremium(true); // the weekly report preview is premium
+        for (const p of ['digest/preview', `quotes/${q.id}/preview`, `quotes/${q.id}/page`, `quotes/${q.id}/pdf`]) {
             const anon = await fetch(`${BASE}/quotations/${p}`);
             expect([401, 403]).toContain(anon.status);
             expect(cacheControl(anon)).toBe('private, no-store');
             const admin = await fetch(`${BASE}/quotations/${p}`, { headers: auth });
             expect(admin.status).toBe(200);
             expect(cacheControl(admin)).toBe('private, no-store');
+        }
+    });
+
+    // ── 0.9.0 parity wave ──────────────────────────────────────────────
+    const db = () => server.app.get(TransactionalConnection).rawConnection;
+    const pro = () => server.app.get(QuotationProService);
+    const pay = () => server.app.get(QuotationPaymentService);
+    const authHeaders = async () => { await adminClient.asSuperAdmin(); return { authorization: `Bearer ${adminClient.getAuthToken()}` }; };
+    async function draft(over: any = {}) {
+        return svc().createQuote(1, {
+            customerName: 'Parity Buyer', customerEmail: 'parity@example.org', validityDays: 10,
+            lines: [{ description: 'Service', quantity: 1, unitPricePence: 10_000 }], ...over,
+        } as any, 'e2e');
+    }
+
+    it('TIER: sending and test-sending are free (no licence, no evaluation)', async () => {
+        setPremium(false);
+        const auth = await authHeaders();
+        const q = await draft();
+        const sent = await fetch(`${BASE}/quotations/quotes/${q.id}/send`, { method: 'POST', headers: auth });
+        expect(sent.status).toBe(200);
+        const test = await fetch(`${BASE}/quotations/quotes/${q.id}/test-send`, { method: 'POST', headers: { ...auth, 'content-type': 'application/json' }, body: JSON.stringify({ to: 'staff@example.org' }) });
+        expect(test.status).toBe(200);
+        // Admin conversion stays premium; the checklist and weekly report are premium too.
+        expect((await fetch(`${BASE}/quotations/quotes/${q.id}/convert`, { method: 'POST', headers: auth })).status).toBe(402);
+        expect(await (await fetch(`${BASE}/quotations/setup`, { headers: auth })).json()).toEqual({ items: [], complete: true, locked: true });
+        expect((await fetch(`${BASE}/quotations/digest/send-test`, { method: 'POST', headers: auth })).status).toBe(402);
+    });
+
+    it('validity is counted from the first send; mark-as-sent opens a draft without e-mailing', async () => {
+        const q = await draft({ validityDays: 7 });
+        await db().query('UPDATE quotation SET validUntil = DATE_SUB(NOW(), INTERVAL 1 DAY), createdAt = DATE_SUB(NOW(), INTERVAL 30 DAY) WHERE id = ?', [q.id]);
+        const before = mails.length;
+        expect(await svc().markSent(q.id, 'e2e')).toEqual({ ok: true });
+        expect(mails.length).toBe(before);
+        const after = await svc().getQuote(q.id);
+        expect(after.status).toBe('sent');
+        const days = (new Date(after.validUntil).getTime() - Date.now()) / 86_400_000;
+        expect(days).toBeGreaterThan(6.9);
+        expect(days).toBeLessThan(7.1);
+        expect(after.events[0].detail).toMatch(/Marked as sent/);
+        expect((await svc().markSent(q.id, 'e2e')).reason).toMatch(/already marked as sent/);
+        // A resend keeps the date; a passed date must be extended first.
+        await db().query('UPDATE quotation SET validUntil = DATE_SUB(NOW(), INTERVAL 1 HOUR) WHERE id = ?', [q.id]);
+        expect((await svc().sendQuote(q.id, 'e2e')).reason).toMatch(/Extend it first/);
+    });
+
+    it('staff preview does not count as an opening; the PDF works from the customer link', async () => {
+        const auth = await authHeaders();
+        const q = await draft();
+        await svc().sendQuote(q.id, 'e2e');
+        const page = await fetch(`${BASE}/quotations/quotes/${q.id}/page`, { headers: auth });
+        const html = await page.text();
+        expect(html).toContain('Staff preview');
+        expect(html).not.toContain('name="v"');
+        expect((await svc().getQuote(q.id)).status).toBe('sent');
+        const pdf = await fetch(`${BASE}/quotations/quote/${q.token}/pdf`);
+        expect(pdf.status).toBe(200);
+        expect(pdf.headers.get('content-type')).toContain('application/pdf');
+        expect(pdf.headers.get('cache-control')).toBe('private, no-store');
+        expect(Buffer.from(await pdf.arrayBuffer()).subarray(0, 8).toString()).toBe('%PDF-1.4');
+        expect((await svc().getQuote(q.id)).status).toBe('sent');
+        // Drafts have no public PDF.
+        const d = await draft();
+        expect((await fetch(`${BASE}/quotations/quote/${d.token}/pdf`)).status).toBe(404);
+    });
+
+    it('quotes move on the EventBus (sent, viewed, accepted, expired)', async () => {
+        const seen: QuotationEvent[] = [];
+        const sub = server.app.get(EventBus).ofType(QuotationEvent).subscribe(e => seen.push(e));
+        try {
+            const q = await draft();
+            await svc().sendQuote(q.id, 'e2e');
+            const v = versionOf(await (await fetch(`${BASE}/quotations/quote/${q.token}`)).text());
+            await postForm(q.token, { action: 'accept', name: 'Parity Buyer', v });
+            const e = await draft();
+            await svc().sendQuote(e.id, 'e2e');
+            await db().query('UPDATE quotation SET validUntil = DATE_SUB(NOW(), INTERVAL 1 MINUTE) WHERE id = ?', [e.id]);
+            expect(await svc().expireOverdue()).toBeGreaterThanOrEqual(1);
+            for (let i = 0; i < 40 && !seen.some(x => x.type === 'expired' && x.quote.id === e.id); i++) await sleep(50);
+            const types = seen.filter(x => x.quote.id === q.id).map(x => x.type);
+            expect(types).toEqual(expect.arrayContaining(['created', 'sent', 'viewed', 'accepted']));
+            const acc = seen.find(x => x.quote.id === q.id && x.type === 'accepted')!;
+            expect(acc.quote.status).toBe('accepted');
+            expect(acc.detail).toContain('Parity Buyer');
+            expect(seen.some(x => x.type === 'expired' && x.quote.id === e.id)).toBe(true);
+            expect((await svc().getQuote(e.id)).events.some((x: any) => x.type === 'expired' && x.detail === 'Validity ended')).toBe(true);
+        } finally { sub.unsubscribe(); }
+    });
+
+    it('per-e-mail request throttle is kept in the database (survives a restart of the in-memory limiter)', async () => {
+        const email = 'flood@example.org';
+        for (let i = 0; i < 10; i++) {
+            (svc() as any).requestHits.clear();
+            expect((await svc().createRequest(1, { name: 'F', email, message: `m${i}` } as any, `198.51.100.${i}`)).ok).toBe(true);
+        }
+        (svc() as any).requestHits.clear();
+        const r = await svc().createRequest(1, { name: 'F', email: email.toUpperCase(), message: 'again' } as any, '198.51.100.99');
+        expect(r).toEqual({ ok: false, reason: 'Too many requests — please try again later' });
+    });
+
+    it('B5 + 12-month report: money per currency, never summed across currencies', async () => {
+        for (const [cur, p] of [['USD', 1000], ['EUR', 2000]] as const) {
+            const q = await draft({ currency: cur, lines: [{ description: 'x', quantity: 1, unitPricePence: p }], vatRate: 0 });
+            await svc().sendQuote(q.id, 'e2e');
+            const v = versionOf(await (await fetch(`${BASE}/quotations/quote/${q.token}`)).text());
+            await postForm(q.token, { action: 'accept', name: 'B5', v });
+        }
+        const st = await svc().stats(null);
+        expect(st.last30.valueWonByCurrency.EUR).toBeGreaterThanOrEqual(2000);
+        expect(st.last30.valueWonByCurrency.USD).toBeGreaterThanOrEqual(1000);
+        expect(st.last30.valueWonPence).toBeUndefined();
+        const rep = await svc().monthlyReport(null);
+        expect(rep.months).toHaveLength(12);
+        const cur = rep.months[11];
+        expect(cur.month).toBe(new Date().toISOString().slice(0, 7));
+        expect(cur.created).toBeGreaterThan(0);
+        expect(cur.wonByCurrency.EUR).toBeGreaterThanOrEqual(2000);
+        expect(rep.currencies).toEqual(expect.arrayContaining(['EUR', 'USD']));
+    });
+
+    it('"My quotes" lists only the signed-in customer\'s own quotes (never by e-mail), without drafts', async () => {
+        await adminClient.asSuperAdmin();
+        const { createCustomer } = await adminClient.query(gql`mutation {
+            createCustomer(input: { firstName: "My", lastName: "Quotes", emailAddress: "myquotes@example.org" }, password: "test-pass-123") {
+                ... on Customer { id } ... on ErrorResult { message } } }`);
+        const customerId = dbId(createCustomer.id);
+        const mine = await draft({ customerId, customerEmail: 'myquotes@example.org' });
+        await svc().sendQuote(mine.id, 'e2e');
+        await draft({ customerId }); // a draft: never shown
+        await draft({ customerEmail: 'myquotes@example.org' }); // same e-mail, not linked: never shown
+        expect((await fetch(`${BASE}/quotations/my`)).status).toBe(401);
+        await shopClient.asUserWithCredentials('myquotes@example.org', 'test-pass-123');
+        const res = await fetch(`${BASE}/quotations/my`, { headers: { authorization: `Bearer ${shopClient.getAuthToken()}` } });
+        expect(res.status).toBe(200);
+        expect(res.headers.get('cache-control')).toBe('private, no-store');
+        const { items } = await res.json() as any;
+        expect(items.map((i: any) => i.reference)).toEqual([mine.reference]);
+        expect(items[0]).toMatchObject({ status: 'sent', canRespond: true, url: svc().quoteUrl(mine.token), pdfUrl: `${svc().quoteUrl(mine.token)}/pdf` });
+        // A request posted while signed in is linked to the account.
+        const posted = await fetch(`${BASE}/quotations/request`, {
+            method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${shopClient.getAuthToken()}` },
+            body: JSON.stringify({ name: 'My Quotes', email: 'myquotes@example.org', message: 'Signed-in request' }),
+        });
+        const ref = ((await posted.json()) as any).reference;
+        const again = await (await fetch(`${BASE}/quotations/my`, { headers: { authorization: `Bearer ${shopClient.getAuthToken()}` } })).json() as any;
+        expect(again.items.find((i: any) => i.reference === ref)).toMatchObject({ statusLabel: 'Awaiting price', url: null, totalPence: null });
+    });
+
+    it('PREMIUM templates: save a quote as a template and start a new quote from it', async () => {
+        setPremium(false);
+        const q = await draft({ notes: 'Template notes', internalNotes: 'never copied', discountType: 'percent', discountValue: 5 });
+        await expect(pro().saveTemplateFromQuote(q.id, 'Standard bundle', 'e2e')).rejects.toThrow(/licence/);
+        setPremium(true);
+        const t = await pro().saveTemplateFromQuote(q.id, 'Standard bundle', 'e2e');
+        expect((await pro().listTemplates()).find(x => x.id === t.id)?.name).toBe('Standard bundle');
+        const n = await pro().quoteFromTemplate(t.id, 1, 'e2e', { name: 'Rep', email: 'rep@example.org' });
+        expect(n.id).not.toBe(q.id);
+        expect(n.customerEmail).toBe('');
+        expect(n.notes).toBe('Template notes');
+        expect(n.internalNotes).toBe('');
+        expect(n.totalPence).toBe(q.totalPence);
+        expect(n.preparedByEmail).toBe('rep@example.org');
+        await pro().deleteTemplate(t.id);
+    });
+
+    it('PREMIUM discount approval holds send and mark-as-sent (not test sends) until this exact version is approved', async () => {
+        setPremium(true);
+        await pro().saveSettings({ approvalMaxPct: 10, approvers: ['boss@example.org'] });
+        try {
+            const q = await draft({ discountType: 'percent', discountValue: 20, preparedByEmail: 'rep@example.org' });
+            expect((await svc().sendQuote(q.id, 'rep@example.org')).reason).toMatch(/needs discount approval/);
+            expect((await svc().markSent(q.id, 'rep@example.org')).reason).toMatch(/needs discount approval/);
+            expect((await svc().testSend(q.id, 'rep@example.org')).ok).toBe(true);
+            await pro().requestApproval(q.id, 'rep@example.org');
+            expect((await svc().sendQuote(q.id, 'rep@example.org')).reason).toMatch(/waiting for discount approval/);
+            await expect(pro().decideApproval(q.id, true, '', { email: 'rep@example.org', isSuperAdmin: true })).rejects.toThrow(/not an approver/);
+            await pro().decideApproval(q.id, true, 'OK this once', { email: 'boss@example.org', isSuperAdmin: false });
+            await expect(pro().decideApproval(q.id, true, '', { email: 'boss@example.org', isSuperAdmin: false })).rejects.toThrow(/no pending/);
+            // An edit after approval makes the snapshot stale: approval needed again.
+            const cur = await svc().getQuote(q.id);
+            await svc().updateQuote(q.id, { ...cur, lines: [{ description: 'Service', quantity: 2, unitPricePence: 10_000 }] } as any, 'rep@example.org');
+            for (let i = 0; i < 20 && (await pro().approvalRow(q.id))?.state !== 'stale'; i++) await sleep(50);
+            expect((await pro().approvalRow(q.id)).state).toBe('stale');
+            expect((await svc().sendQuote(q.id, 'rep@example.org')).reason).toMatch(/changed after approval/);
+            await pro().requestApproval(q.id, 'rep@example.org');
+            await pro().decideApproval(q.id, true, '', { email: 'boss@example.org', isSuperAdmin: false });
+            expect((await svc().sendQuote(q.id, 'rep@example.org')).ok).toBe(true);
+            // Without premium the gate is off, so no quote is ever stuck.
+            const other = await draft({ discountType: 'percent', discountValue: 50 });
+            setPremium(false);
+            expect((await svc().sendQuote(other.id, 'e2e')).ok).toBe(true);
+        } finally {
+            setPremium(true);
+            await pro().saveSettings({ approvalMaxPct: 0, approvers: [] });
+        }
+    });
+
+    it('PREMIUM follow-up sequences: one step at a time, claimed once, only while open', async () => {
+        setPremium(true);
+        await pro().saveSettings({ followups: [{ enabled: true, days: 2, subject: 'Still keen on {{reference}}?', body: 'Hi {{customerName}}, {{quoteUrl}}' }] });
+        await db().query(`UPDATE hulo_plugin_prefs SET prefValue = ? WHERE pluginId = 'vendure-plugin-quotations' AND prefKey = 'pro.settings'`,
+            [JSON.stringify({ ...(await pro().settings()), followupsSince: '2020-01-01T00:00:00.000Z' })]);
+        (pro() as any).cached = null;
+        const q = await draft({ customerEmail: 'follow@example.org' });
+        await svc().sendQuote(q.id, 'e2e');
+        await db().query('UPDATE quotation SET sentAt = DATE_SUB(NOW(), INTERVAL 3 DAY) WHERE id = ?', [q.id]);
+        const before = mails.filter(m => m.to === 'follow@example.org').length;
+        expect(await pro().runFollowUps()).toBeGreaterThanOrEqual(1);
+        expect(await pro().runFollowUps()).toBe(0);
+        const got = mails.filter(m => m.to === 'follow@example.org');
+        expect(got.length).toBe(before + 1);
+        expect(got[got.length - 1].subject).toBe(`Still keen on ${q.reference}?`);
+        expect(await pro().followUpsSent(q.id)).toEqual([1]);
+        await pro().saveSettings({ followups: [] });
+    });
+
+    it('PREMIUM webhooks: signed JSON deliveries for trail events, retried with back-off, with a delivery log', async () => {
+        setPremium(true);
+        const received: any[] = [];
+        let fail = true;
+        const receiver = http.createServer((req, res) => {
+            let body = ''; req.on('data', c => { body += c; });
+            req.on('end', () => { received.push({ headers: req.headers, body }); res.writeHead(fail ? 503 : 200); res.end(); });
+        });
+        await new Promise<void>(r => receiver.listen(0, '127.0.0.1', () => r()));
+        const url = `http://127.0.0.1:${(receiver.address() as any).port}/hook`;
+        try {
+            const saved = await pro().saveSettings({ webhooks: [{ url, format: 'json', events: ['quote_sent', 'quote_accepted'], enabled: true }] });
+            expect(saved.errors).toEqual([]);
+            const hookId = saved.settings.webhooks[0].id;
+            const q = await draft();
+            await svc().sendQuote(q.id, 'e2e');
+            await pro().sweepWebhooks();
+            await pro().dispatchWebhooks();
+            expect(received.length).toBeGreaterThanOrEqual(1);
+            const first = received.find(r => JSON.parse(r.body).quote?.id === q.id)!;
+            const secret = await pro().webhookSecret();
+            const crypto = require('crypto');
+            expect(first.headers['x-hulo-signature']).toBe('sha256=' + crypto.createHmac('sha256', secret).update(`${first.headers['x-hulo-timestamp']}.${first.body}`).digest('hex'));
+            expect(JSON.parse(first.body)).toMatchObject({ event: 'quote_sent', quote: { reference: q.reference } });
+            let log = (await pro().webhookLog()).find((r: any) => r.quoteId === q.id)!;
+            expect(log).toMatchObject({ state: 'pending', attempts: 1, code: 503 });
+            // Sweeping again queues nothing twice.
+            await pro().sweepWebhooks();
+            expect((await pro().webhookLog()).filter((r: any) => r.quoteId === q.id)).toHaveLength(1);
+            fail = false;
+            await db().query('UPDATE quotation_webhook_log SET nextAt = NOW() WHERE id = ?', [log.id]);
+            await pro().dispatchWebhooks();
+            log = (await pro().webhookLog()).find((r: any) => r.id === log.id)!;
+            expect(log).toMatchObject({ state: 'sent', attempts: 2, code: 200 });
+            const test = await pro().testWebhook(hookId);
+            expect(test).toMatchObject({ state: 'sent', event: 'quote_sent' });
+            // A private address is refused when private webhooks are not allowed.
+            (svc() as any).options.allowPrivateWebhooks = false;
+            const refused = await pro().saveSettings({ webhooks: [{ url, events: ['quote_sent'] }] });
+            expect(refused.errors[0]).toMatch(/private network|standard port/);
+        } finally {
+            (svc() as any).options.allowPrivateWebhooks = true;
+            await pro().saveSettings({ webhooks: [] });
+            receiver.close();
+        }
+    });
+
+    it('PREMIUM sales reports by staff and source, and the CSV (formula-safe)', async () => {
+        const auth = await authHeaders();
+        setPremium(false);
+        expect((await fetch(`${BASE}/quotations/reports/sales`, { headers: auth })).status).toBe(402);
+        setPremium(true);
+        const q = await draft({ customerName: '=cmd|calc', preparedByName: 'Rep One', preparedByEmail: 'Rep1@Example.org' });
+        await svc().sendQuote(q.id, 'e2e');
+        const rep = await (await fetch(`${BASE}/quotations/reports/sales`, { headers: auth })).json() as any;
+        const row = rep.byStaff.find((r: any) => r.email === 'rep1@example.org');
+        expect(row).toMatchObject({ name: 'Rep One', sent: 1, won: 0, winRatePct: 0 });
+        expect(rep.bySource.find((r: any) => r.source === 'manual').created).toBeGreaterThan(0);
+        const csv = await (await fetch(`${BASE}/quotations/reports/sales-csv`, { headers: auth })).text();
+        expect(csv.split('\r\n')[0]).toContain('Reference,Status,Created (UTC)');
+        expect(csv).toContain(`${q.reference},sent,`);
+        expect(csv).toContain(`'=cmd|calc`);
+    });
+
+    async function payMethod() {
+        await adminClient.asSuperAdmin();
+        const { paymentMethods } = await adminClient.query(gql`{ paymentMethods { items { code } } }`);
+        if (paymentMethods.items.some((m: any) => m.code === 'qt-test-pay')) return;
+        await adminClient.query(gql`mutation { createPaymentMethod(input: { code: "qt-test-pay", enabled: true,
+            handler: { code: "qt-test-pay", arguments: [] }, translations: [{ languageCode: en, name: "Test pay" }] }) { id } }`);
+        await adminClient.query(gql`mutation {
+            createShippingMethod(input: {
+                code: "qt-free-global", fulfillmentHandler: "manual-fulfillment",
+                checker: { code: "default-shipping-eligibility-checker", arguments: [{ name: "orderMinimum", value: "0" }] },
+                calculator: { code: "default-shipping-calculator", arguments: [
+                    { name: "rate", value: "0" }, { name: "includesTax", value: "auto" }, { name: "taxRate", value: "0" }] },
+                translations: [{ languageCode: en, name: "Free delivery", description: "" }] }) { id } }`);
+    }
+
+    it('FREE pay link on acceptance: converts, moves the order to payment, e-mails the link; paid when the order is', async () => {
+        setPremium(false);
+        await catalogue();
+        await payMethod();
+        const cfg = (await svc().getAllConfigs()).find(c => c.channelId === 1)!;
+        await svc().saveConfig({ ...cfg, payLinkOnAccept: true });
+        try {
+            const n = payLinks.length;
+            const q = await acceptedQuote(1, 'USD');
+            for (let i = 0; i < 60 && !(await svc().getQuote(q.id)).payUrl; i++) await sleep(100);
+            const after = await svc().getQuote(q.id);
+            expect(after.status).toBe('converted');
+            expect(after.payUrl).toBe(`https://pay.example.test/${q.reference}`);
+            expect(payLinks.length).toBe(n + 1);
+            expect(payLinks[n]).toMatchObject({ amount: undefined, currency: 'USD', reference: q.reference });
+            for (let i = 0; i < 40 && !mails.some(m => m.to === 'buyer@example.org' && /^Pay /.test(m.subject)); i++) await sleep(50);
+            expect(mails.some(m => m.to === 'buyer@example.org' && m.html.includes(after.payUrl))).toBe(true);
+            const ctx = await adminCtx();
+            const order: any = await server.app.get(OrderService).findOne(ctx, after.convertedOrderId);
+            expect(order.state).toBe('ArrangingPayment');
+            expect(order.totalWithTax).toBe(q.totalPence);
+            expect(order.customer?.emailAddress).toBe('buyer@example.org');
+            // The customer page offers the link; a second create returns the same link.
+            expect(await (await fetch(`${BASE}/quotations/quote/${q.token}`)).text()).toContain(after.payUrl);
+            expect((await pay().createPayLink(q.id, 'e2e')).url).toBe(after.payUrl);
+            expect(payLinks.length).toBe(n + 1);
+            // Paid: the order is paid in full.
+            const r: any = await server.app.get(TransactionalConnection).withTransaction(ctx, tx => server.app.get(OrderService).addPaymentToOrder(tx, order.id, { method: 'qt-test-pay', metadata: {} }));
+            expect(r.state).toBe('PaymentSettled');
+            for (let i = 0; i < 40 && !(await svc().getQuote(q.id)).paidAt; i++) await sleep(50);
+            const paid = await svc().getQuote(q.id);
+            expect(paid.paidAt).toBeTruthy();
+            expect(paid.events.some((e: any) => e.type === 'paid')).toBe(true);
+        } finally {
+            await svc().saveConfig({ ...cfg, payLinkOnAccept: false });
+        }
+    });
+
+    it('PREMIUM deposits: exact split, claim before create, deposit then balance, paid only when the balance settles', async () => {
+        setPremium(true);
+        await catalogue();
+        await payMethod();
+        await pro().saveSettings({ depositPct: 25 });
+        try {
+            const q = await acceptedQuote(1, 'USD'); // 16,800
+            const n = payLinks.length;
+            const [a, b] = await Promise.all([pay().createPayLink(q.id, 'e2e'), pay().createPayLink(q.id, 'e2e')]);
+            expect([a.ok, b.ok].filter(Boolean)).toHaveLength(1);
+            expect(payLinks.length).toBe(n + 1);
+            expect(payLinks[n]).toMatchObject({ amount: 4200, reference: `${q.reference}-D` });
+            const row = await pay().depositRow(q.id);
+            expect([row.depositPence, row.balancePence, row.depositPence + row.balancePence]).toEqual([4200, 12600, 16800]);
+            // The balance cannot be requested before the deposit is paid.
+            expect((await pay().createBalance(q.id, 'e2e')).reason).toMatch(/deposit has not been paid/);
+            const ctx = await adminCtx();
+            const conv = await svc().getQuote(q.id);
+            let order: any = await server.app.get(OrderService).findOne(ctx, conv.convertedOrderId);
+            await server.app.get(TransactionalConnection).withTransaction(ctx, tx => server.app.get(PaymentService).createPayment(tx, order, 4200, 'qt-test-pay', {}));
+            for (let i = 0; i < 40 && !(await pay().depositRow(q.id)).depositPaidAt; i++) await sleep(50);
+            expect((await pay().depositRow(q.id)).depositPaidAt).toBeTruthy();
+            expect((await svc().getQuote(q.id)).paidAt).toBeNull();
+            const bal = await pay().createBalance(q.id, 'e2e', { email: true });
+            expect(bal.ok).toBe(true);
+            expect(payLinks[payLinks.length - 1]).toMatchObject({ amount: 12600, reference: `${q.reference}-B` });
+            order = await server.app.get(OrderService).findOne(ctx, conv.convertedOrderId);
+            const r: any = await server.app.get(TransactionalConnection).withTransaction(ctx, tx => server.app.get(OrderService).addPaymentToOrder(tx, order.id, { method: 'qt-test-pay', metadata: {} }));
+            expect(r.state).toBe('PaymentSettled');
+            for (let i = 0; i < 40 && !(await svc().getQuote(q.id)).paidAt; i++) await sleep(50);
+            const paid = await svc().getQuote(q.id);
+            expect(paid.paidAt).toBeTruthy();
+            expect(paid.events.find((e: any) => e.type === 'paid').detail).toBe('Paid in full: deposit $42.00 + balance $126.00 = $168.00');
+        } finally {
+            await pro().saveSettings({ depositPct: 0 });
         }
     });
 });

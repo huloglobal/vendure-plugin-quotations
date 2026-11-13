@@ -5,6 +5,10 @@ import { performSelfUpdate, selfUpdateEnv, evalInstanceId, describeLicence, lice
 
 import { noStore } from './no-store';
 import { QuotationService, PREMIUM_FEATURES } from './quotation.service';
+import { PremiumRequired, QuotationProService } from './pro.service';
+import { QuotationPaymentService } from './payment.service';
+import { WEBHOOK_EVENTS } from './pro-settings';
+import { canDecide } from './approvals';
 import { QuotationsPlugin } from './plugin';
 import { renderQuotePage } from './templates';
 
@@ -18,19 +22,41 @@ function denyUnlessAdmin(ctx: RequestContext, res: Response, write: boolean): bo
 }
 
 /** Premium = licensed OR inside the 14-day evaluation. */
-function denyUnlessPremium(res: Response): boolean {
+function denyUnlessPremium(res: Response, feature = 'This feature'): boolean {
     if (QuotationsPlugin.hasPremiumAccess()) return false;
     res.status(402).json({
         error: 'licence-required',
-        message: 'Sending, chasers and order conversion need a licence (or the 14-day evaluation). Drafting and previewing stay free.',
+        message: `${feature} needs a licence (or the 14-day evaluation). Quoting, sending, reminders and pay links stay free.`,
         buyUrl: BUY_URL,
     });
     return true;
 }
 
+/** Map a thrown error to a response: a premium refusal is a 402, everything else a 400. */
+function fail(res: Response, e: any) {
+    if (e instanceof PremiumRequired) {
+        return res.status(402).json({ error: 'licence-required', message: e.message, buyUrl: BUY_URL });
+    }
+    return res.status(400).json({ error: e?.message || 'failed', message: e?.message || 'failed' });
+}
+
+/** Public PDF downloads: per client, sliding minute. */
+const PDF_PER_MINUTE = 20;
+
 @Controller('quotations')
 export class QuotationController {
-    constructor(private service: QuotationService) {}
+    constructor(private service: QuotationService, private pro: QuotationProService, private payments: QuotationPaymentService) {}
+
+    private pdfHits = new Map<string, number[]>();
+    private pdfAllowed(key: string): boolean {
+        const now = Date.now();
+        const hits = (this.pdfHits.get(key) || []).filter(t => now - t < 60_000);
+        if (hits.length >= PDF_PER_MINUTE) { this.pdfHits.set(key, hits); return false; }
+        hits.push(now);
+        this.pdfHits.set(key, hits);
+        if (this.pdfHits.size > 5000) for (const [k, v] of this.pdfHits) if (!v.length || now - v[v.length - 1] > 60_000) this.pdfHits.delete(k);
+        return true;
+    }
 
     // ── Public: the customer quote page ────────────────────────────────
     @Get('quote/:token')
@@ -39,7 +65,35 @@ export class QuotationController {
         const q = await this.service.markViewed(String(token || ''));
         if (!q || q.status === 'draft' || q.status === 'requested') return res.status(404).type('html').send(this.notFoundHtml());
         const cfg = await this.service.getConfig(q.channelId);
-        return res.type('html').send(renderQuotePage(q, cfg));
+        return res.type('html').send(renderQuotePage(q, cfg, { extra: await this.service.pageExtras(q) }));
+    }
+
+    /** The quote as a PDF, from the customer link. Does not count as opening the quote. */
+    @Get('quote/:token/pdf')
+    async publicPdf(@Req() req: Request, @Param('token') token: string, @Res() res: Response) {
+        noStore(res);
+        if (!this.pdfAllowed(req.ip || 'unknown')) return res.status(429).type('text').send('Too many downloads — try again in a minute.');
+        const q = await this.service.getQuoteByToken(String(token || ''));
+        if (!q || q.status === 'draft' || q.status === 'requested') return res.status(404).type('html').send(this.notFoundHtml());
+        const out = await this.service.quotePdf(Number(q.id));
+        if (!out) return res.status(404).type('html').send(this.notFoundHtml());
+        res.setHeader('Content-Disposition', `inline; filename="${out.filename}"`);
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        return res.type('application/pdf').send(out.pdf);
+    }
+
+    // ── Storefront: "My quotes" for the signed-in customer ──────────────
+    /**
+     * The signed-in customer's quotes on this channel (shop session cookie or
+     * bearer token, channel from the `vendure-token` header). Each row has the
+     * quote link, the PDF link and, when one is due, the pay link.
+     */
+    @Get('my')
+    async myQuotes(@Ctx() ctx: RequestContext, @Res() res: Response) {
+        noStore(res);
+        const customerId = await this.service.customerIdForUser(ctx.activeUserId as any);
+        if (!customerId) return res.status(401).json({ error: 'not-signed-in', message: 'Sign in to see your quotes.' });
+        return res.json({ items: await this.service.quotesForCustomer(customerId, Number(ctx.channelId) || null) });
     }
 
     @Post('quote/:token')
@@ -52,9 +106,12 @@ export class QuotationController {
         const cfg = await this.service.getConfig(q.channelId);
         return res.type('html').send(renderQuotePage(q, cfg, {
             message: result.ok
-                ? (action === 'accept' ? 'Thank you — your acceptance has been recorded.' : 'Thanks for letting us know.')
+                ? (action === 'accept'
+                    ? (cfg.payLinkOnAccept && this.payments.available() ? 'Thank you — your acceptance has been recorded. Your payment link is on its way by e-mail.' : 'Thank you — your acceptance has been recorded.')
+                    : 'Thanks for letting us know.')
                 : result.reason,
             done: result.ok,
+            extra: await this.service.pageExtras(q),
         }));
     }
 
@@ -62,13 +119,15 @@ export class QuotationController {
     /** Storefronts POST here (JSON). Channel from the `vendure-token` header
      *  or `channelToken` in the body; falls back to the default channel. */
     @Post('request')
-    async publicRequest(@Req() req: Request, @Body() body: any, @Res() res: Response) {
+    async publicRequest(@Ctx() ctx: RequestContext, @Req() req: Request, @Body() body: any, @Res() res: Response) {
         const token = String(req.headers['vendure-token'] || body?.channelToken || '');
         const channelId = await this.service.channelIdForToken(token);
         // req.ip is already the client address (the host trusts its proxy); a header any client can set is not.
         const clientKey = req.ip || String(body?.email || '');
         try {
-            const result = await this.service.createRequest(channelId, body || {}, clientKey);
+            // A signed-in storefront customer's request is linked to their account ("My quotes").
+            const customerId = await this.service.customerIdForUser(ctx?.activeUserId as any).catch(() => null);
+            const result = await this.service.createRequest(channelId, body || {}, clientKey, customerId);
             if (!result.ok) return res.status(result.reason?.startsWith('Too many') ? 429 : 400).json({ ok: false, message: result.reason });
             return res.status(200).json({ ok: true, reference: result.reference, message: result.reference ? `Thanks — your request ${result.reference} is with our team.` : 'Thanks — your request is with our team.' });
         } catch (e: any) {
@@ -113,9 +172,11 @@ export class QuotationController {
     }
 
     // ── Admin: set-up checklist, weekly report, dashboard widget ───────
+    /** The set-up checklist is premium: without premium it reports nothing to do (and the card stays hidden). */
     @Get('setup')
     async setup(@Ctx() ctx: RequestContext, @Res() res: Response) {
         if (denyUnlessAdmin(ctx, res, false)) return;
+        if (!QuotationsPlugin.hasPremiumAccess()) return res.json({ items: [], complete: true, locked: true });
         return res.json(await this.service.setupChecklist());
     }
 
@@ -123,6 +184,7 @@ export class QuotationController {
     @Post('setup/dismiss')
     async setupDismiss(@Ctx() ctx: RequestContext, @Res() res: Response, @Body() body: any) {
         if (denyUnlessAdmin(ctx, res, true)) return;
+        if (denyUnlessPremium(res, 'The set-up checklist')) return;
         const ok = await this.service.dismissSetupItem(String(body?.key || ''));
         if (!ok) return res.status(400).json({ ok: false, message: 'That item cannot be dismissed' });
         return res.json(await this.service.setupChecklist());
@@ -133,7 +195,7 @@ export class QuotationController {
         if (denyUnlessAdmin(ctx, res, false)) return;
         const d = this.service.digest();
         if (!d) return res.status(503).json({ message: 'Weekly report not initialised' });
-        return res.json(await d.settings());
+        return res.json({ ...(await d.settings()), premium: QuotationsPlugin.hasPremiumAccess() });
     }
 
     @Post('digest/settings')
@@ -144,7 +206,7 @@ export class QuotationController {
         const patch: { enabled?: boolean; recipient?: string | null } = {};
         if (typeof body?.enabled === 'boolean') patch.enabled = body.enabled;
         if (body && 'recipient' in body) patch.recipient = body.recipient === null ? null : String(body.recipient ?? '');
-        try { return res.json(await d.updateSettings(patch)); }
+        try { return res.json({ ...(await d.updateSettings(patch)), premium: QuotationsPlugin.hasPremiumAccess() }); }
         catch (e: any) { return res.status(400).json({ message: e?.message || 'Invalid settings' }); }
     }
 
@@ -152,6 +214,7 @@ export class QuotationController {
     @Post('digest/send-test')
     async digestSendTest(@Ctx() ctx: RequestContext, @Res() res: Response, @Body() body: any) {
         if (denyUnlessAdmin(ctx, res, true)) return;
+        if (denyUnlessPremium(res, 'The weekly report')) return;
         const d = this.service.digest();
         if (!d) return res.status(503).json({ sent: false, to: null, reason: 'Weekly report not initialised' });
         const r = await d.sendNow(String(body?.to || '').trim() || null);
@@ -163,6 +226,7 @@ export class QuotationController {
     async digestPreview(@Ctx() ctx: RequestContext, @Res() res: Response) {
         noStore(res);
         if (denyUnlessAdmin(ctx, res, false)) return;
+        if (denyUnlessPremium(res, 'The weekly report')) return;
         const mail = await this.service.digestPreview();
         return res.type('html').send(mail.html);
     }
@@ -372,20 +436,27 @@ export class QuotationController {
         catch (e: any) { return res.status(400).json({ error: e.message }); }
     }
 
-    /** Send (or re-send) the quote email. Premium-gated. */
+    /** Send (or re-send) the quote email. Free. */
     @Post('quotes/:id/send')
     async send(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string) {
         if (denyUnlessAdmin(ctx, res, true)) return;
-        if (denyUnlessPremium(res)) return;
-        const result = await this.service.sendQuote(Number(id), this.actor(ctx));
+        const result = await this.service.sendQuote(Number(id), await this.actorLabel(ctx));
         return res.status(result.ok ? 200 : 400).json(result);
     }
 
-    /** Convert an accepted quote to a draft order. Premium-gated. */
+    /** The store shared the quote itself: open it for the customer without e-mailing. Free. */
+    @Post('quotes/:id/mark-sent')
+    async markSent(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string) {
+        if (denyUnlessAdmin(ctx, res, true)) return;
+        const result = await this.service.markSent(Number(id), await this.actorLabel(ctx));
+        return res.status(result.ok ? 200 : 400).json(result);
+    }
+
+    /** Convert an accepted quote to a draft order from the admin. Premium-gated (the pay link converts on its own, free). */
     @Post('quotes/:id/convert')
     async convert(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string) {
         if (denyUnlessAdmin(ctx, res, true)) return;
-        if (denyUnlessPremium(res)) return;
+        if (denyUnlessPremium(res, 'Converting quotes to draft orders from the admin')) return;
         const result = await this.service.convertToDraftOrder(ctx, Number(id), this.actor(ctx));
         return res.status(result.ok ? 200 : 400).json(result);
     }
@@ -416,12 +487,10 @@ export class QuotationController {
         return res.json(await this.service.searchCustomers(String(q || '')));
     }
 
-    /** Send the quote email to a staff address for checking. Premium-gated
-     *  like real sending (it exercises the same SMTP path). */
+    /** Send the quote email to a staff address for checking. Free. */
     @Post('quotes/:id/test-send')
     async testSend(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string, @Body() body: any) {
         if (denyUnlessAdmin(ctx, res, true)) return;
-        if (denyUnlessPremium(res)) return;
         const to = String(body?.to || '').trim();
         if (!/.+@.+\..+/.test(to)) return res.status(400).json({ ok: false, reason: 'A valid email address is required' });
         const result = await this.service.testSend(Number(id), to);
@@ -458,7 +527,234 @@ export class QuotationController {
         return res.json(await this.service.searchVariants(Number(channelId) || 1, String(q || '')));
     }
 
+    // ── Admin: staff preview, PDF, 12-month report (free) ───────────────
+    /** The customer page as the customer sees it; not an opening, the accept form switched off. */
+    @Get('quotes/:id/page')
+    async staffPreview(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string) {
+        noStore(res);
+        if (denyUnlessAdmin(ctx, res, false)) return;
+        const html = await this.service.staffPreviewHtml(Number(id));
+        if (!html) return res.status(404).json({ error: 'not-found' });
+        return res.type('html').send(html);
+    }
+
+    @Get('quotes/:id/pdf')
+    async adminPdf(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string) {
+        noStore(res);
+        if (denyUnlessAdmin(ctx, res, false)) return;
+        const out = await this.service.quotePdf(Number(id));
+        if (!out) return res.status(404).json({ error: 'not-found' });
+        res.setHeader('Content-Disposition', `inline; filename="${out.filename}"`);
+        return res.type('application/pdf').send(out.pdf);
+    }
+
+    @Get('reports/monthly')
+    async monthly(@Ctx() ctx: RequestContext, @Res() res: Response, @Query('channelId') channelId?: string) {
+        if (denyUnlessAdmin(ctx, res, false)) return;
+        return res.json(await this.service.monthlyReport(channelId ? Number(channelId) : null));
+    }
+
+    // ── Admin: sales reports (premium) ──────────────────────────────────
+    @Get('reports/sales')
+    async sales(@Ctx() ctx: RequestContext, @Res() res: Response, @Query('from') from?: string, @Query('to') to?: string) {
+        if (denyUnlessAdmin(ctx, res, false)) return;
+        try {
+            const r = QuotationProService.range(from, to);
+            return res.json({
+                from: r.fromDay, to: r.toDay,
+                byStaff: await this.pro.reportByStaff(r.from, r.to),
+                bySource: await this.pro.reportBySource(r.from, r.to),
+            });
+        } catch (e: any) { return fail(res, e); }
+    }
+
+    @Get('reports/sales-csv')
+    async salesCsv(@Ctx() ctx: RequestContext, @Res() res: Response, @Query('from') from?: string, @Query('to') to?: string) {
+        noStore(res);
+        if (denyUnlessAdmin(ctx, res, false)) return;
+        try {
+            const r = QuotationProService.range(from, to);
+            const csv = await this.pro.reportCsv(r.from, r.to);
+            res.setHeader('Content-Disposition', `attachment; filename="quotes-${r.fromDay}-to-${r.toDay}.csv"`);
+            return res.type('text/csv; charset=utf-8').send(csv);
+        } catch (e: any) { return fail(res, e); }
+    }
+
+    // ── Admin: premium settings (approvals, deposits, follow-ups, webhooks) ──
+    @Get('pro/settings')
+    async proSettings(@Ctx() ctx: RequestContext, @Res() res: Response) {
+        if (denyUnlessAdmin(ctx, res, false)) return;
+        const settings = await this.pro.settings();
+        const canWrite = ctx.userHasPermissions([Permission.UpdateSettings]);
+        return res.json({
+            settings, premium: QuotationsPlugin.hasPremiumAccess(), webhookEvents: WEBHOOK_EVENTS,
+            // The signing secret is shown to administrators who can change settings only.
+            webhookSecret: canWrite && settings.webhooks.length ? await this.pro.webhookSecret() : null,
+            payLinks: { available: this.payments.available(), source: this.payments.payLinkProvider()?.source || null },
+        });
+    }
+
+    @Post('pro/settings')
+    async saveProSettings(@Ctx() ctx: RequestContext, @Res() res: Response, @Body() body: any) {
+        if (denyUnlessAdmin(ctx, res, true)) return;
+        try {
+            const r = await this.pro.saveSettings(body || {});
+            return res.json({ ok: r.errors.length === 0, settings: r.settings, errors: r.errors });
+        } catch (e: any) { return fail(res, e); }
+    }
+
+    // ── Admin: templates (premium) ──────────────────────────────────────
+    @Get('templates')
+    async templates(@Ctx() ctx: RequestContext, @Res() res: Response) {
+        if (denyUnlessAdmin(ctx, res, false)) return;
+        return res.json({ items: await this.pro.listTemplates(), premium: QuotationsPlugin.hasPremiumAccess() });
+    }
+
+    @Post('quotes/:id/save-template')
+    async saveTemplate(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string, @Body() body: any) {
+        if (denyUnlessAdmin(ctx, res, true)) return;
+        try { return res.json(await this.pro.saveTemplateFromQuote(Number(id), String(body?.name || ''), await this.actorLabel(ctx))); }
+        catch (e: any) { return fail(res, e); }
+    }
+
+    @Post('templates/:id/new-quote')
+    async quoteFromTemplate(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string, @Body() body: any) {
+        if (denyUnlessAdmin(ctx, res, true)) return;
+        try {
+            const me = ctx.activeUserId ? await this.service.staffForUser(Number(ctx.activeUserId)) : null;
+            return res.json(await this.pro.quoteFromTemplate(Number(id), Number(body?.channelId) || 1, await this.actorLabel(ctx), me || {}));
+        } catch (e: any) { return fail(res, e); }
+    }
+
+    @Put('templates/:id')
+    async renameTemplate(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string, @Body() body: any) {
+        if (denyUnlessAdmin(ctx, res, true)) return;
+        try { await this.pro.renameTemplate(Number(id), String(body?.name || '')); return res.json({ ok: true }); }
+        catch (e: any) { return fail(res, e); }
+    }
+
+    @Delete('templates/:id')
+    async deleteTemplate(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string) {
+        if (denyUnlessAdmin(ctx, res, true)) return;
+        try { await this.pro.deleteTemplate(Number(id)); return res.json({ ok: true }); }
+        catch (e: any) { return fail(res, e); }
+    }
+
+    // ── Admin: discount approval (premium) ──────────────────────────────
+    @Get('quotes/:id/approval')
+    async approval(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string) {
+        if (denyUnlessAdmin(ctx, res, false)) return;
+        try {
+            const info = await this.pro.approvalInfo(Number(id));
+            const me = ctx.activeUserId ? await this.service.staffForUser(Number(ctx.activeUserId)) : null;
+            const q = await this.service.getQuote(Number(id));
+            const decide = canDecide({
+                approverEmail: me?.email || '', isSuperAdmin: ctx.userHasPermissions([Permission.SuperAdmin]),
+                settings: await this.pro.settings(), preparerEmail: q?.preparedByEmail || info.row?.requestedBy || '',
+            });
+            return res.json({ ...info, canDecide: decide.ok, cannotDecideReason: decide.ok ? null : decide.reason });
+        } catch (e: any) { return fail(res, e); }
+    }
+
+    @Post('quotes/:id/approval/request')
+    async requestApproval(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string) {
+        if (denyUnlessAdmin(ctx, res, true)) return;
+        try { await this.pro.requestApproval(Number(id), await this.actorLabel(ctx)); return res.json({ ok: true }); }
+        catch (e: any) { return fail(res, e); }
+    }
+
+    @Post('quotes/:id/approval/decide')
+    async decideApproval(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string, @Body() body: any) {
+        if (denyUnlessAdmin(ctx, res, true)) return;
+        try {
+            const me = ctx.activeUserId ? await this.service.staffForUser(Number(ctx.activeUserId)) : null;
+            if (!me?.email) return res.status(403).json({ error: 'You are not an approver for discount approval.' });
+            await this.pro.decideApproval(Number(id), body?.decision === 'approve', String(body?.comment || ''),
+                { email: me.email, name: me.name, isSuperAdmin: ctx.userHasPermissions([Permission.SuperAdmin]) });
+            return res.json({ ok: true });
+        } catch (e: any) { return fail(res, e); }
+    }
+
+    @Get('approvals/pending')
+    async pendingApprovals(@Ctx() ctx: RequestContext, @Res() res: Response) {
+        if (denyUnlessAdmin(ctx, res, false)) return;
+        return res.json({ items: await this.pro.pendingApprovals() });
+    }
+
+    // ── Admin: webhooks (premium) ───────────────────────────────────────
+    @Get('webhooks/log')
+    async webhookLog(@Ctx() ctx: RequestContext, @Res() res: Response) {
+        if (denyUnlessAdmin(ctx, res, false)) return;
+        return res.json({ items: await this.pro.webhookLog(100) });
+    }
+
+    @Post('webhooks/:hookId/test')
+    async webhookTest(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('hookId') hookId: string) {
+        if (denyUnlessAdmin(ctx, res, true)) return;
+        try {
+            const row = await this.pro.testWebhook(String(hookId));
+            if (!row) return res.status(404).json({ error: 'Webhook not found' });
+            return res.json(row);
+        } catch (e: any) { return fail(res, e); }
+    }
+
+    @Post('webhooks/log/:id/retry')
+    async webhookRetry(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string) {
+        if (denyUnlessAdmin(ctx, res, true)) return;
+        try { return res.json({ ok: await this.pro.retryWebhook(Number(id)) }); }
+        catch (e: any) { return fail(res, e); }
+    }
+
+    @Post('webhooks/secret/regenerate')
+    async webhookSecret(@Ctx() ctx: RequestContext, @Res() res: Response) {
+        if (denyUnlessAdmin(ctx, res, true)) return;
+        try { return res.json({ secret: await this.pro.regenerateWebhookSecret() }); }
+        catch (e: any) { return fail(res, e); }
+    }
+
+    // ── Admin: pay links (free) and deposits (premium) ──────────────────
+    @Get('quotes/:id/payment')
+    async payment(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string) {
+        if (denyUnlessAdmin(ctx, res, false)) return;
+        try { return res.json(await this.payments.adminInfo(Number(id))); }
+        catch (e: any) { return fail(res, e); }
+    }
+
+    @Post('quotes/:id/pay-link')
+    async payLink(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string, @Body() body: any) {
+        if (denyUnlessAdmin(ctx, res, true)) return;
+        const r = await this.payments.createPayLink(Number(id), await this.actorLabel(ctx), { email: !!body?.email });
+        return res.status(r.ok ? 200 : 400).json(r);
+    }
+
+    @Post('quotes/:id/pay-link/email')
+    async payLinkEmail(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string) {
+        if (denyUnlessAdmin(ctx, res, true)) return;
+        const r = await this.payments.emailPayLink(Number(id), await this.actorLabel(ctx));
+        return res.status(r.ok ? 200 : 400).json(r);
+    }
+
+    @Post('quotes/:id/deposit')
+    async deposit(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string, @Body() body: any) {
+        if (denyUnlessAdmin(ctx, res, true)) return;
+        try { await this.payments.setDepositOverride(Number(id), String(body?.mode || ''), body?.pct); return res.json(await this.payments.adminInfo(Number(id))); }
+        catch (e: any) { return fail(res, e); }
+    }
+
+    @Post('quotes/:id/balance')
+    async balance(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string, @Body() body: any) {
+        if (denyUnlessAdmin(ctx, res, true)) return;
+        const r = await this.payments.createBalance(Number(id), await this.actorLabel(ctx), { email: !!body?.email });
+        return res.status(r.ok ? 200 : 400).json(r);
+    }
+
     private actor(ctx: RequestContext): string {
         return String(ctx.activeUserId || 'admin');
+    }
+
+    /** The administrator's e-mail address for the trail (falls back to the user id). */
+    private async actorLabel(ctx: RequestContext): Promise<string> {
+        const me = ctx.activeUserId ? await this.service.staffForUser(Number(ctx.activeUserId)).catch(() => null) : null;
+        return me?.email || this.actor(ctx);
     }
 }

@@ -2,7 +2,7 @@ import { Component, OnInit, OnDestroy, ChangeDetectorRef } from '@angular/core';
 import { HttpClient } from '@angular/common/http';
 import { NotificationService } from '@vendure/admin-ui/core';
 
-type Tab = 'quotes' | 'editor' | 'settings';
+type Tab = 'quotes' | 'editor' | 'reports' | 'templates' | 'settings';
 
 interface QuoteLine {
     productVariantId?: number | null; sku?: string; description: string;
@@ -99,10 +99,10 @@ interface QuoteLine {
                 <div>
                     <strong>⏳ Full-featured evaluation</strong> —
                     <ng-container *ngIf="meta.eval?.daysRemaining != null; else evalNoClock">
-                        <strong>{{ meta.eval.daysRemaining }} day{{ meta.eval.daysRemaining === 1 ? '' : 's' }} left</strong> with everything enabled — sending, chasers and order conversion included.
+                        <strong>{{ meta.eval.daysRemaining }} day{{ meta.eval.daysRemaining === 1 ? '' : 's' }} left</strong> with everything enabled — templates, follow-ups, approval, webhooks, sales reports and deposits included.
                     </ng-container>
-                    <ng-template #evalNoClock>everything is enabled — sending, chasers and order conversion included.</ng-template>
-                    Afterwards the plugin drops to the free tier (draft + preview only).
+                    <ng-template #evalNoClock>everything is enabled — templates, follow-ups, approval, webhooks, sales reports and deposits included.</ng-template>
+                    Afterwards the plugin drops to the free tier: quoting, sending, reminders, PDFs and pay links stay free.
                     <div class="premium-line" *ngIf="meta.premiumFeatures?.length">Included now: {{ meta.premiumFeatures.join(' · ') }}</div>
                     <div class="sofar-line" *ngIf="meta.recentStats?.length">So far: {{ soFarLine() }}</div>
                 </div>
@@ -119,7 +119,7 @@ interface QuoteLine {
                 </div>
             </div>
             <div class="update-banner major" *ngIf="meta.tier !== 'trial'">
-                <div><strong>🔓 Free tier</strong> — premium features need a licence. Subscribe below (monthly or annual, cancel any time) or buy a lifetime licence. Drafting, pricing and previews stay active; sending, chasers and order conversion need a licence. Everything you built is saved and reactivates instantly with a key.
+                <div><strong>🔓 Free tier</strong> — premium features need a licence. Subscribe below (monthly or annual, cancel any time) or buy a lifetime licence. Quoting, sending, chasers and reminders, PDFs, storefront requests and pay links stay free; the features below need a licence. Everything you built is saved and reactivates instantly with a key.
                     <div class="premium-line" *ngIf="meta.premiumFeatures?.length">With a licence: {{ meta.premiumFeatures.join(' · ') }}</div>
                     <div class="sofar-line" *ngIf="meta.recentStats?.length">{{ meta.eval?.source === 'server' ? 'During your evaluation' : 'So far' }}: {{ soFarLine() }}</div>
                 </div>
@@ -143,6 +143,8 @@ interface QuoteLine {
                 <div class="tabs" role="tablist">
                     <button class="tab" role="tab" [class.active]="tab==='quotes'" (click)="go('quotes')">Quotes<span class="tab-count" *ngIf="list?.totalItems">{{ list.totalItems }}</span></button>
                     <button class="tab" role="tab" [class.active]="tab==='editor'" (click)="go('editor')">{{ editing?.id ? 'Edit ' + editing.reference : 'New quote' }}</button>
+                    <button class="tab" role="tab" [class.active]="tab==='reports'" (click)="go('reports')">Reports</button>
+                    <button class="tab" role="tab" [class.active]="tab==='templates'" (click)="go('templates')">Templates<span class="tab-count" *ngIf="templates?.length">{{ templates.length }}</span></button>
                     <button class="tab" role="tab" [class.active]="tab==='settings'" (click)="go('settings')">Settings</button>
                 </div>
             </div></div>
@@ -175,8 +177,8 @@ interface QuoteLine {
                     <div class="kpi" [class.kpi-alert]="openRequests() > 0" (click)="showRequests()" title="Show requests awaiting a quote"><div class="kpi-label">Requests</div><div class="kpi-num">{{ openRequests() }}</div><div class="kpi-sub">{{ openRequests() ? 'waiting for a price' : 'inbox clear' }}</div></div>
                     <div class="kpi"><div class="kpi-label">Sent · 30d</div><div class="kpi-num">{{ stats?.last30?.sent || 0 }}</div><div class="kpi-sub">quotes emailed</div></div>
                     <div class="kpi"><div class="kpi-label">Win rate · 30d</div><div class="kpi-num">{{ stats?.last30?.winRate == null ? '—' : stats.last30.winRate + '%' }}</div><div class="kpi-sub">{{ stats?.last30?.won || 0 }} accepted</div></div>
-                    <div class="kpi"><div class="kpi-label">Value won · 30d</div><div class="kpi-num">{{ money(stats?.last30?.valueWonPence || 0, cfg?.currency || 'GBP') }}</div><div class="kpi-sub">{{ stats?.last30?.accepted || 0 }} accepted this month</div></div>
-                    <div class="kpi"><div class="kpi-label">Open pipeline</div><div class="kpi-num">{{ money(openPipeline()) }}</div><div class="kpi-sub">sent + viewed</div></div>
+                    <div class="kpi"><div class="kpi-label">Value won · 30d</div><div class="kpi-num">{{ moneyMap(stats?.last30?.valueWonByCurrency) }}</div><div class="kpi-sub">{{ stats?.last30?.accepted || 0 }} accepted this month</div></div>
+                    <div class="kpi"><div class="kpi-label">Open pipeline</div><div class="kpi-num">{{ moneyMap(stats?.pipelineByCurrency) }}</div><div class="kpi-sub">sent + viewed</div></div>
                     <div class="kpi"><div class="kpi-label">Avg response</div><div class="kpi-num">{{ stats?.avgResponseHours == null ? '—' : stats.avgResponseHours + 'h' }}</div><div class="kpi-sub">send → decision</div></div>
                 </div>
             </vdr-page-block>
@@ -222,9 +224,14 @@ interface QuoteLine {
                         <h3 class="step-title" style="margin:0">{{ detail.reference }} — {{ money(detail.totalPence, detail.currency) }} <span class="pill" [ngClass]="'st-' + detail.status" style="margin-left:8px">{{ detail.status }}</span></h3>
                         <div class="picker">
                             <button class="gbtn gbtn-primary gbtn-sm" *ngIf="canSend(detail)" (click)="send(detail)" [disabled]="busy">{{ detail.sentAt ? 'Re-send' : 'Send to customer' }}</button>
-                            <button class="gbtn gbtn-primary gbtn-sm" *ngIf="detail.status==='accepted'" (click)="convert(detail)" [disabled]="busy">Convert to order</button>
+                            <button class="gbtn gbtn-outline gbtn-sm" *ngIf="detail.status==='draft' || detail.status==='requested'" (click)="markSent(detail)" [disabled]="busy" title="You shared the quote yourself (PDF or link): open it for the customer without e-mailing">Mark as sent</button>
+                            <button class="gbtn gbtn-primary gbtn-sm" *ngIf="['accepted','converted'].includes(detail.status) && payment?.available && !payment?.paid && !payment?.payUrl" (click)="createPayLink(detail)" [disabled]="busy">Create pay link</button>
+                            <button class="gbtn gbtn-outline gbtn-sm" *ngIf="detail.status==='accepted'" (click)="convert(detail)" [disabled]="busy">Convert to order</button>
                             <button class="gbtn gbtn-outline gbtn-sm" *ngIf="isEditable(detail)" (click)="edit(detail)">Edit</button>
                             <button class="gbtn gbtn-outline gbtn-sm" (click)="previewEmail(detail)">Preview email</button>
+                            <button class="gbtn gbtn-outline gbtn-sm" (click)="previewPage(detail)" title="The customer page as they see it; not counted as an opening">Preview page</button>
+                            <button class="gbtn gbtn-outline gbtn-sm" (click)="openPdf(detail)">PDF</button>
+                            <button class="gbtn gbtn-outline gbtn-sm" (click)="saveAsTemplate(detail)" [disabled]="busy">Save as template</button>
                             <button class="gbtn gbtn-outline gbtn-sm" *ngIf="canSend(detail)" (click)="testSend(detail)" [disabled]="busy">Test-send to me</button>
                             <button class="gbtn gbtn-outline gbtn-sm" *ngIf="['sent','viewed','expired','draft'].includes(detail.status)" (click)="extend(detail)" [disabled]="busy">Extend validity</button>
                             <button class="gbtn gbtn-outline gbtn-sm" (click)="duplicate(detail)" [disabled]="busy">Duplicate</button>
@@ -239,7 +246,42 @@ interface QuoteLine {
                         Customer link: <a [href]="detail.publicUrl" target="_blank">{{ detail.publicUrl }}</a>
                         <button class="gbtn gbtn-outline gbtn-sm" style="margin-left:6px" (click)="copyLink(detail)">{{ linkCopied ? 'Copied ✓' : 'Copy' }}</button>
                     </p>
-                    <p class="hint" *ngIf="detail.convertedOrderId">Converted to draft order <a [routerLink]="['/orders', 'draft', detail.convertedOrderId]">#{{ detail.convertedOrderId }}</a> — open it in Orders to complete.</p>
+                    <p class="hint" *ngIf="detail.convertedOrderId">Converted to order <a [routerLink]="['/orders', detail.convertedOrderId]">#{{ detail.convertedOrderId }}</a> — open it in Orders to complete.</p>
+                    <div class="request-box" *ngIf="payment && (payment.payUrl || payment.paid || payment.deposit || payment.plan?.deposit)">
+                        <strong>Payment</strong>
+                        <span *ngIf="payment.paid"> — paid in full{{ payment.paidAt ? ' on ' + (payment.paidAt | date:'d MMM y') : '' }}.</span>
+                        <span *ngIf="!payment.paid && payment.payUrl"> — {{ payment.payLabel }}: <a [href]="payment.payUrl" target="_blank">{{ payment.payUrl }}</a>
+                            <button class="gbtn gbtn-outline gbtn-sm" style="margin-left:6px" (click)="emailPayLink(detail)" [disabled]="busy">E-mail the link</button></span>
+                        <div *ngIf="payment.deposit">Deposit {{ money(payment.deposit.depositPence, detail.currency) }} ({{ payment.deposit.pct }}%): {{ payment.deposit.depositPaid ? 'paid' : 'awaiting payment' }} ·
+                            Balance {{ money(payment.deposit.balancePence, detail.currency) }}: {{ payment.deposit.balancePaid ? 'paid' : (payment.deposit.balanceLink ? 'pay link sent or ready' : 'not requested yet') }}
+                            <button class="gbtn gbtn-outline gbtn-sm" *ngIf="payment.deposit.depositPaid && !payment.deposit.balancePaid" (click)="balance(detail)" [disabled]="busy">E-mail the balance link</button></div>
+                        <div *ngIf="!payment.deposit && payment.plan?.deposit && !payment.payUrl" class="hint">On acceptance the customer pays a deposit of {{ money(payment.plan.deposit, detail.currency) }} ({{ payment.plan.pct }}%) first, then the balance.</div>
+                    </div>
+                    <div class="request-box" *ngIf="depositEditable(detail)">
+                        <strong>Deposit for this quote</strong>
+                        <div class="picker" style="margin-top:6px">
+                            <select class="form-select" [(ngModel)]="depositEdit.mode"><option value="">Default ({{ proSettings?.settings?.depositPct || 0 }}%)</option><option value="none">No deposit</option><option value="pct">Deposit of</option></select>
+                            <input class="form-input num-in" type="number" min="1" max="99" step="0.01" *ngIf="depositEdit.mode==='pct'" [(ngModel)]="depositEdit.pct"> <span *ngIf="depositEdit.mode==='pct'">%</span>
+                            <button class="gbtn gbtn-outline gbtn-sm" (click)="saveDeposit(detail)" [disabled]="busy">Save deposit</button>
+                        </div>
+                    </div>
+                    <div class="request-box" *ngIf="approval?.configured && approval.status !== 'not_needed'">
+                        <strong>Discount approval</strong> — {{ approvalLabel() }}
+                        <div class="hint">{{ approval.reasons.join('; ') }}</div>
+                        <div class="hint" *ngIf="!approval.active">Paused until a licence is active: quotes can be sent without approval meanwhile.</div>
+                        <div *ngIf="approval.row?.comment" class="hint">“{{ approval.row.comment }}” — {{ approval.row.decidedBy }}</div>
+                        <div class="picker" style="margin-top:6px" *ngIf="approval.active">
+                            <button class="gbtn gbtn-primary gbtn-sm" *ngIf="['needed','rejected','stale'].includes(approval.status) && ['draft','requested','sent','viewed','expired'].includes(detail.status)" (click)="requestApproval(detail)" [disabled]="busy">Request approval</button>
+                            <ng-container *ngIf="approval.status === 'pending'">
+                                <ng-container *ngIf="approval.canDecide; else noDecide">
+                                    <input class="form-input" style="min-width:240px" placeholder="Comment (optional)" [(ngModel)]="approvalComment">
+                                    <button class="gbtn gbtn-primary gbtn-sm" (click)="decide(detail, 'approve')" [disabled]="busy">Approve</button>
+                                    <button class="gbtn gbtn-outline gbtn-sm" (click)="decide(detail, 'reject')" [disabled]="busy">Reject</button>
+                                </ng-container>
+                                <ng-template #noDecide><span class="hint">{{ approval.cannotDecideReason }}</span></ng-template>
+                            </ng-container>
+                        </div>
+                    </div>
                     <table class="table">
                         <thead><tr><th>Item</th><th class="num">Qty</th><th class="num">Unit</th><th class="num">Disc.</th><th class="num">Total</th></tr></thead>
                         <tbody>
@@ -422,6 +464,66 @@ interface QuoteLine {
             </vdr-page-block>
         </ng-container>
 
+        <!-- REPORTS -->
+        <ng-container *ngIf="!loading && tab==='reports'">
+            <vdr-page-block>
+                <div class="card"><div class="card-block">
+                    <h3 class="step-title">Last 12 months</h3>
+                    <p class="hint">Quotes created and sent each month, how many were accepted (by the month the customer accepted), the win rate on the quotes sent that month, and the value won in each currency. Currencies are never added together.</p>
+                    <table class="table" *ngIf="monthly?.months?.length">
+                        <thead><tr><th>Month</th><th class="num">Created</th><th class="num">Sent</th><th class="num">Accepted</th><th class="num">Win rate</th><th class="num">Value won</th></tr></thead>
+                        <tbody><tr *ngFor="let m of monthly.months">
+                            <td>{{ m.month }}</td><td class="num">{{ m.created }}</td><td class="num">{{ m.sent }}</td><td class="num">{{ m.accepted }}</td>
+                            <td class="num">{{ m.winRatePct == null ? '—' : m.winRatePct + '%' }}</td><td class="num">{{ moneyMap(m.wonByCurrency) }}</td>
+                        </tr></tbody>
+                    </table>
+                </div></div>
+            </vdr-page-block>
+            <vdr-page-block>
+                <div class="card"><div class="card-block">
+                    <div class="row-between">
+                        <h3 class="step-title" style="margin:0">Sales by staff and source <span class="hint inline" *ngIf="meta?.tier === 'free'">· needs a licence</span></h3>
+                        <div class="picker">
+                            <input class="form-input" type="date" [(ngModel)]="reportFrom"> → <input class="form-input" type="date" [(ngModel)]="reportTo">
+                            <button class="gbtn gbtn-outline gbtn-sm" (click)="loadSales()">Show</button>
+                            <button class="gbtn gbtn-outline gbtn-sm" (click)="downloadCsv()">Download CSV</button>
+                        </div>
+                    </div>
+                    <p class="hint" *ngIf="salesError">{{ salesError }}</p>
+                    <ng-container *ngIf="sales">
+                        <h4 class="step-title" style="margin-top:12px">By member of staff (quotes sent {{ sales.from }} – {{ sales.to }})</h4>
+                        <table class="table"><thead><tr><th>Prepared by</th><th class="num">Sent</th><th class="num">Won</th><th class="num">Win rate</th><th class="num">Value won</th><th class="num">Avg. hours to accept</th></tr></thead>
+                            <tbody><tr *ngFor="let r of sales.byStaff"><td>{{ r.name || r.email || 'The store' }}<div class="hint" *ngIf="r.email">{{ r.email }}</div></td><td class="num">{{ r.sent }}</td><td class="num">{{ r.won }}</td><td class="num">{{ r.winRatePct }}%</td><td class="num">{{ moneyMap(r.wonByCurrency) }}</td><td class="num">{{ r.avgAcceptHours == null ? '—' : r.avgAcceptHours }}</td></tr></tbody></table>
+                        <h4 class="step-title" style="margin-top:12px">By source (quotes created)</h4>
+                        <table class="table"><thead><tr><th>Source</th><th class="num">Created</th><th class="num">Sent</th><th class="num">Won</th><th class="num">Win rate</th><th class="num">Value won</th></tr></thead>
+                            <tbody><tr *ngFor="let r of sales.bySource"><td>{{ sourceLabel(r.source) }}</td><td class="num">{{ r.created }}</td><td class="num">{{ r.sent }}</td><td class="num">{{ r.won }}</td><td class="num">{{ r.winRatePct }}%</td><td class="num">{{ moneyMap(r.wonByCurrency) }}</td></tr></tbody></table>
+                    </ng-container>
+                </div></div>
+            </vdr-page-block>
+        </ng-container>
+
+        <!-- TEMPLATES -->
+        <ng-container *ngIf="!loading && tab==='templates'">
+            <vdr-page-block>
+                <div class="card"><div class="card-block">
+                    <h3 class="step-title">Quote templates <span class="hint inline" *ngIf="meta?.tier === 'free'">· needs a licence</span></h3>
+                    <p class="hint">A template keeps the reusable part of a quote: lines, discounts, VAT, notes, terms, validity and currency (never the customer or internal notes). Save one from any quote with <strong>Save as template</strong>; start a new draft from it here.</p>
+                    <table class="table" *ngIf="templates?.length; else noTemplates">
+                        <thead><tr><th>Name</th><th class="num">Lines</th><th>Currency</th><th>Updated</th><th></th></tr></thead>
+                        <tbody><tr *ngFor="let t of templates">
+                            <td><strong>{{ t.name }}</strong></td><td class="num">{{ t.lines }}</td><td>{{ t.currency }}</td><td class="hint">{{ t.updatedAt | date:'d MMM y' }}</td>
+                            <td class="num"><div class="picker" style="justify-content:flex-end">
+                                <button class="gbtn gbtn-primary gbtn-sm" (click)="newFromTemplate(t)" [disabled]="busy">New quote</button>
+                                <button class="gbtn gbtn-outline gbtn-sm" (click)="renameTemplate(t)" [disabled]="busy">Rename</button>
+                                <button class="gbtn gbtn-outline gbtn-sm" (click)="deleteTemplate(t)" [disabled]="busy">Delete</button>
+                            </div></td>
+                        </tr></tbody>
+                    </table>
+                    <ng-template #noTemplates><p class="hint">No templates yet.</p></ng-template>
+                </div></div>
+            </vdr-page-block>
+        </ng-container>
+
         <!-- SETTINGS -->
         <ng-container *ngIf="!loading && tab==='settings' && cfg">
             <vdr-page-block>
@@ -498,6 +600,19 @@ interface QuoteLine {
                         <div class="form-row wide"><label>Acknowledgement email to the customer <span class="hint">(variables: {{ '{{customerName}} {{reference}} {{summary}} {{businessName}}' }})</span></label>
                             <textarea class="form-input" rows="7" [(ngModel)]="cfg.requestAckBody"></textarea></div>
                     </div>
+                    <h3 class="step-title" style="margin-top:14px">PDF and payment</h3>
+                    <div class="form-grid">
+                        <div class="form-row"><label>Attach the quote as a PDF</label>
+                            <span class="gb-switch-group">
+                                <button class="gb-switch" role="switch" [attr.aria-checked]="cfg.attachPdf" [class.on]="cfg.attachPdf" (click)="cfg.attachPdf = !cfg.attachPdf"><span class="gb-switch-knob"></span></button>
+                                <span class="gb-switch-label">{{ cfg.attachPdf ? 'On — the quote e-mail carries the PDF' : 'Off — the PDF is a link on the quote page' }}</span>
+                            </span></div>
+                        <div class="form-row"><label>Pay link on acceptance</label>
+                            <span class="gb-switch-group">
+                                <button class="gb-switch" role="switch" [attr.aria-checked]="cfg.payLinkOnAccept" [class.on]="cfg.payLinkOnAccept" (click)="cfg.payLinkOnAccept = !cfg.payLinkOnAccept" [disabled]="!proSettings?.payLinks?.available"><span class="gb-switch-knob"></span></button>
+                                <span class="gb-switch-label">{{ !proSettings?.payLinks?.available ? 'Needs HULO Payments for Vendure (pay links)' : cfg.payLinkOnAccept ? 'On — the customer is e-mailed a pay link as soon as they accept' : 'Off — create the pay link from the quote' }}</span>
+                            </span></div>
+                    </div>
                     <h3 class="step-title" style="margin-top:14px">Quote email</h3>
                     <div class="form-grid">
                         <div class="form-row wide"><label>Subject</label><input class="form-input" [(ngModel)]="cfg.emailSubject"></div>
@@ -516,7 +631,7 @@ interface QuoteLine {
             </vdr-page-block>
             <vdr-page-block>
                 <div class="card"><div class="card-block">
-                    <h3 class="step-title">Weekly report</h3>
+                    <h3 class="step-title">Weekly report <span class="hint inline" *ngIf="digest && !digest.premium">· needs a licence (settings are kept)</span></h3>
                     <p class="hint">Every Monday at 08:00 (server time) Quotations emails a short report: quotes created, sent and accepted, value won, storefront requests and win rate for the week against the week before, plus the next set-up step. Needs the same SMTP settings as quote emails.</p>
                     <div class="form-grid" *ngIf="digest; else digestLoading">
                         <div class="form-row"><label>Send the weekly report</label>
@@ -538,6 +653,55 @@ interface QuoteLine {
                         </div>
                     </div>
                     <ng-template #digestLoading><p class="hint">Loading…</p></ng-template>
+                </div></div>
+            </vdr-page-block>
+            <vdr-page-block *ngIf="proSettings">
+                <div class="card"><div class="card-block">
+                    <h3 class="step-title">Deposits, approval, follow-ups and webhooks <span class="hint inline" *ngIf="!proSettings.premium">· need a licence (settings are kept)</span></h3>
+                    <h4 class="step-title" style="margin-top:10px">Deposits</h4>
+                    <div class="form-grid">
+                        <div class="form-row"><label>Deposit on acceptance (%)</label><input class="form-input num-in" type="number" min="0" max="99" step="0.01" [(ngModel)]="ps.depositPct"><div class="hint">0 = no deposit. The customer pays the deposit, then the balance; deposit + balance = the quote total exactly.</div></div>
+                        <div class="form-row"><label>Only for quotes above</label><input class="form-input" [(ngModel)]="ps.depositAbove" placeholder="GBP 1000, EUR 1200 (empty = every quote)"></div>
+                    </div>
+                    <h4 class="step-title" style="margin-top:10px">Discount approval</h4>
+                    <div class="form-grid">
+                        <div class="form-row"><label>Discount off list over (%)</label><input class="form-input num-in" type="number" min="0" max="100" step="0.01" [(ngModel)]="ps.approvalMaxPct"></div>
+                        <div class="form-row"><label>Discount amount over</label><input class="form-input" [(ngModel)]="ps.approvalMaxAmount" placeholder="GBP 500, EUR 600"></div>
+                        <div class="form-row"><label>Quote total over</label><input class="form-input" [(ngModel)]="ps.approvalAbove" placeholder="GBP 20000"></div>
+                        <div class="form-row"><label>Approvers (admin e-mails)</label><input class="form-input" [(ngModel)]="approversText" placeholder="Empty = any SuperAdmin"></div>
+                        <div class="form-row"><label>Let the preparer approve when they are the only approver</label>
+                            <span class="gb-switch-group"><button class="gb-switch" role="switch" [attr.aria-checked]="ps.approvalSelfSole" [class.on]="ps.approvalSelfSole" (click)="ps.approvalSelfSole = !ps.approvalSelfSole"><span class="gb-switch-knob"></span></button></span></div>
+                    </div>
+                    <h4 class="step-title" style="margin-top:10px">Follow-up sequence</h4>
+                    <p class="hint">Up to three extra e-mails after a quote is sent, while it is still open and unpaid. Variables as in the quote e-mail.</p>
+                    <div class="form-grid" *ngFor="let f of ps.followups; let i = index">
+                        <div class="form-row"><label>Step {{ i + 1 }}</label>
+                            <span class="gb-switch-group"><button class="gb-switch" role="switch" [attr.aria-checked]="f.enabled" [class.on]="f.enabled" (click)="f.enabled = !f.enabled"><span class="gb-switch-knob"></span></button>
+                            <span class="gb-switch-label">{{ f.enabled ? 'On' : 'Off' }}</span></span></div>
+                        <div class="form-row"><label>Days after sending</label><input class="form-input num-in" type="number" min="1" max="365" [(ngModel)]="f.days"></div>
+                        <div class="form-row wide"><label>Subject</label><input class="form-input" [(ngModel)]="f.subject"></div>
+                        <div class="form-row wide"><label>Body</label><textarea class="form-input" rows="4" [(ngModel)]="f.body"></textarea></div>
+                    </div>
+                    <h4 class="step-title" style="margin-top:10px">Webhooks and team alerts</h4>
+                    <p class="hint">Up to five URLs. JSON deliveries are signed: <code>X-Hulo-Signature: sha256=HMAC(secret, timestamp + "." + body)</code>. Slack and Teams take their incoming-webhook URL. Only public https/http addresses on the standard ports; failed deliveries retry with back-off.</p>
+                    <div class="form-grid" *ngFor="let h of ps.webhooks; let i = index">
+                        <div class="form-row wide"><label>URL {{ i + 1 }}</label>
+                            <div class="picker"><input class="form-input" style="min-width:340px" [(ngModel)]="h.url" placeholder="https://hooks.slack.com/services/…">
+                                <select class="form-select" [(ngModel)]="h.format"><option value="json">JSON (signed)</option><option value="slack">Slack</option><option value="teams">Microsoft Teams</option></select>
+                                <button class="gbtn gbtn-outline gbtn-sm" *ngIf="h.id" (click)="testWebhook(h)" [disabled]="busy">Send test</button>
+                                <button class="gbtn gbtn-outline gbtn-sm" (click)="ps.webhooks.splice(i, 1)">✕</button></div></div>
+                        <div class="form-row wide"><label>Events</label>
+                            <div class="picker"><label *ngFor="let ev of webhookEventKeys()" style="font-weight:normal"><input type="checkbox" [checked]="h.events.includes(ev)" (change)="toggleEvent(h, ev)"> {{ proSettings.webhookEvents[ev] }}</label></div></div>
+                    </div>
+                    <div class="picker"><button class="gbtn gbtn-outline gbtn-sm" *ngIf="ps.webhooks.length < 5" (click)="ps.webhooks.push({ url: '', format: 'json', events: ['quote_accepted'], enabled: true })">+ Add webhook</button></div>
+                    <p class="hint" *ngIf="proSettings.webhookSecret">Signing secret: <code>{{ proSettings.webhookSecret }}</code> <a style="cursor:pointer" (click)="regenerateSecret()">Regenerate</a></p>
+                    <div class="picker" style="margin-top:14px"><button class="gbtn gbtn-primary" (click)="saveProSettings()" [disabled]="busy">{{ busy ? 'Saving…' : 'Save' }}</button></div>
+                    <ng-container *ngIf="webhookLog?.length">
+                        <h4 class="step-title" style="margin-top:14px">Delivery log (30 days)</h4>
+                        <table class="table"><thead><tr><th>When</th><th>Event</th><th>Quote</th><th>State</th><th>Tries</th><th>Result</th><th></th></tr></thead>
+                            <tbody><tr *ngFor="let l of webhookLog"><td class="hint">{{ l.createdAt | date:'d MMM HH:mm' }}</td><td>{{ l.event }}</td><td>{{ l.quoteId || 'test' }}</td><td><span class="pill" [ngClass]="'st-' + l.state">{{ l.state }}</span></td><td>{{ l.attempts }}</td><td class="hint">{{ l.code || '' }} {{ l.error }}</td>
+                                <td><button class="gbtn gbtn-outline gbtn-sm" *ngIf="l.state === 'failed'" (click)="retryWebhook(l)">Retry</button></td></tr></tbody></table>
+                    </ng-container>
                 </div></div>
             </vdr-page-block>
         </ng-container>
@@ -806,6 +970,22 @@ export class QuotationsComponent implements OnInit, OnDestroy {
      *  away while every item stays done — an undone item brings it back. */
     private setupHiddenNow = false;
 
+    // 0.9.0: payment, approval, templates, reports, premium settings.
+    payment: any = null;
+    approval: any = null;
+    approvalComment = '';
+    depositEdit: { mode: string; pct: number | null } = { mode: '', pct: null };
+    templates: any[] = [];
+    monthly: any = null;
+    sales: any = null;
+    salesError = '';
+    reportFrom = '';
+    reportTo = '';
+    proSettings: any = null;
+    ps: any = null;
+    approversText = '';
+    webhookLog: any[] = [];
+
     // Weekly report card (Settings tab).
     digest: any = null;
     digestRecipient = '';
@@ -837,7 +1017,142 @@ export class QuotationsComponent implements OnInit, OnDestroy {
         });
     }
 
-    go(t: Tab) { this.tab = t; }
+    go(t: Tab) {
+        this.tab = t;
+        if (t === 'reports') { this.loadMonthly(); if (this.meta?.tier !== 'free') this.loadSales(); }
+        if (t === 'templates') this.loadTemplates();
+        if (t === 'settings') { this.loadProSettings(); this.loadWebhookLog(); }
+    }
+
+    // ── money per currency (never summed across currencies) ─────────────
+    moneyMap(m: any): string {
+        const parts = Object.entries(m || {}).filter(([, v]) => Number(v)).map(([c, v]) => this.money(Number(v), c));
+        return parts.length ? parts.join(' + ') : this.money(0, this.cfg?.currency || 'GBP');
+    }
+    sourceLabel(s: string): string {
+        return ({ form: 'Request form', product: 'Product page', cart: 'Basket', calculator: 'Calculator', other: 'Other storefront requests', manual: 'Made by staff' } as any)[s] || s;
+    }
+
+    // ── payment, deposit, approval on the quote screen ──────────────────
+    loadQuoteExtras(id: number) {
+        this.http.get<any>(`/quotations/quotes/${id}/payment`).subscribe({ next: p => { this.payment = p; this.depositEdit = { mode: p?.override?.mode || '', pct: p?.override?.pct || null }; this.cdr.markForCheck(); }, error: () => { this.payment = null; } });
+        this.http.get<any>(`/quotations/quotes/${id}/approval`).subscribe({ next: a => { this.approval = a; this.cdr.markForCheck(); }, error: () => { this.approval = null; } });
+        if (!this.proSettings) this.loadProSettings();
+    }
+    depositEditable(q: any): boolean {
+        if (!this.proSettings?.premium || this.payment?.payUrl || this.payment?.deposit) return false;
+        if (!['requested', 'draft', 'sent', 'viewed', 'accepted'].includes(q.status)) return false;
+        return Number(this.proSettings?.settings?.depositPct || 0) > 0 || !!this.depositEdit.mode;
+    }
+    approvalLabel(): string {
+        return ({ needed: 'needed before sending', pending: 'waiting for an approver', approved: 'approved', rejected: 'rejected', stale: 'the quote changed: approval needed again' } as any)[this.approval?.status] || this.approval?.status || '';
+    }
+    private act(url: string, body: any, ok: string, q: any, what: string) {
+        this.busy = true;
+        this.http.post<any>(url, body).subscribe({
+            next: () => { this.busy = false; if (ok) this.notify.success(ok); this.openQuote(q.id); this.loadList(); },
+            error: e => { this.busy = false; this.notify.error(this.errMsg(e, what)); this.cdr.markForCheck(); },
+        });
+    }
+    markSent(q: any) { this.act(`/quotations/quotes/${q.id}/mark-sent`, {}, `Quote ${q.reference} is open for the customer`, q, 'Marking as sent'); }
+    createPayLink(q: any) { this.act(`/quotations/quotes/${q.id}/pay-link`, { email: confirm('E-mail the pay link to the customer now?') }, 'Pay link created', q, 'Creating the pay link'); }
+    emailPayLink(q: any) { this.act(`/quotations/quotes/${q.id}/pay-link/email`, {}, 'Pay link e-mailed', q, 'E-mailing the pay link'); }
+    balance(q: any) { this.act(`/quotations/quotes/${q.id}/balance`, { email: true }, 'Balance link e-mailed', q, 'The balance link'); }
+    saveDeposit(q: any) { this.act(`/quotations/quotes/${q.id}/deposit`, { mode: this.depositEdit.mode, pct: this.depositEdit.pct }, 'Deposit saved', q, 'Saving the deposit'); }
+    requestApproval(q: any) { this.act(`/quotations/quotes/${q.id}/approval/request`, {}, 'Approval requested', q, 'Requesting approval'); }
+    decide(q: any, decision: 'approve' | 'reject') {
+        this.act(`/quotations/quotes/${q.id}/approval/decide`, { decision, comment: this.approvalComment }, decision === 'approve' ? 'Approved' : 'Rejected', q, 'Discount approval');
+        this.approvalComment = '';
+    }
+    previewPage(q: any) { window.open(`/quotations/quotes/${q.id}/page`, '_blank'); }
+    openPdf(q: any) { window.open(`/quotations/quotes/${q.id}/pdf`, '_blank'); }
+    saveAsTemplate(q: any) {
+        const name = prompt('Template name', q.reference);
+        if (name === null) return;
+        this.act(`/quotations/quotes/${q.id}/save-template`, { name }, 'Template saved', q, 'Saving the template');
+    }
+
+    // ── templates ───────────────────────────────────────────────────────
+    loadTemplates() {
+        this.http.get<any>('/quotations/templates').subscribe({ next: r => { this.templates = r?.items || []; this.cdr.markForCheck(); }, error: () => undefined });
+    }
+    newFromTemplate(t: any) {
+        this.busy = true;
+        this.http.post<any>(`/quotations/templates/${t.id}/new-quote`, { channelId: this.cfg?.channelId || 1 }).subscribe({
+            next: q => { this.busy = false; this.notify.success(`Draft ${q.reference} created from "${t.name}"`); this.edit(q); this.cdr.markForCheck(); },
+            error: e => { this.busy = false; this.notify.error(this.errMsg(e, 'Quote templates')); this.cdr.markForCheck(); },
+        });
+    }
+    renameTemplate(t: any) {
+        const name = prompt('New name', t.name);
+        if (!name) return;
+        this.http.put<any>(`/quotations/templates/${t.id}`, { name }).subscribe({ next: () => this.loadTemplates(), error: e => this.notify.error(this.errMsg(e, 'Quote templates')) });
+    }
+    deleteTemplate(t: any) {
+        if (!confirm(`Delete template "${t.name}"?`)) return;
+        this.http.delete<any>(`/quotations/templates/${t.id}`).subscribe({ next: () => this.loadTemplates(), error: e => this.notify.error(this.errMsg(e, 'Quote templates')) });
+    }
+
+    // ── reports ─────────────────────────────────────────────────────────
+    loadMonthly() {
+        this.http.get<any>('/quotations/reports/monthly').subscribe({ next: r => { this.monthly = r; this.cdr.markForCheck(); }, error: () => undefined });
+    }
+    private reportParams(): any {
+        const p: any = {};
+        if (this.reportFrom) p.from = this.reportFrom;
+        if (this.reportTo) p.to = this.reportTo;
+        return p;
+    }
+    loadSales() {
+        this.salesError = '';
+        this.http.get<any>('/quotations/reports/sales', { params: this.reportParams() }).subscribe({
+            next: r => { this.sales = r; this.reportFrom = r.from; this.reportTo = r.to; this.cdr.markForCheck(); },
+            error: e => { this.sales = null; this.salesError = this.errMsg(e, 'Sales reports'); this.cdr.markForCheck(); },
+        });
+    }
+    downloadCsv() {
+        const p = new URLSearchParams(this.reportParams()).toString();
+        window.open(`/quotations/reports/sales-csv${p ? '?' + p : ''}`, '_blank');
+    }
+
+    // ── premium settings ────────────────────────────────────────────────
+    loadProSettings() {
+        this.http.get<any>('/quotations/pro/settings').subscribe({
+            next: r => { this.proSettings = r; this.ps = JSON.parse(JSON.stringify(r.settings)); this.approversText = (r.settings.approvers || []).join(', '); this.cdr.markForCheck(); },
+            error: () => undefined,
+        });
+    }
+    webhookEventKeys(): string[] { return Object.keys(this.proSettings?.webhookEvents || {}); }
+    toggleEvent(h: any, ev: string) { h.events = h.events.includes(ev) ? h.events.filter((x: string) => x !== ev) : [...h.events, ev]; }
+    saveProSettings() {
+        this.busy = true;
+        const body = { ...this.ps, approvers: this.approversText.split(/[\s,;]+/).filter(Boolean), webhooks: (this.ps.webhooks || []).filter((h: any) => (h.url || '').trim()) };
+        this.http.post<any>('/quotations/pro/settings', body).subscribe({
+            next: r => {
+                this.busy = false;
+                if (r.errors?.length) this.notify.error(r.errors.join(' ')); else this.notify.success('Saved');
+                this.loadProSettings();
+            },
+            error: e => { this.busy = false; this.notify.error(this.errMsg(e, 'Saving')); this.cdr.markForCheck(); },
+        });
+    }
+    testWebhook(h: any) {
+        this.busy = true;
+        this.http.post<any>(`/quotations/webhooks/${h.id}/test`, {}).subscribe({
+            next: r => { this.busy = false; r?.state === 'sent' ? this.notify.success(`Test delivered (HTTP ${r.code})`) : this.notify.error(`Test failed: ${r?.error || r?.state}`); this.loadWebhookLog(); },
+            error: e => { this.busy = false; this.notify.error(this.errMsg(e, 'Webhooks')); this.cdr.markForCheck(); },
+        });
+    }
+    loadWebhookLog() {
+        this.http.get<any>('/quotations/webhooks/log').subscribe({ next: r => { this.webhookLog = r?.items || []; this.cdr.markForCheck(); }, error: () => undefined });
+    }
+    retryWebhook(l: any) {
+        this.http.post<any>(`/quotations/webhooks/log/${l.id}/retry`, {}).subscribe({ next: () => setTimeout(() => this.loadWebhookLog(), 1500), error: e => this.notify.error(this.errMsg(e, 'Webhooks')) });
+    }
+    regenerateSecret() {
+        if (!confirm('Regenerate the signing secret? Receivers must be updated with the new one.')) return;
+        this.http.post<any>('/quotations/webhooks/secret/regenerate', {}).subscribe({ next: () => this.loadProSettings(), error: e => this.notify.error(this.errMsg(e, 'Webhooks')) });
+    }
 
     /** 402 / licence errors read as one sentence; everything else as the server's message. */
     errMsg(e: any, what: string): string {
@@ -925,15 +1240,9 @@ export class QuotationsComponent implements OnInit, OnDestroy {
 
     maxPage() { return this.list ? Math.max(1, Math.ceil(this.list.totalItems / this.list.perPage)) : 1; }
 
-    openPipeline(): number {
-        const rows = this.stats?.byStatus || [];
-        return rows.filter((r: any) => r.status === 'sent' || r.status === 'viewed')
-            .reduce((s: number, r: any) => s + Number(r.value || 0), 0);
-    }
-
     openQuote(id: number) {
         this.http.get<any>(`/quotations/quotes/${id}`).subscribe({
-            next: q => { this.detail = q; this.cdr.markForCheck(); },
+            next: q => { this.detail = q; this.loadQuoteExtras(id); this.cdr.markForCheck(); },
             error: () => this.notify.error('Could not load the quote'),
         });
     }
@@ -1043,7 +1352,7 @@ export class QuotationsComponent implements OnInit, OnDestroy {
             customerCompany: q.customerCompany, customerPhone: q.customerPhone,
             notes: q.notes || '', internalNotes: q.internalNotes || '', terms: q.terms || '',
             vatRate: Number(q.vatRate), discountType: q.discountType, discountValue: Number(q.discountValue),
-            validityDays: 30, currency: q.currency || 'GBP',
+            validityDays: Number(q.validityDays) || 30, currency: q.currency || 'GBP',
             preparedByName: q.preparedByName || this.me?.name || '', preparedByEmail: q.preparedByEmail || this.me?.email || '',
             lines: (q.lines || []).map((l: any) => ({
                 productVariantId: l.productVariantId, sku: l.sku, description: l.description,
