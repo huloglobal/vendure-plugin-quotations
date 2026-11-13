@@ -5,6 +5,89 @@ documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) and this project
 adheres to [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.0] — 2026-11-13
+
+Parity with HULO Quotations for WordPress (free 0.1.4 and Pro).
+
+### Changed (tiers)
+- **Free now:** sending a quote, test sends, the unopened-quote chaser and the expiry reminder (they ran
+  premium-only before). Auto-expiry was already free and is now listed as such.
+- **Premium now:** the weekly e-mail report and the set-up checklist. Without a licence or the evaluation the
+  report is not sent (the weekly clock is left as it was, so it resumes on the next Monday once a licence is
+  active), *Send me a test* and *Preview* answer 402, and the checklist reports nothing to do. Settings and data
+  are kept.
+- Still premium: converting an accepted quote to a draft order from the admin, plus the new templates,
+  follow-up sequences, discount approval, webhooks, sales reports and deposits below.
+- `PREMIUM_FEATURES` lists what is actually gated (storefront requests were listed but never gated).
+
+### Fixed
+- **B5: KPIs and the weekly report no longer add amounts in different currencies together.** `GET /quotations/stats`
+  reports `valueByCurrency` per status, `pipelineByCurrency` and `last30.valueWonByCurrency` (minor units per
+  currency; `value` and `last30.valueWonPence` are gone). The weekly report, the admin banner and the dashboard
+  widget show value won per currency ("£1,234.56 + €500.00"). The anonymous heartbeat figure `valueWonPence`
+  counts the store's main currency only.
+- Expiry is recorded per quote (trail entry "Validity ended" and an event) instead of one silent bulk update.
+- Chasers and expiry reminders are claimed before they are sent and released when the e-mail fails, so an
+  overlapping or late run never sends one twice; the chaser only goes to quotes never opened.
+
+### Added (free)
+- **EventBus events:** `QuotationEvent` (exported) for created, requested, updated, sent, viewed, accepted,
+  declined, expired, cancelled, converted, paid, payment, approval, follow-up and deleted, with a quote summary
+  (no token, no internal notes).
+- **Mark as sent** (`POST /quotations/quotes/:id/mark-sent`): the store shared the quote itself; a draft or
+  request opens for the customer without an e-mail.
+- **Validity counted from the send:** a quote keeps its validity period (`validityDays`) and its date starts
+  when it is first sent (or marked as sent). A resend keeps the date; a quote whose date has passed must be
+  extended first.
+- **Staff preview** of the customer page (`GET /quotations/quotes/:id/page`): not counted as an opening, the
+  accept form is switched off.
+- **Server-side PDF** (built in, no dependency): `GET /quotations/quote/:token/pdf` from the customer link
+  (rate-limited, not an opening, never cached), `GET /quotations/quotes/:id/pdf` for staff, a *Download PDF*
+  button on the customer page and an optional attachment on the quote e-mail (Settings → *Attach the quote as
+  a PDF*).
+- **"My quotes"** for signed-in customers: `GET /quotations/my` (shop session, channel from `vendure-token`)
+  lists the customer's own quotes (by account, never by e-mail; drafts hidden; requests as "awaiting price")
+  with quote, PDF and pay links. A request posted while signed in is linked to the account; guest requests are
+  no longer linked to an account by e-mail address.
+- **12-month report** (`GET /quotations/reports/monthly`, Reports tab): created, sent, accepted, win rate and
+  value won per currency per month.
+- **Per-e-mail request throttle** kept in the database (10 an hour per address, across processes and restarts),
+  on top of the per-client limit.
+- **HULO Payments pay link on acceptance:** with *Pay link on acceptance* on (Settings, per channel) the accepted
+  quote becomes a draft order at the quoted total, moves to ArrangingPayment (a free shipping method is picked
+  when the channel has one) and the customer is e-mailed a pay link; staff can also create and e-mail it from
+  the quote. HULO Payments for Vendure is detected at runtime (no dependency); a host can pass its own
+  `payLinks` provider to `init()`. The quote is marked paid when the order's settled payments cover the total.
+  The converted draft order now carries the quote's customer.
+
+### Added (premium)
+- **Quote templates:** save a quote's lines, discounts, VAT, notes, terms, validity and currency (never the
+  customer or internal notes) and start new drafts from them (Templates tab).
+- **Follow-up sequences:** up to three extra e-mails N days after sending while the quote is open and unpaid;
+  each step claimed once, in order, at most one a day per quote, never within a day of the chaser or reminder.
+- **Discount approval:** limits on discount % off list, discount amount and total (per currency). A quote over
+  a limit cannot be sent or marked as sent until an approver approves exactly that version (a hash of lines,
+  discounts, VAT, currency and totals); an edit invalidates the approval. Test sends are never held; without
+  premium the gate is off. Approvers: listed admin e-mails, else any SuperAdmin; the preparer cannot approve
+  their own quote unless they are the only approver and that is allowed.
+- **Webhooks** (up to five): JSON signed with `X-Hulo-Signature: sha256=HMAC(secret, "<timestamp>.<body>")`,
+  Slack and Microsoft Teams presets; public http(s) addresses on standard ports only, checked on save and on
+  every delivery with the connection pinned to the checked address; no redirects; retries with back-off (six
+  attempts); 30-day delivery log with retry and test.
+- **Sales reports** by member of staff and by source, per currency, with a formula-safe CSV export.
+- **Deposits:** a percentage (optionally only above a per-currency threshold, or per quote) taken first, then
+  the balance, as two pay links on the same order. Deposit + balance = the quoted total exactly in minor units
+  (zero-decimal currencies in whole units); every link is claimed before it is created; the quote is paid only
+  when the balance settles. A deposit already taken is completed whatever the licence state.
+
+### Compatibility
+- New tables `quotation_template`, `quotation_followup`, `quotation_approval`, `quotation_webhook_log`,
+  `quotation_deposit` and new nullable / defaulted columns, created on start-up on MySQL, MariaDB and
+  PostgreSQL. Tested with Vendure 3.8.2; `@vendure/core >=3.5.0 <4.0.0`.
+- Pay links need HULO Payments for Vendure exposing `createPayLink(ctx, { orderCode, amount?, currency,
+  description, customerEmail?, returnUrl?, expiresInHours?, reference?, metadata? }) → { url, ref }` on an
+  exported service (`PayLinkService` or `PaymentsService`), or a `payLinks` provider in `init()`.
+
 ## [0.8.6] — 2026-11-13
 
 ### Fixed

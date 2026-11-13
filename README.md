@@ -19,6 +19,13 @@ End-to-end quotation engine for [Vendure](https://www.vendure.io/):
   does not move the quoted total (unless an admin has changed the lines).
 - **Receive requests** from your storefront: customers ask for a quote from
   a basket, product page or form, and it lands in your inbox pre-priced.
+- **Get paid:** a HULO Payments pay link on acceptance (optional deposit,
+  then the balance); the quote is marked paid when the order is.
+- **PDF** of every quote, a staff preview of the customer page, "My quotes"
+  for signed-in customers, a 12-month report and EventBus events.
+- **Premium:** templates, follow-up sequences, discount approval, webhooks
+  (JSON, Slack, Teams), sales reports with CSV, deposits, the weekly report
+  and the set-up checklist.
 
 Works on MySQL, MariaDB and PostgreSQL. Admin UI included (Quotes,
 editor with catalogue search, Settings, a Help drawer and a set-up
@@ -83,14 +90,92 @@ await fetch('https://shop.example.com/quotations/request', {
 
 The quote appears under **Sales → Quotations** as *requested*; price any
 free-text lines, then **Send to customer**. Turn requests off per channel in
-Settings. Requests are throttled (10 an hour per client) and a hidden
-`website` field discards bots.
+Settings. Requests are throttled (10 an hour per client and 10 an hour per e-mail
+address, the latter counted in the database) and a hidden `website` field
+discards bots. A request posted with the customer's shop session (cookie or
+bearer token) is linked to their account and shows under "My quotes"; guest
+requests are never linked by e-mail address.
+
+## "My quotes" for signed-in customers
+
+```ts
+const res = await fetch('https://shop.example.com/quotations/my', {
+  headers: { authorization: `Bearer ${shopToken}`, 'vendure-token': CHANNEL_TOKEN },
+});
+// → { items: [{ reference, status, statusLabel, date, validUntil, totalPence, currency,
+//              url, pdfUrl, payUrl, paid, canRespond }] }   (401 when not signed in)
+```
+
+Only quotes linked to the customer's account are listed (staff link them with
+the customer picker); drafts are never shown.
+
+## PDF
+
+`GET /quotations/quote/:token/pdf` (the customer link, rate-limited, never
+cached, does not count as opening the quote) and `GET /quotations/quotes/:id/pdf`
+(admin). Built in, no dependency: A4, Helvetica, Western European text
+(other scripts print as "?"; the customer page shows every language). Turn on
+**Settings → Attach the quote as a PDF** to attach it to the quote e-mail.
+
+## Pay links and deposits
+
+With HULO Payments for Vendure installed (or your own provider passed as
+`payLinks` in `init()`), an accepted quote can be paid online: the quote
+becomes a draft order at the quoted total, the order moves to
+ArrangingPayment (a free shipping method is chosen when the channel has one;
+otherwise the admin is told what is missing), and the customer gets a pay
+link. Turn on **Settings → Pay link on acceptance** to do this the moment the
+customer accepts, or use **Create pay link** on the quote. The quote is marked
+paid when the order's settled payments cover the quoted total. Quotations
+works the same with or without HULO Payments.
+
+```ts
+QuotationsPlugin.init({
+  payLinks: { create: async (ctx, { orderCode, amount, currency, description, reference }) => ({ url, ref }) },
+});
+```
+
+**Deposits (premium):** set a percentage (and optionally a per-currency
+threshold, e.g. `GBP 1000, EUR 1200`) or a per-quote override. The customer
+pays the deposit link first, then the balance link, both on the same order;
+deposit + balance equal the quoted total exactly.
+
+## EventBus events
+
+```ts
+import { QuotationEvent } from '@huloglobal/vendure-plugin-quotations';
+eventBus.ofType(QuotationEvent).pipe(filter(e => e.type === 'accepted')).subscribe(e => { /* e.quote, e.detail, e.actor */ });
+```
+
+Types: `created`, `requested`, `updated`, `sent`, `viewed`, `accepted`,
+`declined`, `expired`, `cancelled`, `converted`, `paid`, `payment`,
+`approval`, `followup`, `deleted`.
+
+## Premium features
+
+- **Templates** (Templates tab): save a quote's lines, discounts, VAT, notes,
+  terms, validity and currency; start new drafts from them.
+- **Follow-up sequences** (Settings): up to three e-mails N days after
+  sending, while the quote is open and unpaid.
+- **Discount approval** (Settings): a quote whose discount off list (percent
+  or amount) or total is over a limit cannot be sent or marked as sent until
+  an approver approves that exact version; any edit needs a new approval.
+- **Webhooks** (Settings, up to five): JSON (signed
+  `X-Hulo-Signature: sha256=HMAC-SHA256(secret, "<X-Hulo-Timestamp>.<body>")`),
+  Slack or Microsoft Teams. Events: request created, quote sent, opened,
+  accepted, declined, paid, expired, converted, approval requested. Public
+  addresses only, retries with back-off, a 30-day delivery log.
+- **Sales reports** (Reports tab) by member of staff and by source, per
+  currency, with a CSV export.
+- **Deposits**, the **weekly report** and the **set-up checklist**.
 
 ## Admin UI
 
 **Sales → Quotations** (requires the `ReadSettings` permission; writes need
-`UpdateSettings`). The page has three tabs — Quotes (inbox, KPIs, detail
-and activity trail), the step-by-step editor, and Settings — plus a
+`UpdateSettings`). The page has five tabs — Quotes (inbox, KPIs per
+currency, detail with payment, deposit and approval, activity trail), the
+step-by-step editor, Reports (12 months; sales by staff and source),
+Templates, and Settings — plus a
 **Help** button in the header that opens a three-step drawer (New quote →
 Send → Convert).
 
@@ -99,6 +184,10 @@ quotes sent, accepted and value won, the licence notice when one applies,
 and a link into the page.
 
 ## Weekly report, setup checklist and dashboard widget
+
+The weekly report and the set-up checklist are **premium** (licence or the
+14-day evaluation). Without premium the report is not sent and the checklist
+is not shown; their settings are kept and they resume when a licence is active.
 
 **Set-up checklist.** The top of the Quotes tab shows what is left to do,
 each item checked against the real state: an email server reachable
@@ -134,11 +223,16 @@ Endpoints (admin session): `GET /quotations/setup`,
 
 ## Licensing
 
-Unlicensed installs run in the free tier; the 14-day free trial (card required) is started from the admin banner. Afterwards the
-plugin drops to the free tier: drafting, pricing and previews stay free —
-**sending, chasers and order conversion require a licence** from
-https://huloglobal.com/vendure-plugins/quotations/.
+Unlicensed installs run in the free tier, with a 14-day evaluation of the
+premium features (no card). **Free:** building, sending, test sends, mark as
+sent, the customer page with signature, PDF, storefront requests, "My quotes",
+the chaser and expiry reminder, auto-expiry, pay links on acceptance, KPIs,
+the 12-month report and EventBus events. **Premium** (licence from
+https://huloglobal.com/vendure-plugins/quotations/): converting to a draft
+order from the admin, templates, follow-up sequences, discount approval,
+webhooks, sales reports with CSV, deposits, the weekly report and the set-up
+checklist.
 
 ## Buying a licence
 
-Pick monthly or annual on the plugin's admin banner and click **Start 14-day free trial** (card required, nothing charged until day 15, cancel any time), or choose lifetime — checkout opens in a new tab and the key installs itself within a minute. You can also buy at https://elite.charity/licence/buy/vendure-plugin-quotations and paste the emailed key into the admin.
+Pick monthly or annual on the plugin's admin banner and click **Subscribe** (cancel any time), or choose lifetime — checkout opens in a new tab and the key installs itself within a minute. You can also buy at https://elite.charity/licence/buy/vendure-plugin-quotations and paste the emailed key into the admin.
