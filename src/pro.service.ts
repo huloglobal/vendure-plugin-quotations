@@ -5,6 +5,7 @@ import * as crypto from 'crypto';
 import { approvalConfigured, approvalGateMessage, approvalHash, approvalReasons, approvalStatus, ApprovalStatus, canDecide } from './approvals';
 import { csvAmount, csvLine } from './csv';
 import { formatMoney } from './pricing';
+import { staffMail } from './emails';
 import { activeSteps, defaultProSettings, ProSettings, sanitizeProSettings, TRAIL_TO_WEBHOOK, WEBHOOK_EVENTS } from './pro-settings';
 import { QuotationService } from './quotation.service';
 import {
@@ -249,7 +250,7 @@ export class QuotationProService implements OnModuleInit {
         const q = await this.core.getQuote(quoteId);
         const open = q && ['sent', 'viewed'].includes(q.status) && !q.paidAt && q.customerEmail
             && (!q.validUntil || new Date(q.validUntil).getTime() > Date.now());
-        const res = open ? await this.core.emailCustomer(q, await this.core.getConfig(q.channelId), st.subject, st.body) : { ok: false };
+        const res = open ? await this.core.emailCustomer(q, await this.core.getConfig(q.channelId), st.subject, st.body, { kind: 'followup' }) : { ok: false };
         if (!res.ok) {
             await this.db.query(`DELETE FROM quotation_followup WHERE quoteId = ? AND step = ? AND state = 'sending'`, [quoteId, st.n]);
             return false;
@@ -331,9 +332,19 @@ export class QuotationProService implements OnModuleInit {
         const approvers = (await this.approverEmails()).filter(e => e !== preparer || (s.approvers.length === 1 && s.approvalSelfSole));
         const cur = String(q.currency || 'GBP');
         const subject = `Approval needed: quote ${q.reference} (${formatMoney(Number(q.totalPence), cur)})`;
-        void this.core.mailStaff(approvers, subject,
-            `${actor} asks for approval of quote ${q.reference} for ${q.customerCompany || q.customerName || 'a customer'} (${formatMoney(Number(q.totalPence), cur)}): ${why}.\n\n` +
-            `Open the quote to approve or reject it. It cannot be sent until it is approved.${this.adminUrl() ? `\n\n${this.adminUrl()}?quote=${q.id}` : ''}`);
+        const cfg = await this.core.getConfig(q.channelId).catch(() => null);
+        void this.core.mailStaff(approvers, subject, staffMail(cfg, {
+            heading: `Approval needed: quote ${q.reference}`,
+            intro: `${actor} asks for approval of this quote. It cannot be sent until it is approved.`,
+            rows: [
+                { label: 'Quotation', value: String(q.reference || ''), mono: true },
+                { label: 'Customer', value: String(q.customerCompany || q.customerName || 'a customer') },
+                { label: 'Total', value: formatMoney(Number(q.totalPence), cur) },
+            ],
+            list: { title: 'Why it needs approval', items: reasons },
+            outro: 'Open the quote to approve or reject it.',
+            button: this.core.quoteAdminUrl(q.id) ? { url: this.core.quoteAdminUrl(q.id), label: 'Review the quote' } : undefined,
+        }));
     }
 
     /**
@@ -360,9 +371,13 @@ export class QuotationProService implements OnModuleInit {
         await this.core.logEvent(quoteId, 'approval', `${approve ? 'Discount approved' : 'Discount approval rejected'}${clean ? ` — ${clean}` : ''}`, approver.email);
         const to = String(q.preparedByEmail || row.requestedBy || '').toLowerCase();
         const by = approver.name || approver.email;
-        void this.core.mailStaff([to], approve ? `Approved: quote ${q.reference} can be sent` : `Not approved: quote ${q.reference}`,
-            (approve ? `${by} approved quote ${q.reference}. You can send it now.` : `${by} rejected the discount on quote ${q.reference}. Change the quote and request approval again.`) +
-            (clean ? `\n\nComment: ${clean}` : ''));
+        const cfg = await this.core.getConfig(q.channelId).catch(() => null);
+        void this.core.mailStaff([to], approve ? `Approved: quote ${q.reference} can be sent` : `Not approved: quote ${q.reference}`, staffMail(cfg, {
+            heading: approve ? `Quote ${q.reference} approved` : `Quote ${q.reference} not approved`,
+            intro: approve ? `${by} approved quote ${q.reference}. You can send it now.` : `${by} rejected the discount on quote ${q.reference}. Change the quote and request approval again.`,
+            note: clean ? { title: 'Comment', text: clean } : undefined,
+            button: this.core.quoteAdminUrl(q.id) ? { url: this.core.quoteAdminUrl(q.id), label: 'Open the quote' } : undefined,
+        }));
     }
 
     /** Quotes waiting for a decision (newest request first) that are still on the version asked about. */

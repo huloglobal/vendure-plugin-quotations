@@ -5,6 +5,38 @@ documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) and this project
 adheres to [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.10.0] — 2026-11-16
+
+### Changed
+- **Every e-mail restyled to one shared design:** a 600px white card on a light grey background, the store's
+  logo (or its name) over a 3px accent bar, a clear heading, the quote's reference, validity and total in a
+  summary box, a button, a "Kind regards" sign-off with the store's reply-to address, and a footer strip with
+  the store's address, phone, website and footer note. Inline styles and tables only, every value escaped,
+  and every message now has a plain-text part. It uses the existing **Accent colour**, **Logo URL** and
+  footer settings, so nothing needs setting up. Restyled: the quote e-mail, test sends (now with a "Test
+  send" warning box), the chaser, the expiry reminder (its heading names the date), follow-up steps, the
+  pay-link e-mails for the whole amount, a deposit or the balance (the pay button plus a secondary "View
+  your quotation" button, and the amount due now), and the request acknowledgement (which had no HTML
+  part). Store notifications (new request, first view, accepted, declined) and discount-approval requests
+  and outcomes use the same design, more compact; they were plain text. The weekly report uses the shared
+  design from the licence SDK 0.15.7 with the store's logo and accent colour.
+- Your own e-mail templates are used as they are: the summary box and button go where the template has the
+  quote link on a line of its own (else before its sign-off), and no second sign-off is added when the
+  template has one.
+- Default texts: British English, "Kind regards", "e-mail"; the request acknowledgement no longer promises
+  a reply "usually within one working day" (nothing in the plugin ensures that). Stored templates are not
+  changed.
+- Licence SDK `^0.15.7`; dev dependencies refreshed to the latest minor versions (TypeScript 5.9, Vitest
+  2.1, @types/nodemailer 6.4). Held back: TypeScript 7, Vitest 5 (the monorepo harness pins Vitest 2) and
+  @types/nodemailer 8 (the types for nodemailer 8+, while the peer range starts at 6).
+
+### Fixed
+- The plain-text part of the pay-link e-mails had no link (it said "with the button below"); it now carries
+  the pay link and the quote link.
+- The public quote page and the accept/decline form are rate limited per client address (120 page views
+  and 20 responses a minute; 429 after that), as the PDF download already was.
+- Store notification subjects are kept to one line whatever the requester typed.
+
 ## [0.9.0] — 2026-11-13
 
 Parity with HULO Quotations for WordPress (free 0.1.4 and Pro).

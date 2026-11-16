@@ -51,7 +51,7 @@ const ctx = (allowed = true): any => ({ channelId: 1, activeUserId: 1, userHasPe
 describe('GET /quotations/quote/:token (customer page)', () => {
     it('sends the quote page with Cache-Control: private, no-store', async () => {
         const { res, headers } = fakeRes();
-        await controller().publicQuote('good-token', res);
+        await controller().publicQuote({ ip: '203.0.113.1' } as any, 'good-token', res);
         expect(res.statusCode).toBe(200);
         expect(String(res.body)).toContain('Q-2026-0007');
         expect(String(res.body)).toContain('Download PDF');
@@ -60,7 +60,7 @@ describe('GET /quotations/quote/:token (customer page)', () => {
 
     it('sends it on the not-found page too', async () => {
         const { res, headers } = fakeRes();
-        await controller().publicQuote('unknown-token', res);
+        await controller().publicQuote({ ip: '203.0.113.1' } as any, 'unknown-token', res);
         expect(res.statusCode).toBe(404);
         expect(headers['cache-control']).toBe('private, no-store');
     });
@@ -69,9 +69,26 @@ describe('GET /quotations/quote/:token (customer page)', () => {
 describe('POST /quotations/quote/:token (accept or decline)', () => {
     it('sends the confirmation page with Cache-Control: private, no-store', async () => {
         const { res, headers } = fakeRes();
-        await controller().publicRespond('good-token', { action: 'accept', name: 'Ada Lovelace', v: 'x' }, res);
+        await controller().publicRespond({ ip: '203.0.113.1' } as any, 'good-token', { action: 'accept', name: 'Ada Lovelace', v: 'x' }, res);
         expect(res.statusCode).toBe(200);
         expect(String(res.body)).toContain('your acceptance has been recorded');
+        expect(headers['cache-control']).toBe('private, no-store');
+    });
+});
+
+describe('public quote routes are rate limited per client', () => {
+    it('answers 429 (still private, no-store) once a client exceeds the accept/decline limit', async () => {
+        const c = controller();
+        let last: any = null;
+        for (let i = 0; i < 21; i++) {
+            const { res } = fakeRes();
+            await c.publicRespond({ ip: '198.51.100.20' } as any, 'unknown-token', { action: 'decline' }, res);
+            last = res;
+        }
+        expect(last.statusCode).toBe(429);
+        const { res, headers } = fakeRes();
+        await c.publicRespond({ ip: '198.51.100.21' } as any, 'unknown-token', { action: 'decline' }, res);
+        expect(res.statusCode).not.toBe(429);
         expect(headers['cache-control']).toBe('private, no-store');
     });
 });

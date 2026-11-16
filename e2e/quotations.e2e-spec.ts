@@ -206,6 +206,11 @@ run('@huloglobal/vendure-plugin-quotations (MariaDB)', () => {
         expect(ack.text).not.toContain('evil.example');
         expect(ack.text).not.toContain('Claim your prize');
         expect(ack.text).not.toContain('URGENT');
+        // The shared e-mail design, with nothing the requester typed in the HTML either.
+        expect(ack.html).toContain('We have received your quote request');
+        expect(ack.html).toContain('border-bottom:3px solid');
+        expect(ack.html).not.toContain('evil.example');
+        expect(ack.html).not.toContain('Claim your prize');
         // A second (and third) request to the same address is recorded but not acknowledged again.
         expect((await postRequest({ email: target, name: 'Again', message: 'visit http://evil.example/2' })).status).toBe(200);
         expect((await postRequest({ email: target.toUpperCase(), name: 'Again', message: 'visit http://evil.example/3' })).status).toBe(200);
@@ -639,6 +644,12 @@ run('@huloglobal/vendure-plugin-quotations (MariaDB)', () => {
         const got = mails.filter(m => m.to === 'follow@example.org');
         expect(got.length).toBe(before + 1);
         expect(got[got.length - 1].subject).toBe(`Still keen on ${q.reference}?`);
+        // Quote and follow-up e-mails: the shared design, with a plain-text part that keeps the quote link.
+        const sent = got[got.length - 2];
+        expect(sent.html).toContain(`Your quotation ${q.reference}`);
+        expect(sent.html).toContain('max-width:600px');
+        expect(sent.text).toContain(`/quotations/quote/${q.token}`);
+        expect(got[got.length - 1].text).toContain(`/quotations/quote/${q.token}`);
         expect(await pro().followUpsSent(q.id)).toEqual([1]);
         await pro().saveSettings({ followups: [] });
     });
@@ -739,6 +750,8 @@ run('@huloglobal/vendure-plugin-quotations (MariaDB)', () => {
             expect(payLinks[n]).toMatchObject({ amount: undefined, currency: 'USD', reference: q.reference });
             for (let i = 0; i < 40 && !mails.some(m => m.to === 'buyer@example.org' && /^Pay /.test(m.subject)); i++) await sleep(50);
             expect(mails.some(m => m.to === 'buyer@example.org' && m.html.includes(after.payUrl))).toBe(true);
+            // The plain-text part carries the pay link too (before 0.10.0 it said "the button below" with no link).
+            expect(mails.some(m => m.to === 'buyer@example.org' && /^Pay /.test(m.subject) && m.text.includes(after.payUrl))).toBe(true);
             const ctx = await adminCtx();
             const order: any = await server.app.get(OrderService).findOne(ctx, after.convertedOrderId);
             expect(order.state).toBe('ArrangingPayment');

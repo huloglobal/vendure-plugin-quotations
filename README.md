@@ -109,6 +109,26 @@ const res = await fetch('https://shop.example.com/quotations/my', {
 Only quotes linked to the customer's account are listed (staff link them with
 the customer picker); drafts are never shown.
 
+## E-mails
+
+Every message the plugin sends shares one design: a 600px white card, your
+logo (or business name) over a 3px bar in your accent colour, a heading, the
+quote's reference, validity and total in a summary box, a button, a "Kind
+regards" sign-off with your reply-to address, and a footer strip with your
+address, phone, website and footer note. Inline styles only, with a
+plain-text part. It is set from **Settings** (business name, logo URL, accent
+colour, reply-to, address, phone, website, footer note); nothing extra.
+
+- **To customers:** the quote, test sends (marked "Test send"), the chaser,
+  the expiry reminder, follow-up steps, pay-link e-mails (whole amount,
+  deposit or balance) and the request acknowledgement. Your subject and body
+  templates are used as written; the summary box and button go where the
+  body has `{{quoteUrl}}` on a line of its own, else before your sign-off.
+- **To your team (compact):** new request, first view, accepted, declined,
+  approval requested, approved or not.
+- **Weekly report:** the licence SDK's report layout with your logo and
+  accent colour.
+
 ## PDF
 
 `GET /quotations/quote/:token/pdf` (the customer link, rate-limited, never

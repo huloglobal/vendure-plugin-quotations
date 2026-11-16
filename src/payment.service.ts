@@ -298,7 +298,10 @@ export class QuotationPaymentService implements OnModuleInit, OnApplicationBoots
             : st.due === 'balance'
                 ? `Hi {{customerName}},\n\nThank you for your deposit for quotation {{reference}}. The balance of ${amount} is now due, and you can pay it securely online with the button below.\n\nBest regards,\n{{staffName}}`
                 : `Hi {{customerName}},\n\nThank you for accepting quotation {{reference}}. You can pay ${amount} securely online with the button below.\n\nBest regards,\n{{staffName}}`;
-        const r = await this.core.emailCustomer(q, cfg, subject, body, { button: { url: st.url, label: `Pay ${amount}` } });
+        const r = await this.core.emailCustomer(q, cfg, subject, body, {
+            button: { url: st.url, label: `Pay ${amount}` }, amountDue: amount,
+            kind: st.due === 'deposit' ? 'pay-deposit' : st.due === 'balance' ? 'pay-balance' : 'pay-full',
+        });
         if (r.ok) await this.core.logEvent(quoteId, 'invoice', `${st.due === 'deposit' ? 'Deposit' : st.due === 'balance' ? 'Balance' : 'Payment'} link (${amount}) e-mailed to ${q.customerEmail}`, actor);
         return r;
     }

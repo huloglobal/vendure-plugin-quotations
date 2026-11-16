@@ -25,7 +25,9 @@ import { pickCatalogueSource, CatalogueSource } from './catalogue-search';
 import { formatMoney, lineTotal, quoteTotals } from './pricing';
 import { quoteVersion } from './quote-version';
 import { orderLinesMatchQuote, quoteSurchargeFor } from './quote-total';
-import { renderQuoteEmailText, renderQuoteEmailHtml, renderQuotePage } from './templates';
+import { renderQuotePage } from './templates';
+import { customerQuoteMail, requestAckMail, staffMail, CustomerKind } from './emails';
+import { EmailField } from './email-layout';
 import { eventQuote, PUBLISHED_EVENT_TYPES, QuotationEvent, QuotationEventType } from './events';
 import { renderQuotePdf } from './pdf';
 import {
@@ -789,21 +791,23 @@ export class QuotationService implements OnModuleInit {
         let body = cfg.emailBody || DEFAULT_CONFIG.emailBody;
         if (kind === 'chaser') {
             subject = `Reminder: quotation {{reference}} from {{businessName}}`;
-            body = 'Hi {{customerName}},\n\nJust a gentle nudge — your quotation {{reference}} for {{total}} is waiting for you:\n\n{{quoteUrl}}\n\nIt stays valid until {{validUntil}}. Any questions, simply reply.\n\nBest regards,\n{{businessName}}';
+            body = 'Hi {{customerName}},\n\nJust a gentle reminder: your quotation {{reference}} for {{total}} is waiting for you:\n\n{{quoteUrl}}\n\nIt stays valid until {{validUntil}}. If you have any questions, simply reply to this e-mail.\n\nKind regards,\n{{businessName}}';
         } else if (kind === 'expiry') {
             subject = `Your quotation {{reference}} expires soon`;
-            body = 'Hi {{customerName}},\n\nA quick heads-up: quotation {{reference}} for {{total}} expires on {{validUntil}}.\n\nAccept it online here:\n\n{{quoteUrl}}\n\nIf the timing does not work, reply and we will extend it.\n\nBest regards,\n{{businessName}}';
+            body = 'Hi {{customerName}},\n\nA quick reminder: quotation {{reference}} for {{total}} expires on {{validUntil}}.\n\nYou can accept it online here:\n\n{{quoteUrl}}\n\nIf the timing does not work for you, reply and we will extend it.\n\nKind regards,\n{{businessName}}';
         }
-        return this.emailCustomer(q, cfg, subject, body, { to: overrideTo, test: !!overrideTo, attachPdf: cfg.attachPdf });
+        return this.emailCustomer(q, cfg, subject, body, { to: overrideTo, test: !!overrideTo, attachPdf: cfg.attachPdf, kind });
     }
 
     /**
      * One e-mail to the customer (or `to`, for a test), as the member of staff
      * who prepared the quote: their name fronts the From header and replies go
-     * straight to them. Templates use {{placeholders}} (see emailVars).
+     * straight to them. Templates use {{placeholders}} (see emailVars). The
+     * template text sits in the shared e-mail design (emails.ts) with the
+     * quote's summary and button; a plain-text part goes with it.
      */
     async emailCustomer(q: any, cfg: QuoteChannelConfig, subjectTpl: string, bodyTpl: string,
-        opts: { to?: string; test?: boolean; attachPdf?: boolean; button?: { url: string; label: string }; vars?: Record<string, string> } = {}): Promise<{ ok: boolean; reason?: string }> {
+        opts: { to?: string; test?: boolean; attachPdf?: boolean; button?: { url: string; label: string }; vars?: Record<string, string>; kind?: CustomerKind; amountDue?: string } = {}): Promise<{ ok: boolean; reason?: string }> {
         const smtp = this.smtpSettings();
         if (!smtp) return { ok: false, reason: 'SMTP is not configured (SMTP_SERVER / SMTP_USER env or plugin options)' };
         const url = this.quoteUrl(q.token);
@@ -814,13 +818,17 @@ export class QuotationService implements OnModuleInit {
             const senderName = q.preparedByName
                 ? (cfg.businessName ? `${q.preparedByName} — ${cfg.businessName}` : q.preparedByName)
                 : (cfg.businessName || '');
+            const mail = customerQuoteMail({
+                q, cfg, kind: opts.kind || (opts.button ? 'custom' : 'quote'), body: render(bodyTpl), quoteUrl: url,
+                test: opts.test, button: opts.button, amountDue: opts.amountDue,
+            });
             await this.sendWithDeadline(transporter, {
                 from: senderName ? `"${senderName.replace(/["\r\n]/g, "'")}" <${smtp.from}>` : smtp.from,
                 to: opts.to || q.customerEmail,
                 replyTo: q.preparedByEmail || cfg.replyTo || undefined,
                 subject: ((opts.test ? '[TEST] ' : '') + render(subjectTpl)).replace(/[\r\n]+/g, ' '),
-                text: renderQuoteEmailText(render(bodyTpl)),
-                html: renderQuoteEmailHtml(render(bodyTpl), q, cfg, opts.button?.url || url, opts.button?.label),
+                text: mail.text,
+                html: mail.html,
                 attachments: opts.attachPdf
                     ? [{ filename: `Quotation-${String(q.reference).replace(/[^A-Za-z0-9._-]/g, '_')}.pdf`, content: renderQuotePdf(q, cfg, url), contentType: 'application/pdf' }]
                     : undefined,
@@ -831,13 +839,14 @@ export class QuotationService implements OnModuleInit {
         }
     }
 
-    /** A plain-text note to members of staff (approvals). Never throws. */
-    async mailStaff(to: string[], subject: string, text: string): Promise<boolean> {
+    /** A note to members of staff (approvals), in the compact e-mail design. Never throws. */
+    async mailStaff(to: string[], subject: string, mail: { html: string; text: string } | string): Promise<boolean> {
         const smtp = this.smtpSettings();
         const list = [...new Set(to.map(t => String(t || '').trim().toLowerCase()).filter(t => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(t)))].slice(0, 50);
         if (!smtp || !list.length) return false;
+        const body = typeof mail === 'string' ? { text: mail } : mail;
         try {
-            await this.sendWithDeadline(this.transporter(smtp), { from: smtp.from, to: list.join(', '), subject: subject.replace(/[\r\n]+/g, ' '), text });
+            await this.sendWithDeadline(this.transporter(smtp), { from: smtp.from, to: list.join(', '), subject: subject.replace(/[\r\n]+/g, ' '), ...body });
             return true;
         } catch (e: any) {
             Logger.warn(`staff e-mail failed: ${e?.message}`, loggerCtx);
@@ -845,8 +854,14 @@ export class QuotationService implements OnModuleInit {
         }
     }
 
-    /** Fire-and-forget notification to the merchant on accept/decline. */
-    private async notifyMerchant(q: any, cfg: QuoteChannelConfig, subject: string, text: string): Promise<void> {
+    /** The admin link to one quote, when the admin URL is known. */
+    quoteAdminUrl(quoteId: number): string {
+        const base = this.adminUrl();
+        return base ? `${base}?quote=${quoteId}` : '';
+    }
+
+    /** Fire-and-forget notification to the merchant (request, first view, accept/decline). */
+    private async notifyMerchant(q: any, cfg: QuoteChannelConfig, subject: string, mail: { html: string; text: string }): Promise<void> {
         const smtp = this.smtpSettings();
         // The preparing member of staff always hears about it; the channel
         // notify address is copied in when it differs.
@@ -854,10 +869,26 @@ export class QuotationService implements OnModuleInit {
         const to = targets.join(', ');
         if (!smtp || !to) return;
         try {
-            await this.sendWithDeadline(this.transporter(smtp), { from: smtp.from, to, subject, text });
+            await this.sendWithDeadline(this.transporter(smtp), { from: smtp.from, to, subject: subject.replace(/[\r\n]+/g, ' '), text: mail.text, html: mail.html });
         } catch (e: any) {
             Logger.warn(`merchant notification failed: ${e.message}`, loggerCtx);
         }
+    }
+
+    /** The rows every store notification about a quote shows. */
+    private quoteRows(q: any, extra: EmailField[] = []): EmailField[] {
+        return [
+            { label: 'Quotation', value: String(q.reference || ''), mono: true },
+            { label: 'Customer', value: [q.customerName, q.customerEmail ? `<${q.customerEmail}>` : ''].filter(Boolean).join(' ') },
+            { label: 'Company', value: String(q.customerCompany || '') },
+            { label: 'Total', value: formatMoney(q.totalPence, q.currency) },
+            ...extra,
+        ];
+    }
+
+    private adminButton(q: any, label = 'Open the quote') {
+        const url = this.quoteAdminUrl(Number(q.id));
+        return url ? { url, label } : undefined;
     }
 
     // ── Customer actions ────────────────────────────────────────────────
@@ -874,9 +905,12 @@ export class QuotationService implements OnModuleInit {
                 await this.logEvent(q.id, 'viewed', 'Opened by the customer', q.customerEmail);
                 const cfg = await this.getConfig(q.channelId);
                 if (cfg.notifyOnView) {
-                    void this.notifyMerchant(q, cfg,
-                        `Quote ${q.reference} was just opened`,
-                        `${q.customerName} <${q.customerEmail}> opened quote ${q.reference} (${formatMoney(q.totalPence, q.currency)}) for the first time — a good moment to follow up.`);
+                    void this.notifyMerchant(q, cfg, `Quote ${q.reference} was just opened`, staffMail(cfg, {
+                        heading: `Quote ${q.reference} was just opened`,
+                        intro: `${q.customerName || q.customerEmail} opened the quote for the first time. This is a good moment to follow up.`,
+                        rows: this.quoteRows(q),
+                        button: this.adminButton(q),
+                    }));
                 }
             }
         }
@@ -915,12 +949,14 @@ export class QuotationService implements OnModuleInit {
             ? `Accepted by "${cleanName}"${cleanComment ? ` — ${cleanComment}` : ''}`
             : `Declined${cleanComment ? ` — ${cleanComment}` : ''}`, q.customerEmail);
         const cfg = await this.getConfig(q.channelId);
-        void this.notifyMerchant(q, cfg,
-            `Quote ${q.reference} ${status} — ${formatMoney(q.totalPence, q.currency)}`,
-            `${q.customerName} <${q.customerEmail}> ${status} quote ${q.reference} (${formatMoney(q.totalPence, q.currency)}).` +
-            (action === 'accept' ? `\nSigned: ${cleanName}` : '') +
-            (cleanComment ? `\nComment: ${cleanComment}` : '') +
-            `\n\nAdmin: open the Quotations page to ${action === 'accept' ? 'convert it to an order' : 'follow up'}.`);
+        void this.notifyMerchant(q, cfg, `Quote ${q.reference} ${status} — ${formatMoney(q.totalPence, q.currency)}`, staffMail(cfg, {
+            heading: `Quote ${q.reference} ${status}`,
+            intro: `${q.customerName || q.customerEmail} ${status} quote ${q.reference}.`,
+            rows: this.quoteRows(q, action === 'accept' ? [{ label: 'Signed by', value: cleanName }] : []),
+            note: cleanComment ? { title: 'Their comment', text: cleanComment } : undefined,
+            outro: action === 'accept' ? 'Open the quote in Admin → Quotations to convert it to an order.' : 'Open the quote in Admin → Quotations to follow up.',
+            button: this.adminButton(q),
+        }));
         return { ok: true, quote: await this.getQuote(q.id) };
     }
 
@@ -1182,10 +1218,21 @@ export class QuotationService implements OnModuleInit {
         await this.logEvent(q.id, 'requested', `Requested by the customer via ${source}${message ? ` — "${message.slice(0, 200)}"` : ''}`, email);
         const summary = lines.map(l => `${l.quantity} × ${l.description}${l.unitPricePence ? ` @ ${formatMoney(l.unitPricePence, q.currency)}` : ''}`).join('\n');
         const indicative = lines.some(l => l.unitPricePence > 0) ? ` — indicative ${formatMoney(q.totalPence, q.currency)} at list` : '';
-        void this.notifyMerchant(q, cfg,
-            `New quote request ${q.reference} from ${q.customerCompany || q.customerName}`,
-            `${q.customerName} <${email}>${q.customerCompany ? ` (${q.customerCompany})` : ''}${q.customerPhone ? `, ${q.customerPhone}` : ''} asked for a quote via ${source}${indicative}.\n\n` +
-            `${summary}\n\n${message ? `Message:\n${message}\n\n` : ''}Admin: open Quotations → ${q.reference}, price it and click Send.`);
+        void this.notifyMerchant(q, cfg, `New quote request ${q.reference} from ${q.customerCompany || q.customerName}`, staffMail(cfg, {
+            heading: `New quote request ${q.reference}`,
+            intro: `${q.customerName || email} asked for a quote via ${source}${indicative}.`,
+            rows: [
+                { label: 'Reference', value: String(q.reference || ''), mono: true },
+                { label: 'Name', value: String(q.customerName || '') },
+                { label: 'E-mail', value: email },
+                { label: 'Company', value: String(q.customerCompany || '') },
+                { label: 'Phone', value: String(q.customerPhone || '') },
+            ],
+            list: { title: 'Requested', items: summary ? summary.split('\n') : [] },
+            note: message ? { title: 'Message', text: message } : undefined,
+            outro: `Open Quotations → ${q.reference}, price it and click Send.`,
+            button: this.adminButton(q, 'Price the request'),
+        }));
         // The endpoint is public, so the acknowledgement must not relay anything the requester typed (name,
         // free-text lines, message) to an address they chose: it lists catalogue lines by their catalogue name only.
         const catalogueLines = lines.filter(l => l.productVariantId && l.unitPricePence > 0);
@@ -1230,7 +1277,7 @@ export class QuotationService implements OnModuleInit {
             // Not the requester-supplied name: anyone can post any name for any address.
             customerName: 'there', reference: q.reference, businessName: cfg.businessName || '', summary,
         };
-        const text = String(cfg.requestAckBody).replace(/\{\{\s*(\w+)\s*\}\}/g, (_m, k) => vars[k] ?? '');
+        const mail = requestAckMail(q, cfg, String(cfg.requestAckBody).replace(/\{\{\s*(\w+)\s*\}\}/g, (_m, k) => vars[k] ?? ''));
         try {
             const transporter = this.transporter(smtp);
             await this.sendWithDeadline(transporter, {
@@ -1238,7 +1285,8 @@ export class QuotationService implements OnModuleInit {
                 to,
                 replyTo: cfg.replyTo || cfg.notifyEmail || undefined,
                 subject: `We've received your quote request (${q.reference})`,
-                text,
+                text: mail.text,
+                html: mail.html,
             });
             await this.logEvent(q.id, 'ack', `Acknowledgement emailed to ${q.customerEmail}`);
         } catch (e: any) {
@@ -1433,7 +1481,7 @@ export class QuotationService implements OnModuleInit {
             quoteUrl: url,
         };
         const render = (t: string) => t.replace(/\{\{(\w+)\}\}/g, (_m, k) => vars[k] ?? '');
-        return { ok: true, html: renderQuoteEmailHtml(render(cfg.emailBody || DEFAULT_CONFIG.emailBody), q, cfg, url) };
+        return { ok: true, html: customerQuoteMail({ q, cfg, kind: 'quote', body: render(cfg.emailBody || DEFAULT_CONFIG.emailBody), quoteUrl: url }).html };
     }
 
     /** Extend an open (or expired) quote's validity; expired quotes revive. */
@@ -1810,10 +1858,15 @@ export class QuotationService implements OnModuleInit {
         const tips: DigestTip[] = setup.items.filter(i => !i.done).slice(0, 3)
             .map(i => ({ title: i.label, body: i.hint, url: i.url || adminUrl || undefined, linkLabel: i.url && i.url !== adminUrl ? 'Read how' : 'Open in Admin' }));
         let storeName: string | null = null;
+        let logoUrl: string | null = null;
+        let accentColor: string | null = null;
         try {
             const ch: any = await this.channelService.getDefaultChannel();
             const cfg = await this.getConfig(Number(ch?.id) || 1);
             storeName = cfg.businessName || null;
+            // The report wears the store's own look, as the quote e-mails do.
+            logoUrl = cfg.logoUrl || null;
+            accentColor = cfg.accentColor || null;
         } catch { storeName = null; }
         const status = hooks?.licence() ?? null;
         return {
@@ -1825,6 +1878,8 @@ export class QuotationService implements OnModuleInit {
             adminUrl,
             premiumFeatures: PREMIUM_FEATURES,
             storeName,
+            logoUrl,
+            accentColor,
             settingsHint: 'Change the recipient or stop this weekly report in Admin → Quotations → Settings → Weekly report.',
         };
     }

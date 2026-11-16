@@ -4,6 +4,7 @@ import { Ctx, Permission, RequestContext } from '@vendure/core';
 import { performSelfUpdate, selfUpdateEnv, evalInstanceId, describeLicence, licenceLifecycleNotice, isAdminApiSession } from '@huloglobal/vendure-licence-sdk';
 
 import { noStore } from './no-store';
+import { HitLimiter } from './rate-limit';
 import { QuotationService, PREMIUM_FEATURES } from './quotation.service';
 import { PremiumRequired, QuotationProService } from './pro.service';
 import { QuotationPaymentService } from './payment.service';
@@ -40,28 +41,28 @@ function fail(res: Response, e: any) {
     return res.status(400).json({ error: e?.message || 'failed', message: e?.message || 'failed' });
 }
 
-/** Public PDF downloads: per client, sliding minute. */
+/** Public routes, per client address and sliding minute. */
 const PDF_PER_MINUTE = 20;
+/** Quote page views (a customer re-opening their quote, a printer, a link preview). */
+const PAGE_PER_MINUTE = 120;
+/** Accept / decline posts: a person needs a handful; more is guessing tokens or a loop. */
+const RESPOND_PER_MINUTE = 20;
 
 @Controller('quotations')
 export class QuotationController {
     constructor(private service: QuotationService, private pro: QuotationProService, private payments: QuotationPaymentService) {}
 
-    private pdfHits = new Map<string, number[]>();
+    /** Exposed for tests. */
+    readonly limiter = new HitLimiter();
     private pdfAllowed(key: string): boolean {
-        const now = Date.now();
-        const hits = (this.pdfHits.get(key) || []).filter(t => now - t < 60_000);
-        if (hits.length >= PDF_PER_MINUTE) { this.pdfHits.set(key, hits); return false; }
-        hits.push(now);
-        this.pdfHits.set(key, hits);
-        if (this.pdfHits.size > 5000) for (const [k, v] of this.pdfHits) if (!v.length || now - v[v.length - 1] > 60_000) this.pdfHits.delete(k);
-        return true;
+        return this.limiter.allow('pdf', key, PDF_PER_MINUTE);
     }
 
     // ── Public: the customer quote page ────────────────────────────────
     @Get('quote/:token')
-    async publicQuote(@Param('token') token: string, @Res() res: Response) {
+    async publicQuote(@Req() req: Request, @Param('token') token: string, @Res() res: Response) {
         noStore(res);
+        if (!this.limiter.allow('page', req.ip || 'unknown', PAGE_PER_MINUTE)) return res.status(429).type('text').send('Too many requests — try again in a minute.');
         const q = await this.service.markViewed(String(token || ''));
         if (!q || q.status === 'draft' || q.status === 'requested') return res.status(404).type('html').send(this.notFoundHtml());
         const cfg = await this.service.getConfig(q.channelId);
@@ -97,8 +98,9 @@ export class QuotationController {
     }
 
     @Post('quote/:token')
-    async publicRespond(@Param('token') token: string, @Body() body: any, @Res() res: Response) {
+    async publicRespond(@Req() req: Request, @Param('token') token: string, @Body() body: any, @Res() res: Response) {
         noStore(res);
+        if (!this.limiter.allow('respond', req.ip || 'unknown', RESPOND_PER_MINUTE)) return res.status(429).type('text').send('Too many attempts — try again in a minute.');
         const action = body?.action === 'decline' ? 'decline' : 'accept';
         const result = await this.service.respond(String(token || ''), action, String(body?.name || ''), String(body?.comment || ''), String(body?.v || ''));
         const q = result.quote || (await this.service.getQuoteByToken(String(token || '')));

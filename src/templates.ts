@@ -12,40 +12,6 @@ function fmtDate(d: any): string {
     return dt.toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric' });
 }
 
-export function renderQuoteEmailText(body: string): string {
-    return body;
-}
-
-/** Simple, mail-client-safe HTML wrapper around the (already rendered) body. */
-export function renderQuoteEmailHtml(body: string, q: any, cfg: QuoteChannelConfig, url: string, buttonLabel?: string): string {
-    const accent = cfg.accentColor || '#1d4ed8';
-    const paragraphs = body
-        .split(/\n{2,}/)
-        .map(p => `<p style="margin:0 0 14px;line-height:1.6">${esc(p).replace(/\n/g, '<br>')}</p>`)
-        .join('');
-    return `<!doctype html><html><body style="margin:0;background:#f4f6fb;font-family:Arial,Helvetica,sans-serif;color:#1f2937">
-<div style="max-width:560px;margin:24px auto;background:#ffffff;border-radius:10px;overflow:hidden;border:1px solid #e5e7eb">
-  <div style="background:${esc(accent)};padding:18px 28px">
-    ${cfg.logoUrl ? `<img src="${esc(cfg.logoUrl)}" alt="${esc(cfg.businessName)}" style="max-height:36px">`
-        : `<span style="color:#ffffff;font-size:18px;font-weight:bold">${esc(cfg.businessName || 'Quotation')}</span>`}
-  </div>
-  <div style="padding:26px 28px">
-    ${paragraphs}
-    <table role="presentation" cellpadding="0" cellspacing="0" style="margin:18px 0"><tr><td style="border-radius:8px;background:${esc(accent)}">
-      <a href="${esc(url)}" style="display:inline-block;padding:13px 26px;color:#ffffff;text-decoration:none;font-weight:bold">${esc(buttonLabel || `View & respond to quote ${q.reference}`)} →</a>
-    </td></tr></table>
-    <p style="font-size:12px;color:#6b7280;margin:18px 0 0">Total: <strong>${esc(formatMoney(q.totalPence, q.currency))}</strong> inc. VAT · valid until ${esc(fmtDate(q.validUntil))}</p>
-  </div>
-  <div style="border-top:1px solid #e5e7eb;background:#f8fafc;padding:16px 28px;font-size:11.5px;color:#94a3b8;line-height:1.7">
-    <strong style="color:#64748b">${esc(cfg.businessName || '')}</strong>
-    ${cfg.addressText ? `<br>${esc(cfg.addressText).replace(/\n/g, ', ')}` : ''}
-    ${cfg.phone || cfg.websiteUrl ? `<br>${[cfg.phone ? esc(cfg.phone) : '', cfg.websiteUrl ? `<a href="${esc(cfg.websiteUrl)}" style="color:#64748b">${esc(cfg.websiteUrl.replace(/^https?:\/\//, ''))}</a>` : ''].filter(Boolean).join(' · ')}` : ''}
-    ${cfg.footerNote ? `<br>${esc(cfg.footerNote)}` : ''}
-  </div>
-</div>
-</body></html>`;
-}
-
 /** The public customer-facing quote page (view / accept / decline / print). */
 export interface QuotePageExtras {
     /** HULO Payments (or host) pay link for what is due now */
