@@ -15,8 +15,12 @@ exports.getOptions = getOptions;
 const core_1 = require("@vendure/core");
 const vendure_licence_sdk_1 = require("@huloglobal/vendure-licence-sdk");
 const quotation_service_1 = require("./quotation.service");
+const pro_service_1 = require("./pro.service");
+const payment_service_1 = require("./payment.service");
 const quotation_controller_1 = require("./quotation.controller");
 const crons_1 = require("./crons");
+const quote_total_1 = require("./quote-total");
+const client_ip_1 = require("./client-ip");
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const PKG_VERSION = require('../package.json').version;
 const PKG_NAME = '@huloglobal/vendure-plugin-quotations';
@@ -98,6 +102,7 @@ let QuotationsPlugin = QuotationsPlugin_1 = class QuotationsPlugin {
         this.service = service;
         this.processContext = processContext;
         this.service.setOptions(cachedOptions);
+        this.service.setPremiumCheck(() => QuotationsPlugin_1.hasPremiumAccess());
         // Anonymous 30-day aggregates for the (opt-in) evaluation reminder
         // emails and the daily heartbeat — "you sent N quotes" converts far
         // better than generic copy, and licensed installs keep reporting so
@@ -136,6 +141,8 @@ let QuotationsPlugin = QuotationsPlugin_1 = class QuotationsPlugin {
     }
     static init(options = {}) {
         cachedOptions = options;
+        // A malformed trusted-proxy entry is a configuration error: fail at boot, not per request.
+        (0, client_ip_1.resolveClientIpOptions)(options.trustedClientIp);
         (0, vendure_licence_sdk_1.warnIfIncompatibleVendure)({ pluginPackageName: PKG_NAME, pluginPackageVersion: PKG_VERSION, supportedRange: { min: '3.5.0', max: '4.0.0' } });
         if (!QuotationsPlugin_1.revocation) {
             QuotationsPlugin_1.revocation = new vendure_licence_sdk_1.RevocationChecker(REVOCATION_URL);
@@ -153,16 +160,15 @@ let QuotationsPlugin = QuotationsPlugin_1 = class QuotationsPlugin {
         });
         QuotationsPlugin_1.activeLicenceKey = QuotationsPlugin_1.licenceStatus.valid ? (options.licenceKey || null) : null;
         if (!QuotationsPlugin_1.licenceStatus.valid) {
-            // Unlicensed: register the install (no premium is granted by this; the 14-day
-            // evaluation. All premium paths stay enabled while it runs;
-            // when it ends the plugin drops to the free tier (configure,
-            // preview + test-send only).
+            // Unlicensed: register the install for the 14-day evaluation. All
+            // premium paths stay enabled while it runs; when it ends the plugin
+            // drops to the free tier (quoting, sending, reminders, pay links).
             if (!QuotationsPlugin_1.evalClient) {
                 QuotationsPlugin_1.evalClient = new vendure_licence_sdk_1.EvaluationClient({ packageName: PKG_NAME, packageVersion: PKG_VERSION });
                 QuotationsPlugin_1.evalClient.start();
             }
             // eslint-disable-next-line no-console
-            console.warn(`[${PKG_NAME}] ${QuotationsPlugin_1.licenceStatus.message} — running in the FREE tier — start the 14-day free trial (card required, nothing charged until day 15) from the plugin's admin page`);
+            console.warn(`[${PKG_NAME}] ${QuotationsPlugin_1.licenceStatus.message} — running in the FREE tier — the 14-day evaluation of the premium features runs from the plugin's admin page, no card needed`);
         }
         if (!QuotationsPlugin_1.heartbeat) {
             QuotationsPlugin_1.heartbeat = new vendure_licence_sdk_1.Heartbeat({
@@ -198,7 +204,16 @@ exports.QuotationsPlugin = QuotationsPlugin = QuotationsPlugin_1 = __decorate([
     (0, core_1.VendurePlugin)({
         imports: [core_1.PluginCommonModule],
         controllers: [quotation_controller_1.QuotationController],
-        providers: [quotation_service_1.QuotationService, crons_1.QuotationCrons],
+        providers: [quotation_service_1.QuotationService, pro_service_1.QuotationProService, payment_service_1.QuotationPaymentService, crons_1.QuotationCrons],
+        exports: [quotation_service_1.QuotationService, pro_service_1.QuotationProService, payment_service_1.QuotationPaymentService],
+        // Vendure 3.8+ recalculates draft orders on the way to ArrangingPayment: keep converted quotes at the quoted price.
+        configuration: config => {
+            config.orderOptions.process = [
+                ...(config.orderOptions.process || []),
+                (0, quote_total_1.quotedTotalOrderProcess)(injector => injector.get(quotation_service_1.QuotationService)),
+            ];
+            return config;
+        },
         compatibility: '^3.0.0',
     }),
     __metadata("design:paramtypes", [quotation_service_1.QuotationService, core_1.ProcessContext])

@@ -16,7 +16,7 @@ export interface QuoteLineInput {
     sku?: string;
     description: string;
     quantity: number;
-    /** unit price in minor units (pence) excluding VAT */
+    /** unit price in minor units (pence): excluding VAT, or including it when the quote's `pricesIncludeTax` is set */
     unitPricePence: number;
     /** 0–100, per-line percentage discount */
     lineDiscountPercent?: number;
@@ -34,6 +34,12 @@ export interface QuoteInput {
     internalNotes?: string;
     terms?: string;
     vatRate?: number;
+    /**
+     * Line prices (and a fixed discount) include VAT, as on a Vendure channel
+     * with "prices include tax". Default: the channel's setting for a new
+     * quote, the quote's own setting on an edit.
+     */
+    pricesIncludeTax?: boolean;
     discountType?: DiscountType;
     /** percent (0–100) when discountType=percent, pence when fixed */
     discountValue?: number;
@@ -48,6 +54,8 @@ export interface QuoteInput {
 export interface QuoteChannelConfig {
     channelId: number;
     channelCode?: string;
+    /** read-only, from the Vendure channel: catalogue prices include tax */
+    channelPricesIncludeTax?: boolean;
     numberPrefix: string;
     nextNumber: number;
     defaultValidityDays: number;
@@ -160,4 +168,14 @@ export interface QuotationsPluginOptions {
     payLinks?: import('./pay-links').QuotePayLinkProvider;
     /** Let webhooks reach private / loopback addresses (tests and closed networks only). */
     allowPrivateWebhooks?: boolean;
+    /**
+     * Believe the shopper's address relayed by your storefront's server
+     * (`x-real-client-ip`) on POST /quotations/request, so the per-IP request
+     * limit counts visitors rather than the storefront server. Only when the
+     * request carries `secret` in `secretHeader` (default `x-quotations-proxy`;
+     * a host running HULO Checkout Guard can reuse `x-checkout-guard-proxy`
+     * and its secret) and, if `trustedProxies` is set, comes from one of those
+     * peers. Off by default.
+     */
+    trustedClientIp?: import('./client-ip').QuotationsTrustedClientIpOptions;
 }

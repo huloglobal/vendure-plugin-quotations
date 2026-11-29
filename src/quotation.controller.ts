@@ -12,6 +12,7 @@ import { WEBHOOK_EVENTS } from './pro-settings';
 import { canDecide } from './approvals';
 import { QuotationsPlugin } from './plugin';
 import { renderQuotePage } from './templates';
+import { requestClientIp } from './client-ip';
 
 const PLUGIN_ID = 'vendure-plugin-quotations';
 const BUY_URL = `https://elite.charity/licence/buy/${PLUGIN_ID}`;
@@ -124,12 +125,14 @@ export class QuotationController {
     async publicRequest(@Ctx() ctx: RequestContext, @Req() req: Request, @Body() body: any, @Res() res: Response) {
         const token = String(req.headers['vendure-token'] || body?.channelToken || '');
         const channelId = await this.service.channelIdForToken(token);
-        // req.ip is already the client address (the host trusts its proxy); a header any client can set is not.
-        const clientKey = req.ip || String(body?.email || '');
+        // req.ip (the host's own trust-proxy setting), or the shopper's address relayed by a storefront
+        // server that proved itself with the shared secret (trustedClientIp option); never a bare header.
+        const clientIp = requestClientIp(req as any, this.service.getOptions().trustedClientIp);
+        const clientKey = clientIp || String(body?.email || '');
         try {
             // A signed-in storefront customer's request is linked to their account ("My quotes").
             const customerId = await this.service.customerIdForUser(ctx?.activeUserId as any).catch(() => null);
-            const result = await this.service.createRequest(channelId, body || {}, clientKey, customerId);
+            const result = await this.service.createRequest(channelId, body || {}, clientKey, customerId, clientIp);
             if (!result.ok) return res.status(result.reason?.startsWith('Too many') ? 429 : 400).json({ ok: false, message: result.reason });
             return res.status(200).json({ ok: true, reference: result.reference, message: result.reference ? `Thanks — your request ${result.reference} is with our team.` : 'Thanks — your request is with our team.' });
         } catch (e: any) {

@@ -1,4 +1,5 @@
 import * as crypto from 'crypto';
+import { isInclusive } from './pricing';
 
 /**
  * Fingerprint of everything a customer agrees to when they accept: the
@@ -15,6 +16,8 @@ export function quoteVersion(q: any): string {
         q.customerName || '', q.customerCompany || '', q.notes || '', q.terms || '',
         (q.lines || []).map((l: any) => [l.productVariantId || null, l.sku || '', l.description || '', n(l.quantity),
             n(l.unitPricePence), n(l.lineDiscountPercent), n(l.totalPence)]),
+        // Appended only when set, so the fingerprint of every ex-VAT quote is unchanged.
+        ...(isInclusive(q) ? ['inc-vat'] : []),
     ]);
     return crypto.createHash('sha256').update(payload).digest('hex').slice(0, 32);
 }

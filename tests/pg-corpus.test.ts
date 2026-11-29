@@ -22,10 +22,11 @@ const run = PG_URL ? describe : describe.skip;
 
 /** Vendure/TypeORM-owned tables the plugin queries, as Postgres creates them (quoted camelCase). */
 const VENDURE_STAND_INS = [
-    `CREATE TABLE channel ("id" SERIAL PRIMARY KEY, "code" VARCHAR(255), "token" VARCHAR(255), "defaultLanguageCode" VARCHAR(255), "defaultCurrencyCode" VARCHAR(255))`,
+    `CREATE TABLE channel ("id" SERIAL PRIMARY KEY, "code" VARCHAR(255), "token" VARCHAR(255), "defaultLanguageCode" VARCHAR(255), "defaultCurrencyCode" VARCHAR(255), "pricesIncludeTax" BOOLEAN, "defaultTaxZoneId" INT)`,
+    `CREATE TABLE tax_rate ("id" SERIAL PRIMARY KEY, "name" VARCHAR(255), "enabled" BOOLEAN, "value" NUMERIC(5,2), "categoryId" INT, "zoneId" INT, "customerGroupId" INT)`,
     `CREATE TABLE product ("id" SERIAL PRIMARY KEY, "enabled" BOOLEAN, "createdAt" TIMESTAMP, "updatedAt" TIMESTAMP, "deletedAt" TIMESTAMP)`,
     `CREATE TABLE product_translation ("id" SERIAL PRIMARY KEY, "baseId" INT, "languageCode" VARCHAR(255), "name" VARCHAR(255), "slug" VARCHAR(255), "description" TEXT)`,
-    `CREATE TABLE product_variant ("id" SERIAL PRIMARY KEY, "sku" VARCHAR(255), "enabled" BOOLEAN, "productId" INT, "createdAt" TIMESTAMP, "updatedAt" TIMESTAMP, "deletedAt" TIMESTAMP)`,
+    `CREATE TABLE product_variant ("id" SERIAL PRIMARY KEY, "sku" VARCHAR(255), "enabled" BOOLEAN, "productId" INT, "taxCategoryId" INT, "createdAt" TIMESTAMP, "updatedAt" TIMESTAMP, "deletedAt" TIMESTAMP)`,
     `CREATE TABLE product_variant_translation ("id" SERIAL PRIMARY KEY, "baseId" INT, "languageCode" VARCHAR(255), "name" VARCHAR(255))`,
     `CREATE TABLE product_variant_price ("id" SERIAL PRIMARY KEY, "variantId" INT, "channelId" INT, "currencyCode" VARCHAR(255), "price" INT)`,
     `CREATE TABLE customer ("id" SERIAL PRIMARY KEY, "firstName" VARCHAR(255), "lastName" VARCHAR(255), "emailAddress" VARCHAR(255), "phoneNumber" VARCHAR(255), "title" VARCHAR(255), "userId" INT, "createdAt" TIMESTAMP, "updatedAt" TIMESTAMP, "deletedAt" TIMESTAMP)`,

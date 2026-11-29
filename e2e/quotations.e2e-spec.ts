@@ -41,6 +41,7 @@ const DB = process.env.QT_E2E_DB_HOST
     : null;
 
 const PORT = 3067;
+const RELAY_SECRET = 'e2e-relay-secret';
 const BASE = `http://localhost:${PORT}`;
 const run = DB ? describe : describe.skip;
 
@@ -68,6 +69,8 @@ run('@huloglobal/vendure-plugin-quotations (MariaDB)', () => {
             payLinks: fakePayLinks,
             // The webhook receiver in this suite listens on 127.0.0.1.
             allowPrivateWebhooks: true,
+            // The storefront relay's shared secret (the per-IP request limit test below).
+            trustedClientIp: { secret: RELAY_SECRET },
         })],
         paymentOptions: { paymentMethodHandlers: [testPayHandler] },
     });
@@ -809,5 +812,156 @@ run('@huloglobal/vendure-plugin-quotations (MariaDB)', () => {
         } finally {
             await pro().saveSettings({ depositPct: 0 });
         }
+    });
+
+    // ── 0.10.1: VAT on channels whose prices include tax ───────────────
+    let incChannel: { id: string; token: string } | null = null;
+    async function inclusiveChannel() {
+        await catalogue();
+        if (incChannel) return incChannel;
+        const { zones } = await adminClient.query(gql`{ zones { items { id name } } }`);
+        const gb = zones.items.find((z: any) => z.name === 'GB');
+        const { createChannel } = await adminClient.query(gql`mutation ($z: ID!) {
+            createChannel(input: { code: "inc-vat", token: "qt-inc", defaultLanguageCode: en, pricesIncludeTax: true,
+                defaultCurrencyCode: GBP, defaultTaxZoneId: $z, defaultShippingZoneId: $z }) { ... on Channel { id token } } }`, { z: gb.id });
+        incChannel = createChannel;
+        const { productVariants } = await adminClient.query(gql`{ productVariants(options: { filter: { sku: { eq: "QT-OFFICE" } } }) { items { product { id } } } }`);
+        // 10000 ex-VAT on the default channel; this channel lists it at 12000 including 20% VAT.
+        await adminClient.query(gql`mutation ($p: ID!, $ch: ID!) { assignProductsToChannel(input: { productIds: [$p], channelId: $ch, priceFactor: 1.2 }) { id } }`,
+            { p: productVariants.items[0].product.id, ch: createChannel.id });
+        const db = server.app.get(TransactionalConnection).rawConnection;
+        // priceFactor scales the price with tax, so set the list price outright.
+        await db.query('UPDATE product_variant_price SET price = 12000 WHERE `channelId` = ?', [dbId(createChannel.id)]);
+        return incChannel!;
+    }
+
+    it('VAT: a storefront request on a prices-include-tax channel is priced inc. VAT, with the VAT split out (never added twice)', async () => {
+        const ch = await inclusiveChannel();
+        (svc() as any).requestHits.clear();
+        const { status, json } = await postRequest({ name: 'Inc', email: 'inc-vat@example.org', source: 'basket',
+            lines: [{ productVariantId: dbId(variantId), quantity: 3 }] }, { 'vendure-token': ch.token });
+        expect(status).toBe(200);
+        const list = await svc().listQuotes(null, { search: 'inc-vat@example.org' });
+        const q = await svc().getQuote(list.items[0].id);
+        expect(q.channelId).toBe(dbId(ch.id));
+        expect(q.pricesIncludeTax).toBe(true);
+        expect(Number(q.vatRate)).toBe(20); // the variant's tax category in the channel's zone
+        expect(q.lines[0].unitPricePence).toBe(12_000);
+        expect(q.totalPence).toBe(36_000); // the basket total, not 43200
+        expect(q.vatPence).toBe(6_000);
+        expect(q.subTotalPence - q.discountPence).toBe(30_000);
+        // The customer page shows the lines inc. VAT and the VAT the total includes.
+        // (Requested quotes are not public yet, so render the page directly.)
+        const page = (await import('../src/templates')).renderQuotePage(q, await svc().getConfig(q.channelId), { preview: true } as any);
+        expect(page).toContain('Includes VAT (20%)');
+        expect(page).toContain('Unit inc. VAT');
+        expect(page).not.toContain('£432.00');
+    });
+
+    it('VAT: a storefront request on a prices-exclude-tax channel adds the variant\'s VAT on top, as before', async () => {
+        await catalogue();
+        (svc() as any).requestHits.clear();
+        const { status } = await postRequest({ name: 'Ex', email: 'ex-vat@example.org', source: 'basket',
+            lines: [{ productVariantId: dbId(variantId), quantity: 3 }] }, { 'vendure-token': secondChannel!.token });
+        expect(status).toBe(200);
+        const list = await svc().listQuotes(null, { search: 'ex-vat@example.org' });
+        const q = await svc().getQuote(list.items[0].id);
+        expect(q.pricesIncludeTax).toBe(false);
+        expect(q.lines[0].unitPricePence).toBe(10_000);
+        expect(q.subTotalPence).toBe(30_000);
+        expect(q.vatPence).toBe(6_000);
+        expect(q.totalPence).toBe(36_000);
+    });
+
+    it('VAT: an admin quote follows the channel by default, can be set either way, and edits keep the setting', async () => {
+        const ch = await inclusiveChannel();
+        const inc = await svc().createQuote(dbId(ch.id), { customerName: 'A', vatRate: 20,
+            lines: [{ productVariantId: dbId(variantId), description: 'Office', quantity: 1, unitPricePence: 12_000 }] } as any, 'e2e');
+        expect(inc.pricesIncludeTax).toBe(true);
+        expect(inc.totalPence).toBe(12_000);
+        expect(inc.vatPence).toBe(2_000);
+        const ex = await svc().createQuote(dbId(ch.id), { customerName: 'B', vatRate: 20, pricesIncludeTax: false,
+            lines: [{ description: 'Service', quantity: 1, unitPricePence: 10_000 }] } as any, 'e2e');
+        expect(ex.pricesIncludeTax).toBe(false);
+        expect(ex.totalPence).toBe(12_000);
+        const edited = await svc().updateQuote(inc.id, { customerName: 'A', vatRate: 20, discountType: 'fixed', discountValue: 1_200,
+            lines: [{ productVariantId: dbId(variantId), description: 'Office', quantity: 2, unitPricePence: 12_000 }] } as any, 'e2e');
+        expect(edited.pricesIncludeTax).toBe(true);
+        expect(edited.totalPence).toBe(22_800);
+        expect(edited.vatPence).toBe(3_800);
+        const cfg = (await svc().getAllConfigs()).find(c => c.channelId === dbId(ch.id));
+        expect(cfg?.channelPricesIncludeTax).toBe(true);
+        expect((await svc().getAllConfigs()).find(c => c.channelId === 1)?.channelPricesIncludeTax).toBe(false);
+    });
+
+    it('VAT: an accepted inc-VAT quote converts to a draft order at the basket total, without a VAT surcharge', async () => {
+        const ch = await inclusiveChannel();
+        const q0 = await svc().createQuote(dbId(ch.id), { customerName: 'Buyer', customerEmail: 'inc-buyer@example.org', vatRate: 20, currency: 'GBP',
+            lines: [{ productVariantId: dbId(variantId), description: 'Office licence', quantity: 3, unitPricePence: 12_000 }] } as any, 'e2e');
+        await svc().sendQuote(q0.id, 'e2e');
+        const v = versionOf(await (await fetch(`${BASE}/quotations/quote/${q0.token}`)).text());
+        await postForm(q0.token, { action: 'accept', name: 'Buyer', v });
+        const q = await svc().getQuote(q0.id);
+        expect(q.status).toBe('accepted');
+        const ctx = await adminCtx();
+        const res = await svc().convertToDraftOrder(ctx, q.id, 'e2e');
+        expect(res).toMatchObject({ ok: true });
+        const order: any = await (server.app.get(QuotationService) as any).orderService.findOne(ctx, res.orderId);
+        expect(order.totalWithTax).toBe(36_000);
+        expect(order.totalWithTax).toBe(q.totalPence);
+        const { surcharges } = await orderRow(res.orderId!);
+        expect(surcharges).toEqual([]);
+        // At checkout the quoted total holds and nothing is re-balanced.
+        expect(await svc().keepQuotedTotal(ctx, order)).toBe('unchanged');
+    });
+
+    it('VAT: untouched requests priced before the fix are re-priced once; sent or edited quotes are left alone', async () => {
+        const ch = await inclusiveChannel();
+        const mk = async (email: string) => {
+            const q = await svc().createQuote(dbId(ch.id), { customerName: 'Old', customerEmail: email, vatRate: 20, pricesIncludeTax: false,
+                lines: [{ productVariantId: dbId(variantId), description: 'Office licence', quantity: 3, unitPricePence: 12_000 }] } as any, `customer:${email}`);
+            const db = server.app.get(TransactionalConnection).rawConnection;
+            await db.query(`UPDATE quotation SET status='requested', requestedAt=NOW() WHERE id = ?`, [q.id]);
+            return q;
+        };
+        const untouched = await mk('old-untouched@example.org');
+        const edited = await mk('old-edited@example.org');
+        await svc().logEvent(edited.id, 'updated', 'Quote updated', 'staff');
+        expect(untouched.totalPence).toBe(43_200); // the double-counted figure
+        const fixed = await svc().repairDoubleVatRequests();
+        expect(fixed).toContain(untouched.reference);
+        expect(fixed).not.toContain(edited.reference);
+        const after = await svc().getQuote(untouched.id);
+        expect(after).toMatchObject({ pricesIncludeTax: true, totalPence: 36_000, vatPence: 6_000, status: 'requested' });
+        expect(after.events.some((e: any) => e.type === 'repriced')).toBe(true);
+        expect((await svc().getQuote(edited.id)).totalPence).toBe(43_200);
+        // Runs once.
+        expect(await svc().repairDoubleVatRequests()).not.toContain(untouched.reference);
+    });
+
+    // ── 0.10.1: the per-IP request limit behind a storefront relay ─────
+    it('IP: a relayed client address counts only with the shared secret, and each visitor gets their own budget', async () => {
+        (svc() as any).requestHits.clear();
+        const relay = (ip: string, secret = RELAY_SECRET) => ({ 'x-real-client-ip': ip, 'x-quotations-proxy': secret });
+        // Twelve visitors through one storefront server: none throttled.
+        const codes: number[] = [];
+        for (let i = 0; i < 12; i++) {
+            codes.push((await postRequest({ name: 'V', email: `visitor${i}@example.org`, message: 'hi' }, relay(`198.51.100.${10 + i}`))).status);
+        }
+        expect(codes.every(c => c === 200)).toBe(true);
+        const q = await svc().getQuote((await svc().listQuotes(null, { search: 'visitor3@example.org' })).items[0].id);
+        expect(q.requestIp).toBe('198.51.100.13');
+        // One visitor still hits the ten-an-hour limit.
+        const same: number[] = [];
+        for (let i = 0; i < 11; i++) {
+            same.push((await postRequest({ name: 'S', email: `same${i}@example.org`, message: 'hi' }, relay('198.51.100.200'))).status);
+        }
+        expect(same.slice(0, 10).every(c => c === 200)).toBe(true);
+        expect(same[10]).toBe(429);
+        // Without the right secret the header is ignored: the request counts against the relay's own address.
+        (svc() as any).requestHits.clear();
+        expect((await postRequest({ name: 'W', email: 'wrong-secret@example.org', message: 'hi' }, relay('198.51.100.77', 'nope'))).status).toBe(200);
+        const w = await svc().getQuote((await svc().listQuotes(null, { search: 'wrong-secret@example.org' })).items[0].id);
+        expect(w.requestIp).toMatch(/^(127\.0\.0\.1|::1)$/);
     });
 });

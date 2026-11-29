@@ -292,10 +292,7 @@ interface QuoteLine {
                                 <td class="num">{{ l.lineDiscountPercent > 0 ? l.lineDiscountPercent + '%' : '—' }}</td>
                                 <td class="num">{{ money(l.totalPence, detail.currency) }}</td>
                             </tr>
-                            <tr><td colspan="4" class="num hint">Subtotal</td><td class="num">{{ money(detail.subTotalPence, detail.currency) }}</td></tr>
-                            <tr *ngIf="detail.discountPence > 0"><td colspan="4" class="num hint">Discount</td><td class="num">−{{ money(detail.discountPence, detail.currency) }}</td></tr>
-                            <tr><td colspan="4" class="num hint">VAT ({{ detail.vatRate }}%)</td><td class="num">{{ money(detail.vatPence, detail.currency) }}</td></tr>
-                            <tr><td colspan="4" class="num"><strong>Total</strong></td><td class="num"><strong>{{ money(detail.totalPence, detail.currency) }}</strong></td></tr>
+                            <tr *ngFor="let r of totalsRows(detail)"><td colspan="4" class="num" [class.hint]="!r.grand"><strong *ngIf="r.grand">{{ r.label }}</strong><span *ngIf="!r.grand">{{ r.label }}</span></td><td class="num"><strong *ngIf="r.grand">{{ money(r.pence, detail.currency) }}</strong><span *ngIf="!r.grand">{{ r.negative ? '−' : '' }}{{ money(r.pence, detail.currency) }}</span></td></tr>
                         </tbody>
                     </table>
                     <div *ngIf="detail.acceptedBy" class="hint" style="margin-top:8px">Signed: <strong>{{ detail.acceptedBy }}</strong><span *ngIf="detail.responseComment"> — “{{ detail.responseComment }}”</span></div>
@@ -374,7 +371,7 @@ interface QuoteLine {
                             </div>
                         </div>
                         <table class="table" *ngIf="editing.lines.length">
-                            <thead><tr><th style="min-width:260px">Description</th><th>Qty</th><th>Unit £ (ex VAT)</th><th>Disc %</th><th class="num">Total</th><th></th></tr></thead>
+                            <thead><tr><th style="min-width:260px">Description</th><th>Qty</th><th>Unit £ ({{ editing.pricesIncludeTax ? 'inc' : 'ex' }} VAT)</th><th>Disc %</th><th class="num">Total</th><th></th></tr></thead>
                             <tbody>
                                 <tr *ngFor="let l of editing.lines; let i = index">
                                     <td><input class="form-input" [(ngModel)]="l.description"><div class="hint" *ngIf="l.sku">{{ l.sku }}</div></td>
@@ -387,7 +384,7 @@ interface QuoteLine {
                             </tbody>
                         </table>
                         <p class="hint" *ngIf="!editing.lines.length">Nothing added yet — search above or add a custom line.</p>
-                        <div class="totals-preview" *ngIf="editing.lines.length"><strong>Items total {{ money(preview().subTotalPence) }}</strong></div>
+                        <div class="totals-preview" *ngIf="editing.lines.length"><strong>Items total {{ money(itemsTotal()) }} {{ editing.pricesIncludeTax ? 'inc' : 'ex' }} VAT</strong></div>
                     </div>
 
                     <!-- STEP 3 · Pricing & terms -->
@@ -410,6 +407,9 @@ interface QuoteLine {
                                     </select>
                                     <input *ngIf="vatCustom" class="form-input num-in" type="number" min="0" max="100" [(ngModel)]="editing.vatRate">
                                 </div></div>
+                            <div class="form-row"><label>Prices</label>
+                                <label class="hint"><input type="checkbox" [(ngModel)]="editing.pricesIncludeTax"> Line prices include VAT</label>
+                                <div class="hint">{{ editing.pricesIncludeTax ? 'The total is the sum of the lines; the VAT inside it is shown separately.' : 'VAT is added on top of the lines.' }} Catalogue prices follow your channel's "prices include tax" setting.</div></div>
                             <div class="form-row"><label>Valid for</label>
                                 <div class="picker">
                                     <select class="form-select" [ngModel]="daysChoice(editing.validityDays)" (ngModelChange)="setValidity($event)">
@@ -442,10 +442,7 @@ interface QuoteLine {
                                         <td class="num">{{ l.quantity }} × {{ money(l.unitPricePence) }}<span *ngIf="l.lineDiscountPercent > 0"> −{{ l.lineDiscountPercent }}%</span></td>
                                         <td class="num">{{ money(lineTotal(l)) }}</td>
                                     </tr>
-                                    <tr><td colspan="2" class="num hint">Subtotal</td><td class="num">{{ money(preview().subTotalPence) }}</td></tr>
-                                    <tr *ngIf="preview().discountPence"><td colspan="2" class="num hint">Discount</td><td class="num">−{{ money(preview().discountPence) }}</td></tr>
-                                    <tr><td colspan="2" class="num hint">VAT ({{ editing.vatRate }}%)</td><td class="num">{{ money(preview().vatPence) }}</td></tr>
-                                    <tr><td colspan="2" class="num"><strong>Total</strong></td><td class="num"><strong>{{ money(preview().totalPence) }}</strong></td></tr>
+                                    <tr *ngFor="let r of previewRows()"><td colspan="2" class="num" [class.hint]="!r.grand"><strong *ngIf="r.grand">{{ r.label }}</strong><span *ngIf="!r.grand">{{ r.label }}</span></td><td class="num"><strong *ngIf="r.grand">{{ money(r.pence) }}</strong><span *ngIf="!r.grand">{{ r.negative ? '−' : '' }}{{ money(r.pence) }}</span></td></tr>
                                 </tbody>
                             </table>
                         </div>
@@ -1306,7 +1303,7 @@ export class QuotationsComponent implements OnInit, OnDestroy {
     blankQuote(): any {
         return {
             channelId: 1, customerName: '', customerEmail: '', customerCompany: '', customerPhone: '',
-            notes: '', internalNotes: '', terms: '', vatRate: 20, discountType: 'none', discountValue: 0,
+            notes: '', internalNotes: '', terms: '', vatRate: 20, pricesIncludeTax: false, discountType: 'none', discountValue: 0,
             validityDays: 30, currency: this.cfg?.currency || 'GBP',
             preparedByName: this.me?.name || '', preparedByEmail: this.me?.email || '',
             lines: [] as QuoteLine[],
@@ -1339,6 +1336,7 @@ export class QuotationsComponent implements OnInit, OnDestroy {
         if (c) {
             this.editing.channelId = c.channelId;
             this.editing.vatRate = c.defaultVatRate;
+            this.editing.pricesIncludeTax = !!c.channelPricesIncludeTax;
             this.editing.terms = c.defaultTerms;
             this.editing.validityDays = c.defaultValidityDays;
         }
@@ -1351,7 +1349,7 @@ export class QuotationsComponent implements OnInit, OnDestroy {
             customerName: q.customerName, customerEmail: q.customerEmail,
             customerCompany: q.customerCompany, customerPhone: q.customerPhone,
             notes: q.notes || '', internalNotes: q.internalNotes || '', terms: q.terms || '',
-            vatRate: Number(q.vatRate), discountType: q.discountType, discountValue: Number(q.discountValue),
+            vatRate: Number(q.vatRate), pricesIncludeTax: !!q.pricesIncludeTax, discountType: q.discountType, discountValue: Number(q.discountValue),
             validityDays: Number(q.validityDays) || 30, currency: q.currency || 'GBP',
             preparedByName: q.preparedByName || this.me?.name || '', preparedByEmail: q.preparedByEmail || this.me?.email || '',
             lines: (q.lines || []).map((l: any) => ({
@@ -1463,13 +1461,51 @@ export class QuotationsComponent implements OnInit, OnDestroy {
         return Math.round(Math.max(0, l.quantity) * Math.max(0, l.unitPricePence) * (1 - disc / 100));
     }
 
+    itemsTotal(): number {
+        return this.editing.lines.reduce((s: number, l: QuoteLine) => s + this.lineTotal(l), 0);
+    }
+
+    /** Mirrors the server's quoteTotals (src/pricing.ts), VAT-inclusive prices included. */
     preview() {
-        const sub = this.editing.lines.reduce((s: number, l: QuoteLine) => s + this.lineTotal(l), 0);
+        const sub = this.itemsTotal();
         let disc = 0;
         if (this.editing.discountType === 'percent') disc = Math.round((sub * Math.min(100, Math.max(0, this.editing.discountValue))) / 100);
         if (this.editing.discountType === 'fixed') disc = Math.min(sub, Math.max(0, Math.floor(this.editing.discountValue)));
-        const vat = Math.round(((sub - disc) * Math.min(100, Math.max(0, this.editing.vatRate))) / 100);
-        return { subTotalPence: sub, discountPence: disc, vatPence: vat, totalPence: sub - disc + vat };
+        const rate = Math.min(100, Math.max(0, Number(this.editing.vatRate) || 0));
+        if (!this.editing.pricesIncludeTax) {
+            const vat = Math.round(((sub - disc) * rate) / 100);
+            return { subTotalPence: sub, discountPence: disc, vatPence: vat, totalPence: sub - disc + vat };
+        }
+        const net = (g: number) => rate ? Math.round((g * 100) / (100 + rate) + Number.EPSILON) : g;
+        const total = sub - disc;
+        const totalNet = net(total);
+        const discNet = net(disc);
+        return { subTotalPence: totalNet + discNet, discountPence: discNet, vatPence: total - totalNet, totalPence: total };
+    }
+
+    previewRows() {
+        const p = this.preview();
+        return this.totalsRows({ ...p, vatRate: this.editing.vatRate, pricesIncludeTax: this.editing.pricesIncludeTax,
+            lines: this.editing.lines.map((l: QuoteLine) => ({ totalPence: this.lineTotal(l) })) });
+    }
+
+    /** Mirrors the server's totalsRows (src/pricing.ts). */
+    totalsRows(q: any): Array<{ label: string; pence: number; negative?: boolean; grand?: boolean }> {
+        const n = (v: any) => Number(v || 0);
+        const pct = `${Number(q.vatRate || 0).toFixed(2).replace(/\.?0+$/, '')}%`;
+        const inclusive = q.pricesIncludeTax === true || q.pricesIncludeTax === 1 || q.pricesIncludeTax === '1';
+        if (!inclusive) {
+            const rows: Array<{ label: string; pence: number; negative?: boolean; grand?: boolean }> = [{ label: 'Subtotal', pence: n(q.subTotalPence) }];
+            if (n(q.discountPence) > 0) rows.push({ label: 'Discount', pence: n(q.discountPence), negative: true });
+            rows.push({ label: `VAT (${pct})`, pence: n(q.vatPence) }, { label: 'Total', pence: n(q.totalPence), grand: true });
+            return rows;
+        }
+        const gross = (q.lines || []).reduce((s: number, l: any) => s + n(l.totalPence), 0);
+        const disc = Math.max(0, gross - n(q.totalPence));
+        const rows: Array<{ label: string; pence: number; negative?: boolean; grand?: boolean }> = [{ label: 'Subtotal (inc. VAT)', pence: gross }];
+        if (disc > 0) rows.push({ label: 'Discount', pence: disc, negative: true });
+        rows.push({ label: 'Total', pence: n(q.totalPence), grand: true }, { label: `Includes VAT (${pct})`, pence: n(q.vatPence) });
+        return rows;
     }
 
     valid(): boolean {

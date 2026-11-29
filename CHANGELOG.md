@@ -5,6 +5,36 @@ documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) and this project
 adheres to [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.10.1] — 2026-11-29
+
+### Fixed
+- **VAT was added twice on channels whose prices include tax.** A storefront request was priced from the
+  channel's variant price, which on a *prices include tax* channel already carries VAT, and 20% was then
+  added on top (a basket of £834.42 inc. VAT became a £1,001.30 quote). Quotes now have a
+  `pricesIncludeTax` setting: a request, and a new admin quote, follow the channel. On a VAT-inclusive quote
+  the lines and a fixed discount are gross, the total is the basket total exactly, and the VAT inside it is
+  split out (net = total ÷ (1 + rate)); `subTotalPence`/`discountPence` stay ex-VAT and
+  subtotal − discount + VAT = total, so conversion, the order surcharge, deposits, reports, webhooks and
+  events read them as before. The quote page, the PDF and the admin show "Unit inc. VAT", "Subtotal (inc.
+  VAT)", "Total" and "Includes VAT (x%)". Converting such a quote adds no VAT surcharge (the draft order
+  already matches), and the checkout re-balance ignores Vendure's per-line net rounding.
+- **Requests use the variant's VAT rate** (its tax category in the channel's default tax zone) instead of
+  the quote default; a request mixing rates uses the rate covering the most value and the trail asks staff
+  to check it.
+- **The per-IP request limit counted the storefront server, not the shopper,** when a storefront relays
+  requests server-side, so ten requests an hour were shared by every visitor. New option
+  `trustedClientIp: { secret, header?, secretHeader?, trustedProxies? }`: `x-real-client-ip` is believed only
+  with the shared secret (header `x-quotations-proxy` by default, or HULO Checkout Guard's
+  `x-checkout-guard-proxy`) and, if listed, from a trusted peer. Off by default. The counted address is
+  stored on the quote (`requestIp`).
+
+### Changed
+- Existing quotes are not changed: they keep `pricesIncludeTax = 0`, as they were priced. Requests that
+  nobody has edited or sent yet (status *requested*) on a VAT-inclusive channel are re-priced once at start-up,
+  with a "repriced" trail entry showing the old and new totals. Quotes already sent are left as they are.
+- Templates saved before this release stay ex-VAT; new templates carry the quote's setting.
+- The acceptance fingerprint is unchanged for ex-VAT quotes (the setting is added only when it is on).
+
 ## [0.10.0] — 2026-11-16
 
 ### Changed

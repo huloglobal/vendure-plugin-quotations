@@ -14,21 +14,23 @@ const common_1 = require("@nestjs/common");
 const schedule_1 = require("@nestjs/schedule");
 const core_1 = require("@vendure/core");
 const quotation_service_1 = require("./quotation.service");
+const pro_service_1 = require("./pro.service");
 const plugin_1 = require("./plugin");
 const loggerCtx = 'Quotations';
 /** Upper bound for one hourly pass; a stuck pass is logged and the guard released. */
 const HOURLY_DEADLINE_MS = 15 * 60000;
 let QuotationCrons = class QuotationCrons {
-    constructor(service, processContext) {
+    constructor(service, pro, processContext) {
         this.service = service;
+        this.pro = pro;
         this.processContext = processContext;
         /** Concurrency guard — duplicate same-tick invocations exit immediately
          *  (schedule explorers have been observed double-firing handlers, and
          *  overlapping runs could double-send chaser emails). */
         this.runInFlight = false;
     }
-    /** Hourly: expire overdue quotes (free tier — data correctness), then
-     *  send chasers/expiry reminders (premium only — they email customers). */
+    /** Hourly: expire overdue quotes, send the chaser and expiry reminders
+     *  (all free), then the premium follow-up sequences and webhook retries. */
     async hourly() {
         if (this.processContext.isServer)
             return;
@@ -46,13 +48,17 @@ let QuotationCrons = class QuotationCrons {
         let step = 'expireOverdue';
         const run = (async () => {
             await this.service.expireOverdue();
-            if (plugin_1.QuotationsPlugin.hasPremiumAccess()) {
-                step = 'runChasers';
-                const r = await this.service.runChasers();
-                if (r.chasers || r.expiryReminders) {
-                    core_1.Logger.info(`sent ${r.chasers} chaser(s) + ${r.expiryReminders} expiry reminder(s)`, loggerCtx);
-                }
+            step = 'runChasers';
+            const r = await this.service.runChasers();
+            if (r.chasers || r.expiryReminders) {
+                core_1.Logger.info(`sent ${r.chasers} chaser(s) + ${r.expiryReminders} expiry reminder(s)`, loggerCtx);
             }
+            step = 'runFollowUps';
+            const f = await this.pro.runFollowUps();
+            if (f)
+                core_1.Logger.info(`sent ${f} follow-up e-mail(s)`, loggerCtx);
+            step = 'webhooks';
+            await this.pro.hourlyWebhooks();
         })();
         let timer;
         const deadline = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(`hourly run exceeded ${HOURLY_DEADLINE_MS / 60000} min in ${step}`)), HOURLY_DEADLINE_MS); });
@@ -78,6 +84,6 @@ __decorate([
 ], QuotationCrons.prototype, "hourly", null);
 exports.QuotationCrons = QuotationCrons = __decorate([
     (0, common_1.Injectable)(),
-    __metadata("design:paramtypes", [quotation_service_1.QuotationService, core_1.ProcessContext])
+    __metadata("design:paramtypes", [quotation_service_1.QuotationService, pro_service_1.QuotationProService, core_1.ProcessContext])
 ], QuotationCrons);
 //# sourceMappingURL=crons.js.map

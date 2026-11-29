@@ -22,7 +22,7 @@ import {
 } from '@huloglobal/vendure-licence-sdk';
 
 import { pickCatalogueSource, CatalogueSource } from './catalogue-search';
-import { formatMoney, lineTotal, quoteTotals } from './pricing';
+import { formatMoney, isInclusive, lineTotal, quoteTotals, requestVatRate } from './pricing';
 import { quoteVersion } from './quote-version';
 import { orderLinesMatchQuote, quoteSurchargeFor } from './quote-total';
 import { renderQuotePage } from './templates';
@@ -209,6 +209,7 @@ export class QuotationService implements OnModuleInit {
 
     async onModuleInit() {
         await this.ensureSchema();
+        await this.repairDoubleVatRequests();
         await this.licenceStore.ensureTable();
         await this.prefs.ensureTable();
     }
@@ -305,6 +306,10 @@ export class QuotationService implements OnModuleInit {
         await this.db.query(`ALTER TABLE quotation ADD INDEX IF NOT EXISTS idx_q_order (convertedOrderId)`).catch(() => undefined);
         await this.db.query(`ALTER TABLE quotation ADD INDEX IF NOT EXISTS idx_q_customer (customerId)`).catch(() => undefined);
         await this.db.query(`ALTER TABLE quotation ADD INDEX IF NOT EXISTS idx_q_requested (customerEmail, requestedAt)`).catch(() => undefined);
+        // 0.10.1: line prices that include VAT (a Vendure channel with prices including tax), and the
+        // requester's address on storefront requests. Existing quotes keep 0: they were priced ex-VAT.
+        await this.db.query(`ALTER TABLE quotation ADD COLUMN IF NOT EXISTS pricesIncludeTax TINYINT NOT NULL DEFAULT 0`);
+        await this.db.query(`ALTER TABLE quotation ADD COLUMN IF NOT EXISTS requestIp VARCHAR(64) NOT NULL DEFAULT ''`);
         await this.db.query(`ALTER TABLE quotation_config ADD COLUMN IF NOT EXISTS payLinkOnAccept TINYINT NOT NULL DEFAULT 0`);
         await this.db.query(`ALTER TABLE quotation_config ADD COLUMN IF NOT EXISTS attachPdf TINYINT NOT NULL DEFAULT 0`);
         await this.db.query(`
@@ -372,12 +377,14 @@ export class QuotationService implements OnModuleInit {
     }
 
     async getAllConfigs(): Promise<QuoteChannelConfig[]> {
-        const channels = await this.db.query(`SELECT id AS channelId, code AS channelCode FROM channel ORDER BY id`);
+        const channels = await this.db.query(`SELECT id AS channelId, code AS channelCode, \`pricesIncludeTax\` AS pricesIncludeTax FROM channel ORDER BY id`);
         const rows = await this.db.query(`SELECT * FROM quotation_config`).catch(() => []);
         return channels.map((ch: any) => {
             const existing = rows.find((r: any) => r.channelId === ch.channelId);
-            return existing ? this.rowToConfig(existing, ch.channelCode)
+            const cfg = existing ? this.rowToConfig(existing, ch.channelCode)
                 : { ...DEFAULT_CONFIG, channelId: ch.channelId, channelCode: ch.channelCode };
+            // Read-only: new quotes on this channel price catalogue lines inc. VAT when it is set.
+            return { ...cfg, channelPricesIncludeTax: isInclusive(ch) };
         });
     }
 
@@ -408,6 +415,46 @@ export class QuotationService implements OnModuleInit {
              c.payLinkOnAccept ? 1 : 0, c.attachPdf ? 1 : 0],
             { conflictColumns: ['channelId'] },
         );
+    }
+
+    /** Whether the channel's catalogue prices include tax (Vendure's Channel.pricesIncludeTax). */
+    async channelTax(channelId: number): Promise<{ pricesIncludeTax: boolean }> {
+        const [row] = await this.db.query(`SELECT \`pricesIncludeTax\` AS pricesIncludeTax FROM channel WHERE id = ?`, [channelId]).catch(() => []);
+        return { pricesIncludeTax: isInclusive(row) };
+    }
+
+    /**
+     * Before 0.10.1 a storefront request on a "prices include tax" channel was
+     * priced from the VAT-inclusive catalogue price and VAT was added again.
+     * Requests nobody has touched yet (status `requested`, never edited, never
+     * sent) are re-priced here, once, with the VAT split out of the price; the
+     * trail records the old and new totals. Anything sent or edited is left
+     * alone (see the README for the read-only check). Returns the references fixed.
+     */
+    async repairDoubleVatRequests(): Promise<string[]> {
+        const rows = await this.db.query(
+            `SELECT q.id FROM quotation q JOIN channel ch ON ch.id = q.channelId
+             WHERE q.status = 'requested' AND q.pricesIncludeTax = 0 AND ch.\`pricesIncludeTax\` IS TRUE
+               AND q.createdBy LIKE 'customer:%' AND q.sentAt IS NULL
+               AND NOT EXISTS (SELECT 1 FROM quotation_event e WHERE e.quoteId = q.id AND e.type IN ('updated', 'sent', 'repriced'))`,
+            []).catch((e: any) => { Logger.warn(`double-VAT request check failed: ${e?.message}`, loggerCtx); return []; });
+        const fixed: string[] = [];
+        for (const r of rows) {
+            const q = await this.getQuote(Number(r.id));
+            if (!q) continue;
+            const lines = (q.lines || []).map((l: any) => ({ ...l, quantity: Number(l.quantity), unitPricePence: Number(l.unitPricePence), lineDiscountPercent: Number(l.lineDiscountPercent) }));
+            const t = quoteTotals(lines, q.discountType || 'none', Number(q.discountValue || 0), Number(q.vatRate), true);
+            const res = await this.db.query(
+                `UPDATE quotation SET pricesIncludeTax = 1, subTotalPence = ?, discountPence = ?, vatPence = ?, totalPence = ?, updatedAt = NOW()
+                 WHERE id = ? AND status = 'requested' AND pricesIncludeTax = 0`,
+                [t.subTotalPence, t.discountPence, t.vatPence, t.totalPence, q.id], { needAffected: true });
+            if (Number(res?.affectedRows || 0) !== 1) continue;
+            await this.logEvent(Number(q.id), 'repriced',
+                `Re-priced: the catalogue prices already include VAT, which had been added again (total ${formatMoney(Number(q.totalPence), q.currency)} → ${formatMoney(t.totalPence, q.currency)} inc. VAT ${formatMoney(t.vatPence, q.currency)})`, 'system');
+            fixed.push(String(q.reference));
+        }
+        if (fixed.length) Logger.info(`Re-priced ${fixed.length} untouched storefront request(s) that had VAT added twice: ${fixed.join(', ')}`, loggerCtx);
+        return fixed;
     }
 
     // ── Reference numbering ─────────────────────────────────────────────
@@ -457,7 +504,10 @@ export class QuotationService implements OnModuleInit {
         const vatRate = input.vatRate ?? cfg.defaultVatRate;
         const discountType = input.discountType || 'none';
         const discountValue = Number(input.discountValue || 0);
-        const totals = quoteTotals(lines, discountType, discountValue, vatRate);
+        // Catalogue prices on a "prices include tax" channel already carry VAT: a new quote follows the channel.
+        const pricesIncludeTax = typeof input.pricesIncludeTax === 'boolean'
+            ? input.pricesIncludeTax : (await this.channelTax(channelId)).pricesIncludeTax;
+        const totals = quoteTotals(lines, discountType, discountValue, vatRate, pricesIncludeTax);
         const reference = await this.nextReference(channelId);
         const token = crypto.randomBytes(24).toString('hex');
         // The validity period; it starts afresh when the quote is first sent (see sendQuote / markSent).
@@ -466,8 +516,8 @@ export class QuotationService implements OnModuleInit {
             `INSERT INTO quotation (channelId, reference, status, token, customerId, customerName, customerEmail,
                 customerCompany, customerPhone, notes, internalNotes, terms, vatRate, discountType, discountValue,
                 currency, validUntil, subTotalPence, discountPence, vatPence, totalPence, createdBy,
-                preparedByName, preparedByEmail, validityDays, createdAt, updatedAt)
-             VALUES (?, ?, 'draft', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, DATE_ADD(NOW(), INTERVAL ? DAY), ?, ?, ?, ?, ?, ?, ?, ?, NOW(), NOW())`,
+                preparedByName, preparedByEmail, validityDays, pricesIncludeTax, createdAt, updatedAt)
+             VALUES (?, ?, 'draft', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, DATE_ADD(NOW(), INTERVAL ? DAY), ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(), NOW())`,
             [channelId, reference, token, input.customerId || null,
              String(input.customerName || '').slice(0, 190), String(input.customerEmail || '').toLowerCase().slice(0, 190),
              String(input.customerCompany || '').slice(0, 190), String(input.customerPhone || '').slice(0, 64),
@@ -476,7 +526,7 @@ export class QuotationService implements OnModuleInit {
              validityDays, totals.subTotalPence, totals.discountPence, totals.vatPence, totals.totalPence,
              actor.slice(0, 190),
              String((input as any).preparedByName || '').slice(0, 190), String((input as any).preparedByEmail || '').toLowerCase().slice(0, 190),
-             validityDays],
+             validityDays, pricesIncludeTax ? 1 : 0],
             { needInsertId: true },
         );
         const quoteId = Number(res.insertId);
@@ -508,7 +558,8 @@ export class QuotationService implements OnModuleInit {
         const vatRate = input.vatRate ?? existing.vatRate;
         const discountType = input.discountType || 'none';
         const discountValue = Number(input.discountValue || 0);
-        const totals = quoteTotals(lines, discountType, discountValue, vatRate);
+        const pricesIncludeTax = typeof input.pricesIncludeTax === 'boolean' ? input.pricesIncludeTax : isInclusive(existing);
+        const totals = quoteTotals(lines, discountType, discountValue, vatRate, pricesIncludeTax);
         // Validity only moves when the editor actually sets it; a typo fix must not push expiry out.
         const newValidity = Number(input.validityDays);
         const touchValidity = Number.isFinite(newValidity) && newValidity > 0;
@@ -517,7 +568,7 @@ export class QuotationService implements OnModuleInit {
                 notes=?, internalNotes=?, terms=?, vatRate=?, discountType=?, discountValue=?, currency=?,
                 validUntil=${touchValidity ? 'DATE_ADD(NOW(), INTERVAL ? DAY)' : 'validUntil'},
                 validityDays=${touchValidity ? '?' : 'validityDays'},
-                subTotalPence=?, discountPence=?, vatPence=?, totalPence=?,
+                subTotalPence=?, discountPence=?, vatPence=?, totalPence=?, pricesIncludeTax=?,
                 preparedByName=?, preparedByEmail=?, updatedAt=NOW()
              WHERE id = ?`,
             [input.customerId || null, String(input.customerName || '').slice(0, 190),
@@ -526,7 +577,7 @@ export class QuotationService implements OnModuleInit {
              String(input.terms ?? existing.terms ?? '').slice(0, 20_000), vatRate, discountType, discountValue,
              (input.currency || existing.currency).toUpperCase().slice(0, 3),
              ...(touchValidity ? [Math.min(365, Math.max(1, Math.floor(newValidity))), Math.min(365, Math.max(1, Math.floor(newValidity)))] : []),
-             totals.subTotalPence, totals.discountPence, totals.vatPence, totals.totalPence,
+             totals.subTotalPence, totals.discountPence, totals.vatPence, totals.totalPence, pricesIncludeTax ? 1 : 0,
              String((input as any).preparedByName || '').slice(0, 190), String((input as any).preparedByEmail || '').toLowerCase().slice(0, 190),
              quoteId]);
         await this.replaceLines(quoteId, lines);
@@ -563,7 +614,7 @@ export class QuotationService implements OnModuleInit {
             customerId: q.customerId, customerName: q.customerName, customerEmail: q.customerEmail,
             customerCompany: q.customerCompany, customerPhone: q.customerPhone,
             notes: q.notes, internalNotes: q.internalNotes, terms: q.terms,
-            vatRate: q.vatRate, discountType: q.discountType, discountValue: q.discountValue,
+            vatRate: q.vatRate, pricesIncludeTax: isInclusive(q), discountType: q.discountType, discountValue: q.discountValue,
             currency: q.currency, validityDays: this.validityDaysOf(q),
             lines: q.lines.map((l: any) => ({
                 productVariantId: l.productVariantId, sku: l.sku, description: l.description,
@@ -587,6 +638,7 @@ export class QuotationService implements OnModuleInit {
     async getQuote(quoteId: number): Promise<any | null> {
         const [q] = await this.db.query(`SELECT * FROM quotation WHERE id = ?`, [quoteId]).catch(() => []);
         if (!q) return null;
+        q.pricesIncludeTax = isInclusive(q);
         q.lines = await this.db.query(`SELECT * FROM quotation_line WHERE quoteId = ? ORDER BY position`, [quoteId]);
         q.events = await this.db.query(`SELECT type, detail, actor, createdAt FROM quotation_event WHERE quoteId = ? ORDER BY createdAt DESC, id DESC LIMIT 50`, [quoteId]);
         return q;
@@ -596,6 +648,7 @@ export class QuotationService implements OnModuleInit {
         if (!/^[a-f0-9]{48}$/.test(token)) return null;
         const [q] = await this.db.query(`SELECT * FROM quotation WHERE token = ? LIMIT 1`, [token]).catch(() => []);
         if (!q) return null;
+        q.pricesIncludeTax = isInclusive(q);
         q.lines = await this.db.query(`SELECT * FROM quotation_line WHERE quoteId = ? ORDER BY position`, [q.id]);
         return q;
     }
@@ -1068,7 +1121,10 @@ export class QuotationService implements OnModuleInit {
         if (!q) return 'not-a-quote';
         const wantGross = Number(q.totalPence);
         const wantNet = Number(q.subTotalPence) - Number(q.discountPence);
-        if (Number(order.subTotalWithTax) === wantGross && Number(order.subTotal) === wantNet) return 'unchanged';
+        // Vendure derives each line's net from its gross price, so on a VAT-inclusive quote the order's
+        // net can differ from the quote's by rounding (a penny per line) while the total is exact.
+        const netSlack = isInclusive(q) ? (q.lines || []).length : 0;
+        if (Number(order.subTotalWithTax) === wantGross && Math.abs(Number(order.subTotal) - wantNet) <= netSlack) return 'unchanged';
         if (!orderLinesMatchQuote(order.lines || [], q.lines || [])) {
             Logger.info(`Order ${order.code} (quote ${q.reference}) no longer holds the quoted lines; its total follows the catalogue`, loggerCtx);
             return 'lines-changed';
@@ -1137,7 +1193,7 @@ export class QuotationService implements OnModuleInit {
     }
 
     /** Live catalogue lookup for requested lines (by variant id or SKU). */
-    private async priceRequestedLines(channelId: number, lines: QuoteRequestLineInput[], lang = 'en'): Promise<QuoteLineInput[]> {
+    private async priceRequestedLines(channelId: number, lines: QuoteRequestLineInput[], lang = 'en'): Promise<Array<QuoteLineInput & { taxRate?: number | null }>> {
         const ids = [...new Set(lines.map(l => Number(l.productVariantId)).filter(n => Number.isInteger(n) && n > 0))];
         const skus = [...new Set(lines.map(l => String(l.sku || '').trim().slice(0, 64)).filter(Boolean))];
         let rows: any[] = [];
@@ -1146,11 +1202,16 @@ export class QuotationService implements OnModuleInit {
             if (ids.length) { conds.push(`pv.id IN (${ids.map(() => '?').join(',')})`); params.push(...ids); }
             if (skus.length) { conds.push(`pv.sku IN (${skus.map(() => '?').join(',')})`); params.push(...skus); }
             rows = await this.db.query(
-                `SELECT pv.id AS productVariantId, pv.sku, COALESCE(pvt.name, pvt_en.name) AS name, pvp.price AS pricePence
+                // The variant's tax rate is the one for its tax category in the channel's default tax zone,
+                // as Vendure prices it (customer-group-specific rates are left out: a request has no group).
+                `SELECT pv.id AS productVariantId, pv.sku, COALESCE(pvt.name, pvt_en.name) AS name, pvp.price AS pricePence, tr.value AS taxRate
                  FROM product_variant pv
                  LEFT JOIN product_variant_translation pvt ON pvt.\`baseId\` = pv.id AND pvt.\`languageCode\` = ?
                  LEFT JOIN product_variant_translation pvt_en ON pvt_en.\`baseId\` = pv.id AND pvt_en.\`languageCode\` = 'en'
                  JOIN product_variant_price pvp ON pvp.\`variantId\` = pv.id AND pvp.\`channelId\` = ?
+                 LEFT JOIN channel ch ON ch.id = pvp.\`channelId\`
+                 LEFT JOIN tax_rate tr ON tr.\`categoryId\` = pv.\`taxCategoryId\` AND tr.\`zoneId\` = ch.\`defaultTaxZoneId\`
+                      AND tr.enabled IS TRUE AND tr.\`customerGroupId\` IS NULL
                  WHERE pv.\`deletedAt\` IS NULL AND pv.enabled IS TRUE AND (${conds.join(' OR ')})`, params).catch((e: any) => { Logger.warn(`request pricing lookup failed: ${e?.message}`, loggerCtx); return []; });
         }
         const byId = new Map<number, any>(); const bySku = new Map<string, any>();
@@ -1163,7 +1224,7 @@ export class QuotationService implements OnModuleInit {
             const quantity = Math.max(1, Math.min(100000, Math.floor(Number(l.quantity) || 1)));
             return hit
                 // Catalogue lines are described by the catalogue, never by the requester's text.
-                ? { productVariantId: Number(hit.productVariantId), sku: String(hit.sku || ''), description: String(hit.name || hit.sku || 'Catalogue item').slice(0, 500), quantity, unitPricePence: Math.max(0, Math.floor(Number(hit.pricePence) || 0)) }
+                ? { productVariantId: Number(hit.productVariantId), sku: String(hit.sku || ''), description: String(hit.name || hit.sku || 'Catalogue item').slice(0, 500), quantity, unitPricePence: Math.max(0, Math.floor(Number(hit.pricePence) || 0)), taxRate: hit.taxRate == null ? null : Number(hit.taxRate) }
                 : { productVariantId: null, sku: String(l.sku || '').slice(0, 64), description: String(l.description || l.sku || 'Requested item').slice(0, 500), quantity, unitPricePence: 0 };
         });
     }
@@ -1188,7 +1249,7 @@ export class QuotationService implements OnModuleInit {
      * carried a shop session: the request is then linked to that account (and
      * shows under "My quotes"). Guest requests are never linked by e-mail.
      */
-    async createRequest(channelId: number, input: QuoteRequestInput, clientKey: string, customerId: number | null = null): Promise<{ ok: boolean; reference?: string; reason?: string }> {
+    async createRequest(channelId: number, input: QuoteRequestInput, clientKey: string, customerId: number | null = null, clientIp: string | null = null): Promise<{ ok: boolean; reference?: string; reason?: string }> {
         const cfg = await this.getConfig(channelId);
         if (!cfg.acceptRequests) return { ok: false, reason: 'Quote requests are not accepted on this channel' };
         if (input.website) return { ok: true, reference: '' };
@@ -1204,7 +1265,13 @@ export class QuotationService implements OnModuleInit {
             if (!message) return { ok: false, reason: 'Tell us what you need a quote for' };
             lines = [{ productVariantId: null, sku: '', description: `Customer enquiry — see request: ${message.slice(0, 120)}`, quantity: 1, unitPricePence: 0 }];
         }
+        // Priced the way the channel prices them: catalogue prices include VAT when the channel says so,
+        // and the VAT rate is the catalogue lines' own rate rather than the quote default.
+        const tax = await this.channelTax(channelId);
+        const rated = requestVatRate(lines, cfg.defaultVatRate);
         const q = await this.createQuote(channelId, {
+            pricesIncludeTax: tax.pricesIncludeTax,
+            vatRate: rated.rate,
             customerId: customerId || null,
             customerName: String(input.name || '').trim().slice(0, 190) || email,
             customerEmail: email,
@@ -1213,9 +1280,12 @@ export class QuotationService implements OnModuleInit {
             lines,
         }, `customer:${email}`);
         await this.db.query(
-            `UPDATE quotation SET status='requested', requestMessage=?, requestSource=?, requestedAt=NOW(), updatedAt=NOW() WHERE id = ?`,
-            [message, source, q.id]);
+            `UPDATE quotation SET status='requested', requestMessage=?, requestSource=?, requestIp=?, requestedAt=NOW(), updatedAt=NOW() WHERE id = ?`,
+            [message, source, String(clientIp || '').slice(0, 64), q.id]);
         await this.logEvent(q.id, 'requested', `Requested by the customer via ${source}${message ? ` — "${message.slice(0, 200)}"` : ''}`, email);
+        if (rated.mixed) {
+            await this.logEvent(q.id, 'comment', `The requested items carry different VAT rates (${rated.rates.join('%, ')}%); the quote uses ${rated.rate}% for all of them — check the VAT before sending`, 'system');
+        }
         const summary = lines.map(l => `${l.quantity} × ${l.description}${l.unitPricePence ? ` @ ${formatMoney(l.unitPricePence, q.currency)}` : ''}`).join('\n');
         const indicative = lines.some(l => l.unitPricePence > 0) ? ` — indicative ${formatMoney(q.totalPence, q.currency)} at list` : '';
         void this.notifyMerchant(q, cfg, `New quote request ${q.reference} from ${q.customerCompany || q.customerName}`, staffMail(cfg, {

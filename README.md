@@ -96,6 +96,43 @@ discards bots. A request posted with the customer's shop session (cookie or
 bearer token) is linked to their account and shows under "My quotes"; guest
 requests are never linked by e-mail address.
 
+**Prices and VAT.** Catalogue lines are priced the way the channel prices
+them. On a channel with *prices include tax* the variant price already
+carries VAT, so the quote is VAT-inclusive: its total is the basket total and
+the VAT inside it is shown separately ("Includes VAT (20%)"). Otherwise VAT is
+added on top. The rate is the variant's own (its tax category in the channel's
+default tax zone). New admin quotes follow the channel too, and the editor's
+Pricing step has a **Line prices include VAT** switch.
+
+### Posting from your storefront's server
+
+If your storefront relays the request from its own server, every visitor
+reaches the API from that server's address and shares one per-IP budget. Pass
+the visitor's address in `x-real-client-ip` with a shared secret, and tell the
+plugin to trust it (off by default; the header is ignored without the secret):
+
+```ts
+QuotationsPlugin.init({
+  // …
+  trustedClientIp: {
+    secret: process.env.QUOTATIONS_PROXY_SECRET, // sent by the relay in `x-quotations-proxy`
+    // secretHeader: 'x-checkout-guard-proxy',   // reuse HULO Checkout Guard's header and secret
+    // trustedProxies: ['127.0.0.1', '::1'],     // optional: only from these socket peers
+  },
+}),
+```
+
+```ts
+// In the storefront's server code:
+headers: {
+  'content-type': 'application/json', 'vendure-token': CHANNEL_TOKEN,
+  'x-real-client-ip': visitorIp, 'x-quotations-proxy': process.env.QUOTATIONS_PROXY_SECRET,
+}
+```
+
+The address the request was counted against is kept on the quote
+(`requestIp`) for the admin.
+
 ## "My quotes" for signed-in customers
 
 ```ts

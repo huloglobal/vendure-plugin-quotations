@@ -4,7 +4,7 @@ import * as crypto from 'crypto';
 
 import { approvalConfigured, approvalGateMessage, approvalHash, approvalReasons, approvalStatus, ApprovalStatus, canDecide } from './approvals';
 import { csvAmount, csvLine } from './csv';
-import { formatMoney } from './pricing';
+import { formatMoney, isInclusive } from './pricing';
 import { staffMail } from './emails';
 import { activeSteps, defaultProSettings, ProSettings, sanitizeProSettings, TRAIL_TO_WEBHOOK, WEBHOOK_EVENTS } from './pro-settings';
 import { QuotationService } from './quotation.service';
@@ -148,6 +148,7 @@ export class QuotationProService implements OnModuleInit {
                 unitPricePence: Number(l.unitPricePence) || 0, lineDiscountPercent: Number(l.lineDiscountPercent) || 0,
             })),
             discountType: q.discountType || 'none', discountValue: Number(q.discountValue) || 0, vatRate: Number(q.vatRate),
+            pricesIncludeTax: isInclusive(q),
             notes: String(q.notes || ''), terms: String(q.terms || ''), validityDays: Number(q.validityDays) || null,
             currency: String(q.currency || 'GBP'),
         };
@@ -200,6 +201,8 @@ export class QuotationProService implements OnModuleInit {
             customerName: '', customerEmail: '',
             lines: Array.isArray(d.lines) ? d.lines : [],
             discountType: d.discountType, discountValue: d.discountValue, vatRate: d.vatRate,
+            // Templates saved before 0.10.1 were priced ex-VAT.
+            pricesIncludeTax: d.pricesIncludeTax === true,
             notes: d.notes, terms: d.terms, validityDays: d.validityDays || undefined, currency: d.currency,
             preparedByName: preparedBy.name || '', preparedByEmail: preparedBy.email || '',
         } as any, actor);

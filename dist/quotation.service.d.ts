@@ -1,8 +1,16 @@
 import { OnModuleInit } from '@nestjs/common';
-import { ChannelService, OrderService, RequestContext, TransactionalConnection } from '@vendure/core';
+import { ChannelService, CustomerService, EventBus, Order, OrderService, RequestContext, RequestContextService, TransactionalConnection } from '@vendure/core';
 import { PurchaseClaimClient, PluginPrefs, WeeklyDigest, DigestFormat, DigestMail, EvaluationState, LicenceStatus } from '@huloglobal/vendure-licence-sdk';
+import { CustomerKind } from './emails';
+import { QuotationEventType } from './events';
 import { QuoteChannelConfig, QuoteInput, QuotationsPluginOptions, QuoteRequestInput } from './types';
-/** What the free tier loses — shown on the admin banners and in the weekly report. */
+/**
+ * What the free tier does not have — shown on the admin banners and in the
+ * weekly report. Free: building, sending (and test-sending, marking as sent),
+ * the customer page with accept/decline, the PDF, storefront requests,
+ * "My quotes", the chaser and expiry reminder, auto-expiry, HULO Payments pay
+ * links on acceptance, EventBus events, KPIs and the 12-month report.
+ */
 export declare const PREMIUM_FEATURES: string[];
 /** The usage figures this plugin reports (evaluation + heartbeat stats,
  *  weekly report, dashboard widget). Keys are stable; every value is a
@@ -28,10 +36,25 @@ export interface DigestHooks {
     licence: () => LicenceStatus | null;
     evalState: () => EvaluationState | null;
 }
+/** 'send' (to the customer), 'mark_sent' (shared by the store) or 'test' (to staff). */
+export type SendMode = 'send' | 'mark_sent' | 'test';
+/** A check that may hold a send: return a message to refuse it, or null to let it go. */
+export type PreSendGate = (q: any, mode: SendMode, actor: string) => Promise<string | null>;
+/** Told about every trail entry (after it is stored). */
+export type TrailListener = (e: {
+    id: number;
+    quoteId: number;
+    type: string;
+    detail: string;
+    actor: string;
+}) => void;
 export declare class QuotationService implements OnModuleInit {
     private connection;
     private channelService;
     private orderService;
+    private eventBus?;
+    private requestContextService?;
+    private customerService?;
     private options;
     private licenceStore;
     /** Small per-plugin settings (weekly report recipient, dismissed set-up items, trial lead). */
@@ -46,10 +69,24 @@ export declare class QuotationService implements OnModuleInit {
         instanceId: () => string | null;
         onLicence: (key: string) => Promise<boolean>;
     }): PurchaseClaimClient;
-    constructor(connection: TransactionalConnection, channelService: ChannelService, orderService: OrderService);
+    constructor(connection: TransactionalConnection, channelService: ChannelService, orderService: OrderService, eventBus?: EventBus | undefined, requestContextService?: RequestContextService | undefined, customerService?: CustomerService | undefined);
     private get db();
+    /** The SQL adapter (MariaDB/MySQL/Postgres) the companion services share. */
+    get sql(): import("@huloglobal/vendure-licence-sdk").DbAdapter;
     setOptions(o: QuotationsPluginOptions): void;
     getOptions(): QuotationsPluginOptions;
+    private premiumCheck;
+    setPremiumCheck(fn: () => boolean): void;
+    /** Licensed, or inside the evaluation. */
+    isPremium(): boolean;
+    private preSendGates;
+    addPreSendGate(gate: PreSendGate): void;
+    /** The first refusal from a gate, or null. Test sends go through the gates too (they decide whether to hold them). */
+    preSend(q: any, mode: SendMode, actor: string): Promise<string | null>;
+    private trailListeners;
+    onTrail(fn: TrailListener): void;
+    /** A request context on the quote's channel for work no admin started (the customer page, the cron, payment events). */
+    systemCtx(channelId: number): Promise<RequestContext>;
     onModuleInit(): Promise<void>;
     loadStoredLicenceKey(): Promise<string | null>;
     storeLicenceKey(key: string): Promise<void>;
@@ -59,6 +96,19 @@ export declare class QuotationService implements OnModuleInit {
     getConfig(channelId: number): Promise<QuoteChannelConfig>;
     getAllConfigs(): Promise<QuoteChannelConfig[]>;
     saveConfig(c: QuoteChannelConfig): Promise<void>;
+    /** Whether the channel's catalogue prices include tax (Vendure's Channel.pricesIncludeTax). */
+    channelTax(channelId: number): Promise<{
+        pricesIncludeTax: boolean;
+    }>;
+    /**
+     * Before 0.10.1 a storefront request on a "prices include tax" channel was
+     * priced from the VAT-inclusive catalogue price and VAT was added again.
+     * Requests nobody has touched yet (status `requested`, never edited, never
+     * sent) are re-priced here, once, with the VAT split out of the price; the
+     * trail records the old and new totals. Anything sent or edited is left
+     * alone (see the README for the read-only check). Returns the references fixed.
+     */
+    repairDoubleVatRequests(): Promise<string[]>;
     /** Atomically claims the next quote number for a channel. */
     private nextReference;
     private sanitizeLines;
@@ -76,7 +126,14 @@ export declare class QuotationService implements OnModuleInit {
         page?: number;
         perPage?: number;
     }): Promise<any>;
-    private logEvent;
+    /**
+     * Add an entry to the quote's activity trail, then tell the listeners
+     * (webhooks, pay links) and publish a {@link QuotationEvent} on the
+     * EventBus for the types subscribers care about.
+     */
+    logEvent(quoteId: number, type: string, detail: string, actor?: string): Promise<void>;
+    /** Publish a QuotationEvent (never throws; subscribers run after this request's work). */
+    publishEvent(quoteIdOrQuote: number | any, type: QuotationEventType, detail: string, actor?: string): Promise<void>;
     quoteUrl(token: string): string;
     private smtpSettings;
     private mailer;
@@ -84,13 +141,67 @@ export declare class QuotationService implements OnModuleInit {
     private transporter;
     /** sendMail with a hard deadline so a stuck SMTP host cannot hold a request or the cron. */
     private sendWithDeadline;
+    /**
+     * The quote's validity period in days: as set in the editor, else derived
+     * from the stored dates (quotes made before 0.9.0), else the channel default.
+     */
+    validityDaysOf(q: any, cfg?: QuoteChannelConfig): number;
+    /**
+     * E-mail the quote to the customer and open it for their response. A
+     * first send (draft or request) starts the validity period, so the e-mail
+     * (and its PDF) carry the new date; a resend keeps the date, and a quote
+     * whose date has passed must be extended first. Free.
+     */
     sendQuote(quoteId: number, actor: string): Promise<{
         ok: boolean;
         reason?: string;
     }>;
+    /**
+     * The store shared the quote itself (the PDF, or the customer link by its
+     * own e-mail): open it for the customer's response without e-mailing.
+     * Only a draft or a request moves, and its validity starts now. Free.
+     */
+    markSent(quoteId: number, actor: string): Promise<{
+        ok: boolean;
+        reason?: string;
+    }>;
+    /** The {{placeholders}} every customer e-mail can use. */
+    emailVars(q: any, cfg: QuoteChannelConfig, extra?: Record<string, string>): Record<string, string>;
     private deliverEmail;
-    /** Fire-and-forget notification to the merchant on accept/decline. */
+    /**
+     * One e-mail to the customer (or `to`, for a test), as the member of staff
+     * who prepared the quote: their name fronts the From header and replies go
+     * straight to them. Templates use {{placeholders}} (see emailVars). The
+     * template text sits in the shared e-mail design (emails.ts) with the
+     * quote's summary and button; a plain-text part goes with it.
+     */
+    emailCustomer(q: any, cfg: QuoteChannelConfig, subjectTpl: string, bodyTpl: string, opts?: {
+        to?: string;
+        test?: boolean;
+        attachPdf?: boolean;
+        button?: {
+            url: string;
+            label: string;
+        };
+        vars?: Record<string, string>;
+        kind?: CustomerKind;
+        amountDue?: string;
+    }): Promise<{
+        ok: boolean;
+        reason?: string;
+    }>;
+    /** A note to members of staff (approvals), in the compact e-mail design. Never throws. */
+    mailStaff(to: string[], subject: string, mail: {
+        html: string;
+        text: string;
+    } | string): Promise<boolean>;
+    /** The admin link to one quote, when the admin URL is known. */
+    quoteAdminUrl(quoteId: number): string;
+    /** Fire-and-forget notification to the merchant (request, first view, accept/decline). */
     private notifyMerchant;
+    /** The rows every store notification about a quote shows. */
+    private quoteRows;
+    private adminButton;
     markViewed(token: string): Promise<any | null>;
     /** `version` is the fingerprint the quote page embedded (see quote-version.ts); an acceptance must carry the current one. */
     respond(token: string, action: 'accept' | 'decline', name: string, comment: string, version?: string): Promise<{
@@ -105,12 +216,31 @@ export declare class QuotationService implements OnModuleInit {
      * "Quotation …" surcharge, so the draft order total equals the quote
      * total exactly. The admin completes the draft as usual.
      */
-    convertToDraftOrder(ctx: RequestContext, quoteId: number, actor: string): Promise<{
+    convertToDraftOrder(ctx: RequestContext, quoteId: number, actor: string, opts?: {
+        system?: boolean;
+    }): Promise<{
         ok: boolean;
         reason?: string;
         orderId?: number;
         orderCode?: string;
     }>;
+    /**
+     * Put the quote's customer on the draft order: the linked account, else an
+     * existing customer with the quote's e-mail address (never renamed), else
+     * a new guest customer. Best effort: a failure leaves the draft without a
+     * customer, as before, for the admin to set.
+     */
+    private attachCustomer;
+    /**
+     * Keep a converted draft order at the quoted price when it leaves Draft. Vendure 3.8+
+     * recalculates every order on the transition to ArrangingPayment, so catalogue price or
+     * promotion changes made after the conversion would otherwise move the total away from the
+     * price the customer accepted. Called by the plugin's order process inside the transition's
+     * transaction; re-balances the quote surcharge on the in-memory order, which Vendure saves.
+     * Leaves orders alone that are not from a quote, or whose lines an admin has since changed.
+     * Shipping is not part of a quote and is left as it is.
+     */
+    keepQuotedTotal(ctx: RequestContext, order: Order): Promise<'not-a-quote' | 'unchanged' | 'lines-changed' | 'repriced'>;
     private requestHits;
     /** Sliding-window throttle for the public request endpoint. */
     private requestAllowed;
@@ -125,7 +255,14 @@ export declare class QuotationService implements OnModuleInit {
      * gets an acknowledgement carrying the reference. Never throws for
      * bots: honeypot hits look successful and persist nothing.
      */
-    createRequest(channelId: number, input: QuoteRequestInput, clientKey: string): Promise<{
+    /** Requests from this address in the last hour, from the database (shared by every process, kept across restarts). */
+    private recentRequestsFor;
+    /**
+     * `customerId` is the signed-in storefront customer, when the request
+     * carried a shop session: the request is then linked to that account (and
+     * shows under "My quotes"). Guest requests are never linked by e-mail.
+     */
+    createRequest(channelId: number, input: QuoteRequestInput, clientKey: string, customerId?: number | null, clientIp?: string | null): Promise<{
         ok: boolean;
         reference?: string;
         reason?: string;
@@ -149,11 +286,47 @@ export declare class QuotationService implements OnModuleInit {
     } | null>;
     /** Existing Vendure customers for the editor's customer picker. */
     searchCustomers(term: string): Promise<any[]>;
-    /** Send the real quote email to a staff address instead of the customer. */
+    /** Send the real quote email to a staff address instead of the customer. The quote does not change. Free. */
     testSend(quoteId: number, to: string): Promise<{
         ok: boolean;
         reason?: string;
     }>;
+    /**
+     * The customer quote page exactly as the customer would see it, for staff:
+     * it does not count as an opening and its accept form is switched off.
+     */
+    staffPreviewHtml(quoteId: number): Promise<string | null>;
+    /** Payment / deposit text and buttons for the customer page (filled in by the payment service). */
+    pageExtrasProvider: ((q: any) => Promise<{
+        payUrl?: string;
+        payLabel?: string;
+        paid?: boolean;
+        depositText?: string;
+    }>) | null;
+    pageExtras(q: any): Promise<{
+        payUrl?: string;
+        payLabel?: string;
+        paid?: boolean;
+        depositText?: string;
+        pdfUrl?: string;
+    }>;
+    /**
+     * The quote as a PDF (free). The "accept online" line is printed while the
+     * customer can still respond. Drafts render with the dates they would get
+     * if sent now.
+     */
+    quotePdf(quoteId: number | null, token?: string): Promise<{
+        filename: string;
+        pdf: Buffer;
+    } | null>;
+    /** The customer id behind a storefront session's user, or null. */
+    customerIdForUser(userId: number | string | null | undefined): Promise<number | null>;
+    /**
+     * Quotes linked to one customer account (customerId), never matched by
+     * e-mail: each row carries the quote's secret link. Drafts are the store's
+     * work in progress and never shown; requests show as "awaiting price".
+     */
+    quotesForCustomer(customerId: number, channelId?: number | null): Promise<any[]>;
     /** The customer email, rendered for preview. */
     previewEmail(quoteId: number): Promise<{
         ok: boolean;
@@ -164,17 +337,42 @@ export declare class QuotationService implements OnModuleInit {
     extendValidity(quoteId: number, days: number, actor: string): Promise<any>;
     /** Internal staff comment on the activity trail (never customer-visible). */
     addComment(quoteId: number, text: string, actor: string): Promise<any>;
-    expireOverdue(): Promise<number>;
+    /** Expire quotes whose validity has passed (free), one by one so each gets its trail entry and event. */
+    expireOverdue(batch?: number): Promise<number>;
+    /** Claim one reminder (its column still empty), send it, and release the claim when the e-mail fails. */
+    private remind;
+    /** The hourly reminders (free): one chaser for an unopened quote, one expires-soon reminder. */
     runChasers(): Promise<{
         chasers: number;
         expiryReminders: number;
     }>;
+    /** Per-currency sums: money is never added across currencies. */
+    private static byCurrency;
+    /**
+     * KPIs for the Quotes tab. Money is reported per currency (B5): every
+     * value is a `{ GBP: …, EUR: … }` map in minor units.
+     */
     stats(channelId: number | null): Promise<any>;
+    /**
+     * The last 12 calendar months (free): per month, quotes created, sent and
+     * accepted, the win rate on quotes sent that month, and the value won per
+     * currency (by the month the customer accepted).
+     */
+    monthlyReport(channelId: number | null, now?: Date): Promise<{
+        months: any[];
+        currencies: string[];
+    }>;
+    /** The store's main currency: the default channel's, else the first channel config's, else GBP. */
+    primaryCurrency(): Promise<string>;
+    /** Value won (accepted, by response date) in `[from, to)`, per currency. */
+    periodWonByCurrency(from: Date, to: Date): Promise<Record<string, number>>;
     /**
      * Counts for one period `[from, to)`:
      *  - quotesCreated / quotesSent / requestsReceived — by their own timestamp
-     *  - quotesAccepted + valueWonPence — accepted (or since converted) with the
-     *    customer's response inside the period
+     *  - quotesAccepted — accepted (or since converted) with the customer's
+     *    response inside the period
+     *  - valueWonPence — the value of those, in the store's main currency only
+     *    (never summed across currencies; see periodWonByCurrency for the rest)
      *  - winRatePct — of the quotes *sent* in the period, the share accepted so far
      * Every event also bumps `updatedAt`, so the scan is bounded by it.
      */
@@ -182,13 +380,18 @@ export declare class QuotationService implements OnModuleInit {
     /** Anonymous aggregates for the last 30 days — the evaluation reminder
      *  emails and the daily heartbeat. Numbers only, never personal data. */
     evalStats(): Promise<Record<string, number>>;
+    /**
+     * The figures as report lines. Value won is one line per currency when
+     * quotes were won in more than one currency, or in a currency other than
+     * GBP (the report's money format): never one sum across currencies.
+     */
     private toDigestStats;
     /** Top three non-zero 30-day figures, formatted for the admin banner. */
     recentStats(): Promise<{
         label: string;
         value: string;
     }[]>;
-    /** Three headline figures for the dashboard widget (last 7 days). */
+    /** Three headline figures for the dashboard widget (last 7 days); value won per currency. */
     widgetStats(): Promise<{
         label: string;
         value: string;

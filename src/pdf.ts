@@ -1,5 +1,5 @@
 import * as zlib from 'zlib';
-import { formatMoney } from './pricing';
+import { formatMoney, isInclusive, totalsRows } from './pricing';
 import { QuoteChannelConfig } from './types';
 
 /**
@@ -238,7 +238,7 @@ export function renderQuotePdf(q: any, cfg: QuoteChannelConfig, acceptUrl?: stri
     const header = () => {
         p.text(L, p.y, 'ITEM', 7.5, true, '#6b7280');
         p.textRight(cols.qty, p.y, 'QTY', 7.5, true, '#6b7280');
-        p.textRight(cols.unit, p.y, 'UNIT', 7.5, true, '#6b7280');
+        p.textRight(cols.unit, p.y, isInclusive(q) ? 'UNIT INC. VAT' : 'UNIT', 7.5, true, '#6b7280');
         p.textRight(cols.disc, p.y, 'DISC.', 7.5, true, '#6b7280');
         p.textRight(cols.total, p.y, 'TOTAL', 7.5, true, '#6b7280');
         p.y += 6;
@@ -264,19 +264,28 @@ export function renderQuotePdf(q: any, cfg: QuoteChannelConfig, acceptUrl?: stri
 
     p.ensure(90);
     p.y += 4;
-    const rows: Array<[string, string]> = [['Subtotal', money(q.subTotalPence)]];
-    if (Number(q.discountPence) > 0) rows.push(['Discount', '-' + money(q.discountPence)]);
-    rows.push([`VAT (${pctText(Number(q.vatRate))})`, money(q.vatPence)]);
-    for (const [k, v] of rows) {
-        p.text(R - 200, p.y, k, 9.5, false, '#374151');
-        p.textRight(R, p.y, v, 9.5);
+    // Ex-VAT quotes: Subtotal, Discount, VAT, then Total. VAT-inclusive quotes: Subtotal and Discount
+    // inc. VAT, Total, then the VAT the total includes (see totalsRows).
+    const all = totalsRows(q);
+    const grandAt = all.findIndex(r => r.grand);
+    const before = all.slice(0, grandAt);
+    const after = all.slice(grandAt + 1);
+    for (const r of before) {
+        p.text(R - 200, p.y, r.label, 9.5, false, '#374151');
+        p.textRight(R, p.y, (r.negative ? '-' : '') + money(r.pence), 9.5);
         p.y += 15;
     }
     p.hline(p.y - 8, '#d1d5db', 1.2, R - 200, R);
     p.y += 6;
     p.text(R - 200, p.y, 'Total', 12, true);
     p.textRight(R, p.y, money(q.totalPence), 12, true);
-    p.y += 30;
+    p.y += after.length ? 18 : 30;
+    for (const r of after) {
+        p.text(R - 200, p.y, r.label, 9, false, '#6b7280');
+        p.textRight(R, p.y, money(r.pence), 9, false, '#6b7280');
+        p.y += 15;
+    }
+    if (after.length) p.y += 12;
 
     if (extra?.depositText) {
         p.ensure(24);

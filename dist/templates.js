@@ -1,7 +1,5 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.renderQuoteEmailText = renderQuoteEmailText;
-exports.renderQuoteEmailHtml = renderQuoteEmailHtml;
 exports.renderQuotePage = renderQuotePage;
 const pricing_1 = require("./pricing");
 const quote_version_1 = require("./quote-version");
@@ -14,41 +12,10 @@ function fmtDate(d) {
     const dt = new Date(d);
     return dt.toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric' });
 }
-function renderQuoteEmailText(body) {
-    return body;
-}
-/** Simple, mail-client-safe HTML wrapper around the (already rendered) body. */
-function renderQuoteEmailHtml(body, q, cfg, url) {
-    const accent = cfg.accentColor || '#1d4ed8';
-    const paragraphs = body
-        .split(/\n{2,}/)
-        .map(p => `<p style="margin:0 0 14px;line-height:1.6">${esc(p).replace(/\n/g, '<br>')}</p>`)
-        .join('');
-    return `<!doctype html><html><body style="margin:0;background:#f4f6fb;font-family:Arial,Helvetica,sans-serif;color:#1f2937">
-<div style="max-width:560px;margin:24px auto;background:#ffffff;border-radius:10px;overflow:hidden;border:1px solid #e5e7eb">
-  <div style="background:${esc(accent)};padding:18px 28px">
-    ${cfg.logoUrl ? `<img src="${esc(cfg.logoUrl)}" alt="${esc(cfg.businessName)}" style="max-height:36px">`
-        : `<span style="color:#ffffff;font-size:18px;font-weight:bold">${esc(cfg.businessName || 'Quotation')}</span>`}
-  </div>
-  <div style="padding:26px 28px">
-    ${paragraphs}
-    <table role="presentation" cellpadding="0" cellspacing="0" style="margin:18px 0"><tr><td style="border-radius:8px;background:${esc(accent)}">
-      <a href="${esc(url)}" style="display:inline-block;padding:13px 26px;color:#ffffff;text-decoration:none;font-weight:bold">View & respond to quote ${esc(q.reference)} →</a>
-    </td></tr></table>
-    <p style="font-size:12px;color:#6b7280;margin:18px 0 0">Total: <strong>${esc((0, pricing_1.formatMoney)(q.totalPence, q.currency))}</strong> inc. VAT · valid until ${esc(fmtDate(q.validUntil))}</p>
-  </div>
-  <div style="border-top:1px solid #e5e7eb;background:#f8fafc;padding:16px 28px;font-size:11.5px;color:#94a3b8;line-height:1.7">
-    <strong style="color:#64748b">${esc(cfg.businessName || '')}</strong>
-    ${cfg.addressText ? `<br>${esc(cfg.addressText).replace(/\n/g, ', ')}` : ''}
-    ${cfg.phone || cfg.websiteUrl ? `<br>${[cfg.phone ? esc(cfg.phone) : '', cfg.websiteUrl ? `<a href="${esc(cfg.websiteUrl)}" style="color:#64748b">${esc(cfg.websiteUrl.replace(/^https?:\/\//, ''))}</a>` : ''].filter(Boolean).join(' · ')}` : ''}
-    ${cfg.footerNote ? `<br>${esc(cfg.footerNote)}` : ''}
-  </div>
-</div>
-</body></html>`;
-}
-/** The public customer-facing quote page (view / accept / decline / print). */
 function renderQuotePage(q, cfg, opts = {}) {
     const accent = cfg.accentColor || '#1d4ed8';
+    const extra = opts.extra || {};
+    const safeUrl = (u) => (u && /^https?:\/\//i.test(u) ? u : '');
     const money = (p) => (0, pricing_1.formatMoney)(p, q.currency);
     const open = ['sent', 'viewed'].includes(q.status);
     const expired = q.status === 'expired' || (q.validUntil && new Date(q.validUntil) < new Date() && open);
@@ -102,6 +69,11 @@ function renderQuotePage(q, cfg, opts = {}) {
   .banner { margin:0 0 20px; padding:12px 16px; border-radius:10px; font-size:14px; }
   .banner.ok { background:#ecfdf5; border:1px solid #6ee7b7; color:#047857; }
   .banner.warn { background:#fffbeb; border:1px solid #fde68a; color:#92400e; }
+  .banner.info { background:#eff6ff; border:1px solid #bfdbfe; color:#1e40af; }
+  .paybox { margin:0 0 20px; padding:14px 18px; border-radius:10px; background:#f0fdf4; border:1px solid #86efac; display:flex; justify-content:space-between; align-items:center; gap:12px; flex-wrap:wrap; font-weight:600; }
+  .paybtn { background:#059669; color:#fff; text-decoration:none; padding:10px 20px; border-radius:8px; font-weight:700; }
+  .toolbar { gap:8px; }
+  .toolbar .tbtn { background:#fff; border:1px solid #d1d5db; border-radius:8px; padding:8px 16px; font-size:13px; color:inherit; text-decoration:none; }
   .respond { margin:26px 0 0; padding:20px; background:#f8fafc; border:1px solid #e5e7eb; border-radius:12px; }
   .respond h3 { margin:0 0 10px; font-size:16px; }
   .respond input[type=text], .respond textarea { width:100%; box-sizing:border-box; padding:11px 12px; font-size:15px; border:1px solid #d1d5db; border-radius:8px; margin:0 0 10px; font-family:inherit; }
@@ -113,16 +85,19 @@ function renderQuotePage(q, cfg, opts = {}) {
   .toolbar button { background:#fff; border:1px solid #d1d5db; border-radius:8px; padding:8px 16px; cursor:pointer; font-size:13px; }
   @media print {
     body { background:#fff; }
-    .toolbar, .respond, .banner { display:none !important; }
+    .toolbar, .respond, .banner, .paybox { display:none !important; }
     .card { border:0; box-shadow:none; }
   }
 </style>
 </head>
 <body>
 <div class="page">
-  <div class="toolbar"><button onclick="window.print()">Print / save as PDF</button></div>
+  <div class="toolbar">${extra.pdfUrl && !opts.preview ? `<a class="tbtn" href="${esc(extra.pdfUrl)}">Download PDF</a>` : ''}<button onclick="window.print()">Print</button></div>
+  ${opts.preview ? `<div class="banner info">Staff preview: this is the page the customer sees. Opening it here does not count as the customer opening it, and the accept form is switched off.</div>` : ''}
   ${opts.message ? `<div class="banner ${opts.done ? 'ok' : 'warn'}">${esc(opts.message)}</div>` : ''}
   ${statusBanner}
+  ${extra.paid ? `<div class="banner ok">Paid in full — thank you.</div>`
+        : safeUrl(extra.payUrl) && (q.status === 'accepted' || q.status === 'converted') ? `<div class="paybox"><div>${esc(extra.payLabel || 'Pay securely online')}</div><a class="paybtn" href="${esc(safeUrl(extra.payUrl))}" rel="noopener">${esc(extra.payLabel ? 'Pay now' : 'Pay now')} →</a></div>` : ''}
   <div class="card">
     <div class="head">
       ${cfg.logoUrl ? `<img src="${esc(cfg.logoUrl)}" alt="${esc(cfg.businessName)}">` : `<span class="biz">${esc(cfg.businessName || 'Quotation')}</span>`}
@@ -137,18 +112,17 @@ function renderQuotePage(q, cfg, opts = {}) {
         ${q.preparedByName ? `<div>Prepared by<strong>${esc(q.preparedByName)}</strong></div>` : ''}
       </div>
       <table class="lines">
-        <thead><tr><th>Item</th><th style="text-align:right">Qty</th><th style="text-align:right">Unit</th><th style="text-align:right">Disc.</th><th style="text-align:right">Total</th></tr></thead>
+        <thead><tr><th>Item</th><th style="text-align:right">Qty</th><th style="text-align:right">${(0, pricing_1.isInclusive)(q) ? 'Unit inc. VAT' : 'Unit'}</th><th style="text-align:right">Disc.</th><th style="text-align:right">Total</th></tr></thead>
         <tbody>${rows}</tbody>
       </table>
       <div class="totals">
-        <div><span>Subtotal</span><span>${esc(money(q.subTotalPence))}</span></div>
-        ${q.discountPence > 0 ? `<div><span>Discount</span><span>−${esc(money(q.discountPence))}</span></div>` : ''}
-        <div><span>VAT (${esc(Number(q.vatRate).toFixed(1).replace(/\.0$/, ''))}%)</span><span>${esc(money(q.vatPence))}</span></div>
-        <div class="grand"><span>Total</span><span>${esc(money(q.totalPence))}</span></div>
+        ${(0, pricing_1.totalsRows)(q).map(r => `<div${r.grand ? ' class="grand"' : ''}${r.muted ? ' style="color:#6b7280;font-size:13px"' : ''}><span>${esc(r.label)}</span><span>${r.negative ? '−' : ''}${esc(money(r.pence))}</span></div>`).join('\n        ')}
       </div>
+      ${extra.depositText ? `<div class="notes"><strong>${esc(extra.depositText)}</strong></div>` : ''}
       ${q.notes ? `<div class="notes"><h3>Notes</h3><div>${esc(q.notes).replace(/\n/g, '<br>')}</div></div>` : ''}
       ${q.terms ? `<div class="terms"><h3>Terms</h3><div>${esc(q.terms).replace(/\n/g, '<br>')}</div></div>` : ''}
-      ${open && !expired ? `
+      ${open && !expired && opts.preview ? `<div class="respond"><h3>Ready to go ahead?</h3><p class="sig-note">The customer types their name here and clicks Accept or Decline. Switched off in the staff preview.</p></div>` : ''}
+      ${open && !expired && !opts.preview ? `
       <div class="respond">
         <h3>Ready to go ahead?</h3>
         <form method="post" action="">

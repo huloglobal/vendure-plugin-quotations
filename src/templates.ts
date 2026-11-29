@@ -1,4 +1,4 @@
-import { formatMoney } from './pricing';
+import { formatMoney, isInclusive, totalsRows } from './pricing';
 import { quoteVersion } from './quote-version';
 import { QuoteChannelConfig } from './types';
 
@@ -127,14 +127,11 @@ export function renderQuotePage(q: any, cfg: QuoteChannelConfig, opts: { message
         ${q.preparedByName ? `<div>Prepared by<strong>${esc(q.preparedByName)}</strong></div>` : ''}
       </div>
       <table class="lines">
-        <thead><tr><th>Item</th><th style="text-align:right">Qty</th><th style="text-align:right">Unit</th><th style="text-align:right">Disc.</th><th style="text-align:right">Total</th></tr></thead>
+        <thead><tr><th>Item</th><th style="text-align:right">Qty</th><th style="text-align:right">${isInclusive(q) ? 'Unit inc. VAT' : 'Unit'}</th><th style="text-align:right">Disc.</th><th style="text-align:right">Total</th></tr></thead>
         <tbody>${rows}</tbody>
       </table>
       <div class="totals">
-        <div><span>Subtotal</span><span>${esc(money(q.subTotalPence))}</span></div>
-        ${q.discountPence > 0 ? `<div><span>Discount</span><span>−${esc(money(q.discountPence))}</span></div>` : ''}
-        <div><span>VAT (${esc(Number(q.vatRate).toFixed(1).replace(/\.0$/, ''))}%)</span><span>${esc(money(q.vatPence))}</span></div>
-        <div class="grand"><span>Total</span><span>${esc(money(q.totalPence))}</span></div>
+        ${totalsRows(q).map(r => `<div${r.grand ? ' class="grand"' : ''}${r.muted ? ' style="color:#6b7280;font-size:13px"' : ''}><span>${esc(r.label)}</span><span>${r.negative ? '−' : ''}${esc(money(r.pence))}</span></div>`).join('\n        ')}
       </div>
       ${extra.depositText ? `<div class="notes"><strong>${esc(extra.depositText)}</strong></div>` : ''}
       ${q.notes ? `<div class="notes"><h3>Notes</h3><div>${esc(q.notes).replace(/\n/g, '<br>')}</div></div>` : ''}

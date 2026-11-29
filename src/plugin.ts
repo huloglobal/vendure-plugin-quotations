@@ -11,6 +11,7 @@ import { QuotationController } from './quotation.controller';
 import { QuotationCrons } from './crons';
 import { quotedTotalOrderProcess } from './quote-total';
 import { QuotationsPluginOptions } from './types';
+import { resolveClientIpOptions } from './client-ip';
 
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const PKG_VERSION: string = require('../package.json').version;
@@ -165,6 +166,8 @@ export class QuotationsPlugin {
 
     static init(options: QuotationsInitOptions = {}): Type<QuotationsPlugin> {
         cachedOptions = options;
+        // A malformed trusted-proxy entry is a configuration error: fail at boot, not per request.
+        resolveClientIpOptions(options.trustedClientIp);
         warnIfIncompatibleVendure({ pluginPackageName: PKG_NAME, pluginPackageVersion: PKG_VERSION, supportedRange: { min: '3.5.0', max: '4.0.0' } });
 
         if (!QuotationsPlugin.revocation) { QuotationsPlugin.revocation = new RevocationChecker(REVOCATION_URL); QuotationsPlugin.revocation.start(); }

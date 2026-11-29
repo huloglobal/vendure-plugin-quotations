@@ -7,3 +7,6 @@ export { QuotationEvent, QuotationEventType, QuotationEventQuote } from './event
 export type { QuotePayLinkProvider, QuotePayLinkInput, QuotePayLink } from './pay-links';
 export * from './types';
 export { quoteTotals, lineTotal, formatMoney } from './pricing';
+export { netOfGross, totalsRows, isInclusive, requestVatRate } from './pricing';
+export { requestClientIp } from './client-ip';
+export type { QuotationsTrustedClientIpOptions } from './client-ip';

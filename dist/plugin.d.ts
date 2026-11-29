@@ -4,8 +4,11 @@ import { QuotationService } from './quotation.service';
 import { QuotationsPluginOptions } from './types';
 export interface QuotationsInitOptions extends QuotationsPluginOptions {
     /** JWT licence from huloglobal.com. Without it the plugin runs in the
-     *  FREE tier: draft, price and preview quotes only — sending, chasers
-     *  and order conversion require a licence (or the 14-day evaluation). */
+     *  FREE tier: build, send, chase and remind, the customer page, PDF,
+     *  storefront requests, "My quotes" and pay links on acceptance. Admin
+     *  conversion to draft orders, templates, follow-up sequences, discount
+     *  approval, webhooks, sales reports, deposits, the weekly report and the
+     *  set-up checklist need a licence (or the 14-day evaluation). */
     licenceKey?: string;
 }
 export declare function getOptions(): QuotationsInitOptions;

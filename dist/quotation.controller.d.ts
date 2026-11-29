@@ -1,17 +1,34 @@
 import type { Request, Response } from 'express';
 import { RequestContext } from '@vendure/core';
+import { HitLimiter } from './rate-limit';
 import { QuotationService } from './quotation.service';
+import { QuotationProService } from './pro.service';
+import { QuotationPaymentService } from './payment.service';
 export declare class QuotationController {
     private service;
-    constructor(service: QuotationService);
-    publicQuote(token: string, res: Response): Promise<Response<any, Record<string, any>>>;
-    publicRespond(token: string, body: any, res: Response): Promise<Response<any, Record<string, any>>>;
+    private pro;
+    private payments;
+    constructor(service: QuotationService, pro: QuotationProService, payments: QuotationPaymentService);
+    /** Exposed for tests. */
+    readonly limiter: HitLimiter;
+    private pdfAllowed;
+    publicQuote(req: Request, token: string, res: Response): Promise<Response<any, Record<string, any>>>;
+    /** The quote as a PDF, from the customer link. Does not count as opening the quote. */
+    publicPdf(req: Request, token: string, res: Response): Promise<Response<any, Record<string, any>>>;
+    /**
+     * The signed-in customer's quotes on this channel (shop session cookie or
+     * bearer token, channel from the `vendure-token` header). Each row has the
+     * quote link, the PDF link and, when one is due, the pay link.
+     */
+    myQuotes(ctx: RequestContext, res: Response): Promise<Response<any, Record<string, any>>>;
+    publicRespond(req: Request, token: string, body: any, res: Response): Promise<Response<any, Record<string, any>>>;
     /** Storefronts POST here (JSON). Channel from the `vendure-token` header
      *  or `channelToken` in the body; falls back to the default channel. */
-    publicRequest(req: Request, body: any, res: Response): Promise<Response<any, Record<string, any>>>;
+    publicRequest(ctx: RequestContext, req: Request, body: any, res: Response): Promise<Response<any, Record<string, any>>>;
     private notFoundHtml;
     meta(ctx: RequestContext, res: Response): Promise<Response<any, Record<string, any>> | undefined>;
     private tier;
+    /** The set-up checklist is premium: without premium it reports nothing to do (and the card stays hidden). */
     setup(ctx: RequestContext, res: Response): Promise<Response<any, Record<string, any>> | undefined>;
     /** Dismiss an optional checklist item (only the ones marked dismissible). */
     setupDismiss(ctx: RequestContext, res: Response, body: any): Promise<Response<any, Record<string, any>> | undefined>;
@@ -58,23 +75,52 @@ export declare class QuotationController {
     remove(ctx: RequestContext, res: Response, id: string): Promise<Response<any, Record<string, any>> | undefined>;
     cancel(ctx: RequestContext, res: Response, id: string): Promise<Response<any, Record<string, any>> | undefined>;
     duplicate(ctx: RequestContext, res: Response, id: string, body: any): Promise<Response<any, Record<string, any>> | undefined>;
-    /** Send (or re-send) the quote email. Premium-gated. */
+    /** Send (or re-send) the quote email. Free. */
     send(ctx: RequestContext, res: Response, id: string): Promise<Response<any, Record<string, any>> | undefined>;
-    /** Convert an accepted quote to a draft order. Premium-gated. */
+    /** The store shared the quote itself: open it for the customer without e-mailing. Free. */
+    markSent(ctx: RequestContext, res: Response, id: string): Promise<Response<any, Record<string, any>> | undefined>;
+    /** Convert an accepted quote to a draft order from the admin. Premium-gated (the pay link converts on its own, free). */
     convert(ctx: RequestContext, res: Response, id: string): Promise<Response<any, Record<string, any>> | undefined>;
     stats(ctx: RequestContext, res: Response, channelId?: string): Promise<Response<any, Record<string, any>> | undefined>;
     staff(ctx: RequestContext, res: Response, q?: string): Promise<Response<any, Record<string, any>> | undefined>;
     /** The signed-in administrator — default identity for "send as". */
     staffMe(ctx: RequestContext, res: Response): Promise<Response<any, Record<string, any>> | undefined>;
     customers(ctx: RequestContext, res: Response, q?: string): Promise<Response<any, Record<string, any>> | undefined>;
-    /** Send the quote email to a staff address for checking. Premium-gated
-     *  like real sending (it exercises the same SMTP path). */
+    /** Send the quote email to a staff address for checking. Free. */
     testSend(ctx: RequestContext, res: Response, id: string, body: any): Promise<Response<any, Record<string, any>> | undefined>;
     /** Rendered customer email for the preview pane. */
     preview(ctx: RequestContext, res: Response, id: string): Promise<Response<any, Record<string, any>> | undefined>;
     extend(ctx: RequestContext, res: Response, id: string, body: any): Promise<Response<any, Record<string, any>> | undefined>;
     comment(ctx: RequestContext, res: Response, id: string, body: any): Promise<Response<any, Record<string, any>> | undefined>;
     variants(ctx: RequestContext, res: Response, channelId?: string, q?: string): Promise<Response<any, Record<string, any>> | undefined>;
+    /** The customer page as the customer sees it; not an opening, the accept form switched off. */
+    staffPreview(ctx: RequestContext, res: Response, id: string): Promise<Response<any, Record<string, any>> | undefined>;
+    adminPdf(ctx: RequestContext, res: Response, id: string): Promise<Response<any, Record<string, any>> | undefined>;
+    monthly(ctx: RequestContext, res: Response, channelId?: string): Promise<Response<any, Record<string, any>> | undefined>;
+    sales(ctx: RequestContext, res: Response, from?: string, to?: string): Promise<Response<any, Record<string, any>> | undefined>;
+    salesCsv(ctx: RequestContext, res: Response, from?: string, to?: string): Promise<Response<any, Record<string, any>> | undefined>;
+    proSettings(ctx: RequestContext, res: Response): Promise<Response<any, Record<string, any>> | undefined>;
+    saveProSettings(ctx: RequestContext, res: Response, body: any): Promise<Response<any, Record<string, any>> | undefined>;
+    templates(ctx: RequestContext, res: Response): Promise<Response<any, Record<string, any>> | undefined>;
+    saveTemplate(ctx: RequestContext, res: Response, id: string, body: any): Promise<Response<any, Record<string, any>> | undefined>;
+    quoteFromTemplate(ctx: RequestContext, res: Response, id: string, body: any): Promise<Response<any, Record<string, any>> | undefined>;
+    renameTemplate(ctx: RequestContext, res: Response, id: string, body: any): Promise<Response<any, Record<string, any>> | undefined>;
+    deleteTemplate(ctx: RequestContext, res: Response, id: string): Promise<Response<any, Record<string, any>> | undefined>;
+    approval(ctx: RequestContext, res: Response, id: string): Promise<Response<any, Record<string, any>> | undefined>;
+    requestApproval(ctx: RequestContext, res: Response, id: string): Promise<Response<any, Record<string, any>> | undefined>;
+    decideApproval(ctx: RequestContext, res: Response, id: string, body: any): Promise<Response<any, Record<string, any>> | undefined>;
+    pendingApprovals(ctx: RequestContext, res: Response): Promise<Response<any, Record<string, any>> | undefined>;
+    webhookLog(ctx: RequestContext, res: Response): Promise<Response<any, Record<string, any>> | undefined>;
+    webhookTest(ctx: RequestContext, res: Response, hookId: string): Promise<Response<any, Record<string, any>> | undefined>;
+    webhookRetry(ctx: RequestContext, res: Response, id: string): Promise<Response<any, Record<string, any>> | undefined>;
+    webhookSecret(ctx: RequestContext, res: Response): Promise<Response<any, Record<string, any>> | undefined>;
+    payment(ctx: RequestContext, res: Response, id: string): Promise<Response<any, Record<string, any>> | undefined>;
+    payLink(ctx: RequestContext, res: Response, id: string, body: any): Promise<Response<any, Record<string, any>> | undefined>;
+    payLinkEmail(ctx: RequestContext, res: Response, id: string): Promise<Response<any, Record<string, any>> | undefined>;
+    deposit(ctx: RequestContext, res: Response, id: string, body: any): Promise<Response<any, Record<string, any>> | undefined>;
+    balance(ctx: RequestContext, res: Response, id: string, body: any): Promise<Response<any, Record<string, any>> | undefined>;
     private actor;
+    /** The administrator's e-mail address for the trail (falls back to the user id). */
+    private actorLabel;
 }
 //# sourceMappingURL=quotation.controller.d.ts.map

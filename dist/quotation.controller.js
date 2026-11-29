@@ -17,45 +17,103 @@ const common_1 = require("@nestjs/common");
 const core_1 = require("@vendure/core");
 const vendure_licence_sdk_1 = require("@huloglobal/vendure-licence-sdk");
 const no_store_1 = require("./no-store");
+const rate_limit_1 = require("./rate-limit");
 const quotation_service_1 = require("./quotation.service");
+const pro_service_1 = require("./pro.service");
+const payment_service_1 = require("./payment.service");
+const pro_settings_1 = require("./pro-settings");
+const approvals_1 = require("./approvals");
 const plugin_1 = require("./plugin");
 const templates_1 = require("./templates");
+const client_ip_1 = require("./client-ip");
 const PLUGIN_ID = 'vendure-plugin-quotations';
 const BUY_URL = `https://elite.charity/licence/buy/${PLUGIN_ID}`;
 function denyUnlessAdmin(ctx, res, write) {
     const needed = write ? [core_1.Permission.UpdateSettings] : [core_1.Permission.ReadSettings];
-    if (!ctx.userHasPermissions(needed)) {
+    if (!(0, vendure_licence_sdk_1.isAdminApiSession)(ctx) || !ctx.userHasPermissions(needed)) {
         res.status(403).json({ error: 'forbidden' });
         return true;
     }
     return false;
 }
 /** Premium = licensed OR inside the 14-day evaluation. */
-function denyUnlessPremium(res) {
+function denyUnlessPremium(res, feature = 'This feature') {
     if (plugin_1.QuotationsPlugin.hasPremiumAccess())
         return false;
     res.status(402).json({
         error: 'licence-required',
-        message: 'Sending, chasers and order conversion need a licence (or the 14-day evaluation). Drafting and previewing stay free.',
+        message: `${feature} needs a licence (or the 14-day evaluation). Quoting, sending, reminders and pay links stay free.`,
         buyUrl: BUY_URL,
     });
     return true;
 }
+/** Map a thrown error to a response: a premium refusal is a 402, everything else a 400. */
+function fail(res, e) {
+    if (e instanceof pro_service_1.PremiumRequired) {
+        return res.status(402).json({ error: 'licence-required', message: e.message, buyUrl: BUY_URL });
+    }
+    return res.status(400).json({ error: (e === null || e === void 0 ? void 0 : e.message) || 'failed', message: (e === null || e === void 0 ? void 0 : e.message) || 'failed' });
+}
+/** Public routes, per client address and sliding minute. */
+const PDF_PER_MINUTE = 20;
+/** Quote page views (a customer re-opening their quote, a printer, a link preview). */
+const PAGE_PER_MINUTE = 120;
+/** Accept / decline posts: a person needs a handful; more is guessing tokens or a loop. */
+const RESPOND_PER_MINUTE = 20;
 let QuotationController = class QuotationController {
-    constructor(service) {
+    constructor(service, pro, payments) {
         this.service = service;
+        this.pro = pro;
+        this.payments = payments;
+        /** Exposed for tests. */
+        this.limiter = new rate_limit_1.HitLimiter();
+    }
+    pdfAllowed(key) {
+        return this.limiter.allow('pdf', key, PDF_PER_MINUTE);
     }
     // ── Public: the customer quote page ────────────────────────────────
-    async publicQuote(token, res) {
+    async publicQuote(req, token, res) {
         (0, no_store_1.noStore)(res);
+        if (!this.limiter.allow('page', req.ip || 'unknown', PAGE_PER_MINUTE))
+            return res.status(429).type('text').send('Too many requests — try again in a minute.');
         const q = await this.service.markViewed(String(token || ''));
         if (!q || q.status === 'draft' || q.status === 'requested')
             return res.status(404).type('html').send(this.notFoundHtml());
         const cfg = await this.service.getConfig(q.channelId);
-        return res.type('html').send((0, templates_1.renderQuotePage)(q, cfg));
+        return res.type('html').send((0, templates_1.renderQuotePage)(q, cfg, { extra: await this.service.pageExtras(q) }));
     }
-    async publicRespond(token, body, res) {
+    /** The quote as a PDF, from the customer link. Does not count as opening the quote. */
+    async publicPdf(req, token, res) {
         (0, no_store_1.noStore)(res);
+        if (!this.pdfAllowed(req.ip || 'unknown'))
+            return res.status(429).type('text').send('Too many downloads — try again in a minute.');
+        const q = await this.service.getQuoteByToken(String(token || ''));
+        if (!q || q.status === 'draft' || q.status === 'requested')
+            return res.status(404).type('html').send(this.notFoundHtml());
+        const out = await this.service.quotePdf(Number(q.id));
+        if (!out)
+            return res.status(404).type('html').send(this.notFoundHtml());
+        res.setHeader('Content-Disposition', `inline; filename="${out.filename}"`);
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        return res.type('application/pdf').send(out.pdf);
+    }
+    // ── Storefront: "My quotes" for the signed-in customer ──────────────
+    /**
+     * The signed-in customer's quotes on this channel (shop session cookie or
+     * bearer token, channel from the `vendure-token` header). Each row has the
+     * quote link, the PDF link and, when one is due, the pay link.
+     */
+    async myQuotes(ctx, res) {
+        (0, no_store_1.noStore)(res);
+        const customerId = await this.service.customerIdForUser(ctx.activeUserId);
+        if (!customerId)
+            return res.status(401).json({ error: 'not-signed-in', message: 'Sign in to see your quotes.' });
+        return res.json({ items: await this.service.quotesForCustomer(customerId, Number(ctx.channelId) || null) });
+    }
+    async publicRespond(req, token, body, res) {
+        (0, no_store_1.noStore)(res);
+        if (!this.limiter.allow('respond', req.ip || 'unknown', RESPOND_PER_MINUTE))
+            return res.status(429).type('text').send('Too many attempts — try again in a minute.');
         const action = (body === null || body === void 0 ? void 0 : body.action) === 'decline' ? 'decline' : 'accept';
         const result = await this.service.respond(String(token || ''), action, String((body === null || body === void 0 ? void 0 : body.name) || ''), String((body === null || body === void 0 ? void 0 : body.comment) || ''), String((body === null || body === void 0 ? void 0 : body.v) || ''));
         const q = result.quote || (await this.service.getQuoteByToken(String(token || '')));
@@ -64,22 +122,29 @@ let QuotationController = class QuotationController {
         const cfg = await this.service.getConfig(q.channelId);
         return res.type('html').send((0, templates_1.renderQuotePage)(q, cfg, {
             message: result.ok
-                ? (action === 'accept' ? 'Thank you — your acceptance has been recorded.' : 'Thanks for letting us know.')
+                ? (action === 'accept'
+                    ? (cfg.payLinkOnAccept && this.payments.available() ? 'Thank you — your acceptance has been recorded. Your payment link is on its way by e-mail.' : 'Thank you — your acceptance has been recorded.')
+                    : 'Thanks for letting us know.')
                 : result.reason,
             done: result.ok,
+            extra: await this.service.pageExtras(q),
         }));
     }
     // ── Public: customer-initiated quote requests ───────────────────────
     /** Storefronts POST here (JSON). Channel from the `vendure-token` header
      *  or `channelToken` in the body; falls back to the default channel. */
-    async publicRequest(req, body, res) {
+    async publicRequest(ctx, req, body, res) {
         var _a;
         const token = String(req.headers['vendure-token'] || (body === null || body === void 0 ? void 0 : body.channelToken) || '');
         const channelId = await this.service.channelIdForToken(token);
-        // req.ip is already the client address (the host trusts its proxy); a header any client can set is not.
-        const clientKey = req.ip || String((body === null || body === void 0 ? void 0 : body.email) || '');
+        // req.ip (the host's own trust-proxy setting), or the shopper's address relayed by a storefront
+        // server that proved itself with the shared secret (trustedClientIp option); never a bare header.
+        const clientIp = (0, client_ip_1.requestClientIp)(req, this.service.getOptions().trustedClientIp);
+        const clientKey = clientIp || String((body === null || body === void 0 ? void 0 : body.email) || '');
         try {
-            const result = await this.service.createRequest(channelId, body || {}, clientKey);
+            // A signed-in storefront customer's request is linked to their account ("My quotes").
+            const customerId = await this.service.customerIdForUser(ctx === null || ctx === void 0 ? void 0 : ctx.activeUserId).catch(() => null);
+            const result = await this.service.createRequest(channelId, body || {}, clientKey, customerId, clientIp);
             if (!result.ok)
                 return res.status(((_a = result.reason) === null || _a === void 0 ? void 0 : _a.startsWith('Too many')) ? 429 : 400).json({ ok: false, message: result.reason });
             return res.status(200).json({ ok: true, reference: result.reference, message: result.reference ? `Thanks — your request ${result.reference} is with our team.` : 'Thanks — your request is with our team.' });
@@ -123,14 +188,19 @@ let QuotationController = class QuotationController {
         return plugin_1.QuotationsPlugin.isLicensed() ? 'paid' : (((_a = plugin_1.QuotationsPlugin.getEvalState()) === null || _a === void 0 ? void 0 : _a.active) ? 'trial' : 'free');
     }
     // ── Admin: set-up checklist, weekly report, dashboard widget ───────
+    /** The set-up checklist is premium: without premium it reports nothing to do (and the card stays hidden). */
     async setup(ctx, res) {
         if (denyUnlessAdmin(ctx, res, false))
             return;
+        if (!plugin_1.QuotationsPlugin.hasPremiumAccess())
+            return res.json({ items: [], complete: true, locked: true });
         return res.json(await this.service.setupChecklist());
     }
     /** Dismiss an optional checklist item (only the ones marked dismissible). */
     async setupDismiss(ctx, res, body) {
         if (denyUnlessAdmin(ctx, res, true))
+            return;
+        if (denyUnlessPremium(res, 'The set-up checklist'))
             return;
         const ok = await this.service.dismissSetupItem(String((body === null || body === void 0 ? void 0 : body.key) || ''));
         if (!ok)
@@ -143,7 +213,7 @@ let QuotationController = class QuotationController {
         const d = this.service.digest();
         if (!d)
             return res.status(503).json({ message: 'Weekly report not initialised' });
-        return res.json(await d.settings());
+        return res.json({ ...(await d.settings()), premium: plugin_1.QuotationsPlugin.hasPremiumAccess() });
     }
     async digestUpdate(ctx, res, body) {
         var _a;
@@ -158,7 +228,7 @@ let QuotationController = class QuotationController {
         if (body && 'recipient' in body)
             patch.recipient = body.recipient === null ? null : String((_a = body.recipient) !== null && _a !== void 0 ? _a : '');
         try {
-            return res.json(await d.updateSettings(patch));
+            return res.json({ ...(await d.updateSettings(patch)), premium: plugin_1.QuotationsPlugin.hasPremiumAccess() });
         }
         catch (e) {
             return res.status(400).json({ message: (e === null || e === void 0 ? void 0 : e.message) || 'Invalid settings' });
@@ -167,6 +237,8 @@ let QuotationController = class QuotationController {
     /** Send the week-to-date report now (does not move the weekly clock). */
     async digestSendTest(ctx, res, body) {
         if (denyUnlessAdmin(ctx, res, true))
+            return;
+        if (denyUnlessPremium(res, 'The weekly report'))
             return;
         const d = this.service.digest();
         if (!d)
@@ -178,6 +250,8 @@ let QuotationController = class QuotationController {
     async digestPreview(ctx, res) {
         (0, no_store_1.noStore)(res);
         if (denyUnlessAdmin(ctx, res, false))
+            return;
+        if (denyUnlessPremium(res, 'The weekly report'))
             return;
         const mail = await this.service.digestPreview();
         return res.type('html').send(mail.html);
@@ -400,20 +474,25 @@ let QuotationController = class QuotationController {
             return res.status(400).json({ error: e.message });
         }
     }
-    /** Send (or re-send) the quote email. Premium-gated. */
+    /** Send (or re-send) the quote email. Free. */
     async send(ctx, res, id) {
         if (denyUnlessAdmin(ctx, res, true))
             return;
-        if (denyUnlessPremium(res))
-            return;
-        const result = await this.service.sendQuote(Number(id), this.actor(ctx));
+        const result = await this.service.sendQuote(Number(id), await this.actorLabel(ctx));
         return res.status(result.ok ? 200 : 400).json(result);
     }
-    /** Convert an accepted quote to a draft order. Premium-gated. */
+    /** The store shared the quote itself: open it for the customer without e-mailing. Free. */
+    async markSent(ctx, res, id) {
+        if (denyUnlessAdmin(ctx, res, true))
+            return;
+        const result = await this.service.markSent(Number(id), await this.actorLabel(ctx));
+        return res.status(result.ok ? 200 : 400).json(result);
+    }
+    /** Convert an accepted quote to a draft order from the admin. Premium-gated (the pay link converts on its own, free). */
     async convert(ctx, res, id) {
         if (denyUnlessAdmin(ctx, res, true))
             return;
-        if (denyUnlessPremium(res))
+        if (denyUnlessPremium(res, 'Converting quotes to draft orders from the admin'))
             return;
         const result = await this.service.convertToDraftOrder(ctx, Number(id), this.actor(ctx));
         return res.status(result.ok ? 200 : 400).json(result);
@@ -440,12 +519,9 @@ let QuotationController = class QuotationController {
             return;
         return res.json(await this.service.searchCustomers(String(q || '')));
     }
-    /** Send the quote email to a staff address for checking. Premium-gated
-     *  like real sending (it exercises the same SMTP path). */
+    /** Send the quote email to a staff address for checking. Free. */
     async testSend(ctx, res, id, body) {
         if (denyUnlessAdmin(ctx, res, true))
-            return;
-        if (denyUnlessPremium(res))
             return;
         const to = String((body === null || body === void 0 ? void 0 : body.to) || '').trim();
         if (!/.+@.+\..+/.test(to))
@@ -488,35 +564,318 @@ let QuotationController = class QuotationController {
             return;
         return res.json(await this.service.searchVariants(Number(channelId) || 1, String(q || '')));
     }
+    // ── Admin: staff preview, PDF, 12-month report (free) ───────────────
+    /** The customer page as the customer sees it; not an opening, the accept form switched off. */
+    async staffPreview(ctx, res, id) {
+        (0, no_store_1.noStore)(res);
+        if (denyUnlessAdmin(ctx, res, false))
+            return;
+        const html = await this.service.staffPreviewHtml(Number(id));
+        if (!html)
+            return res.status(404).json({ error: 'not-found' });
+        return res.type('html').send(html);
+    }
+    async adminPdf(ctx, res, id) {
+        (0, no_store_1.noStore)(res);
+        if (denyUnlessAdmin(ctx, res, false))
+            return;
+        const out = await this.service.quotePdf(Number(id));
+        if (!out)
+            return res.status(404).json({ error: 'not-found' });
+        res.setHeader('Content-Disposition', `inline; filename="${out.filename}"`);
+        return res.type('application/pdf').send(out.pdf);
+    }
+    async monthly(ctx, res, channelId) {
+        if (denyUnlessAdmin(ctx, res, false))
+            return;
+        return res.json(await this.service.monthlyReport(channelId ? Number(channelId) : null));
+    }
+    // ── Admin: sales reports (premium) ──────────────────────────────────
+    async sales(ctx, res, from, to) {
+        if (denyUnlessAdmin(ctx, res, false))
+            return;
+        try {
+            const r = pro_service_1.QuotationProService.range(from, to);
+            return res.json({
+                from: r.fromDay, to: r.toDay,
+                byStaff: await this.pro.reportByStaff(r.from, r.to),
+                bySource: await this.pro.reportBySource(r.from, r.to),
+            });
+        }
+        catch (e) {
+            return fail(res, e);
+        }
+    }
+    async salesCsv(ctx, res, from, to) {
+        (0, no_store_1.noStore)(res);
+        if (denyUnlessAdmin(ctx, res, false))
+            return;
+        try {
+            const r = pro_service_1.QuotationProService.range(from, to);
+            const csv = await this.pro.reportCsv(r.from, r.to);
+            res.setHeader('Content-Disposition', `attachment; filename="quotes-${r.fromDay}-to-${r.toDay}.csv"`);
+            return res.type('text/csv; charset=utf-8').send(csv);
+        }
+        catch (e) {
+            return fail(res, e);
+        }
+    }
+    // ── Admin: premium settings (approvals, deposits, follow-ups, webhooks) ──
+    async proSettings(ctx, res) {
+        var _a;
+        if (denyUnlessAdmin(ctx, res, false))
+            return;
+        const settings = await this.pro.settings();
+        const canWrite = ctx.userHasPermissions([core_1.Permission.UpdateSettings]);
+        return res.json({
+            settings, premium: plugin_1.QuotationsPlugin.hasPremiumAccess(), webhookEvents: pro_settings_1.WEBHOOK_EVENTS,
+            // The signing secret is shown to administrators who can change settings only.
+            webhookSecret: canWrite && settings.webhooks.length ? await this.pro.webhookSecret() : null,
+            payLinks: { available: this.payments.available(), source: ((_a = this.payments.payLinkProvider()) === null || _a === void 0 ? void 0 : _a.source) || null },
+        });
+    }
+    async saveProSettings(ctx, res, body) {
+        if (denyUnlessAdmin(ctx, res, true))
+            return;
+        try {
+            const r = await this.pro.saveSettings(body || {});
+            return res.json({ ok: r.errors.length === 0, settings: r.settings, errors: r.errors });
+        }
+        catch (e) {
+            return fail(res, e);
+        }
+    }
+    // ── Admin: templates (premium) ──────────────────────────────────────
+    async templates(ctx, res) {
+        if (denyUnlessAdmin(ctx, res, false))
+            return;
+        return res.json({ items: await this.pro.listTemplates(), premium: plugin_1.QuotationsPlugin.hasPremiumAccess() });
+    }
+    async saveTemplate(ctx, res, id, body) {
+        if (denyUnlessAdmin(ctx, res, true))
+            return;
+        try {
+            return res.json(await this.pro.saveTemplateFromQuote(Number(id), String((body === null || body === void 0 ? void 0 : body.name) || ''), await this.actorLabel(ctx)));
+        }
+        catch (e) {
+            return fail(res, e);
+        }
+    }
+    async quoteFromTemplate(ctx, res, id, body) {
+        if (denyUnlessAdmin(ctx, res, true))
+            return;
+        try {
+            const me = ctx.activeUserId ? await this.service.staffForUser(Number(ctx.activeUserId)) : null;
+            return res.json(await this.pro.quoteFromTemplate(Number(id), Number(body === null || body === void 0 ? void 0 : body.channelId) || 1, await this.actorLabel(ctx), me || {}));
+        }
+        catch (e) {
+            return fail(res, e);
+        }
+    }
+    async renameTemplate(ctx, res, id, body) {
+        if (denyUnlessAdmin(ctx, res, true))
+            return;
+        try {
+            await this.pro.renameTemplate(Number(id), String((body === null || body === void 0 ? void 0 : body.name) || ''));
+            return res.json({ ok: true });
+        }
+        catch (e) {
+            return fail(res, e);
+        }
+    }
+    async deleteTemplate(ctx, res, id) {
+        if (denyUnlessAdmin(ctx, res, true))
+            return;
+        try {
+            await this.pro.deleteTemplate(Number(id));
+            return res.json({ ok: true });
+        }
+        catch (e) {
+            return fail(res, e);
+        }
+    }
+    // ── Admin: discount approval (premium) ──────────────────────────────
+    async approval(ctx, res, id) {
+        var _a;
+        if (denyUnlessAdmin(ctx, res, false))
+            return;
+        try {
+            const info = await this.pro.approvalInfo(Number(id));
+            const me = ctx.activeUserId ? await this.service.staffForUser(Number(ctx.activeUserId)) : null;
+            const q = await this.service.getQuote(Number(id));
+            const decide = (0, approvals_1.canDecide)({
+                approverEmail: (me === null || me === void 0 ? void 0 : me.email) || '', isSuperAdmin: ctx.userHasPermissions([core_1.Permission.SuperAdmin]),
+                settings: await this.pro.settings(), preparerEmail: (q === null || q === void 0 ? void 0 : q.preparedByEmail) || ((_a = info.row) === null || _a === void 0 ? void 0 : _a.requestedBy) || '',
+            });
+            return res.json({ ...info, canDecide: decide.ok, cannotDecideReason: decide.ok ? null : decide.reason });
+        }
+        catch (e) {
+            return fail(res, e);
+        }
+    }
+    async requestApproval(ctx, res, id) {
+        if (denyUnlessAdmin(ctx, res, true))
+            return;
+        try {
+            await this.pro.requestApproval(Number(id), await this.actorLabel(ctx));
+            return res.json({ ok: true });
+        }
+        catch (e) {
+            return fail(res, e);
+        }
+    }
+    async decideApproval(ctx, res, id, body) {
+        if (denyUnlessAdmin(ctx, res, true))
+            return;
+        try {
+            const me = ctx.activeUserId ? await this.service.staffForUser(Number(ctx.activeUserId)) : null;
+            if (!(me === null || me === void 0 ? void 0 : me.email))
+                return res.status(403).json({ error: 'You are not an approver for discount approval.' });
+            await this.pro.decideApproval(Number(id), (body === null || body === void 0 ? void 0 : body.decision) === 'approve', String((body === null || body === void 0 ? void 0 : body.comment) || ''), { email: me.email, name: me.name, isSuperAdmin: ctx.userHasPermissions([core_1.Permission.SuperAdmin]) });
+            return res.json({ ok: true });
+        }
+        catch (e) {
+            return fail(res, e);
+        }
+    }
+    async pendingApprovals(ctx, res) {
+        if (denyUnlessAdmin(ctx, res, false))
+            return;
+        return res.json({ items: await this.pro.pendingApprovals() });
+    }
+    // ── Admin: webhooks (premium) ───────────────────────────────────────
+    async webhookLog(ctx, res) {
+        if (denyUnlessAdmin(ctx, res, false))
+            return;
+        return res.json({ items: await this.pro.webhookLog(100) });
+    }
+    async webhookTest(ctx, res, hookId) {
+        if (denyUnlessAdmin(ctx, res, true))
+            return;
+        try {
+            const row = await this.pro.testWebhook(String(hookId));
+            if (!row)
+                return res.status(404).json({ error: 'Webhook not found' });
+            return res.json(row);
+        }
+        catch (e) {
+            return fail(res, e);
+        }
+    }
+    async webhookRetry(ctx, res, id) {
+        if (denyUnlessAdmin(ctx, res, true))
+            return;
+        try {
+            return res.json({ ok: await this.pro.retryWebhook(Number(id)) });
+        }
+        catch (e) {
+            return fail(res, e);
+        }
+    }
+    async webhookSecret(ctx, res) {
+        if (denyUnlessAdmin(ctx, res, true))
+            return;
+        try {
+            return res.json({ secret: await this.pro.regenerateWebhookSecret() });
+        }
+        catch (e) {
+            return fail(res, e);
+        }
+    }
+    // ── Admin: pay links (free) and deposits (premium) ──────────────────
+    async payment(ctx, res, id) {
+        if (denyUnlessAdmin(ctx, res, false))
+            return;
+        try {
+            return res.json(await this.payments.adminInfo(Number(id)));
+        }
+        catch (e) {
+            return fail(res, e);
+        }
+    }
+    async payLink(ctx, res, id, body) {
+        if (denyUnlessAdmin(ctx, res, true))
+            return;
+        const r = await this.payments.createPayLink(Number(id), await this.actorLabel(ctx), { email: !!(body === null || body === void 0 ? void 0 : body.email) });
+        return res.status(r.ok ? 200 : 400).json(r);
+    }
+    async payLinkEmail(ctx, res, id) {
+        if (denyUnlessAdmin(ctx, res, true))
+            return;
+        const r = await this.payments.emailPayLink(Number(id), await this.actorLabel(ctx));
+        return res.status(r.ok ? 200 : 400).json(r);
+    }
+    async deposit(ctx, res, id, body) {
+        if (denyUnlessAdmin(ctx, res, true))
+            return;
+        try {
+            await this.payments.setDepositOverride(Number(id), String((body === null || body === void 0 ? void 0 : body.mode) || ''), body === null || body === void 0 ? void 0 : body.pct);
+            return res.json(await this.payments.adminInfo(Number(id)));
+        }
+        catch (e) {
+            return fail(res, e);
+        }
+    }
+    async balance(ctx, res, id, body) {
+        if (denyUnlessAdmin(ctx, res, true))
+            return;
+        const r = await this.payments.createBalance(Number(id), await this.actorLabel(ctx), { email: !!(body === null || body === void 0 ? void 0 : body.email) });
+        return res.status(r.ok ? 200 : 400).json(r);
+    }
     actor(ctx) {
         return String(ctx.activeUserId || 'admin');
+    }
+    /** The administrator's e-mail address for the trail (falls back to the user id). */
+    async actorLabel(ctx) {
+        const me = ctx.activeUserId ? await this.service.staffForUser(Number(ctx.activeUserId)).catch(() => null) : null;
+        return (me === null || me === void 0 ? void 0 : me.email) || this.actor(ctx);
     }
 };
 exports.QuotationController = QuotationController;
 __decorate([
     (0, common_1.Get)('quote/:token'),
-    __param(0, (0, common_1.Param)('token')),
-    __param(1, (0, common_1.Res)()),
+    __param(0, (0, common_1.Req)()),
+    __param(1, (0, common_1.Param)('token')),
+    __param(2, (0, common_1.Res)()),
     __metadata("design:type", Function),
-    __metadata("design:paramtypes", [String, Object]),
+    __metadata("design:paramtypes", [Object, String, Object]),
     __metadata("design:returntype", Promise)
 ], QuotationController.prototype, "publicQuote", null);
 __decorate([
-    (0, common_1.Post)('quote/:token'),
-    __param(0, (0, common_1.Param)('token')),
-    __param(1, (0, common_1.Body)()),
+    (0, common_1.Get)('quote/:token/pdf'),
+    __param(0, (0, common_1.Req)()),
+    __param(1, (0, common_1.Param)('token')),
     __param(2, (0, common_1.Res)()),
     __metadata("design:type", Function),
-    __metadata("design:paramtypes", [String, Object, Object]),
+    __metadata("design:paramtypes", [Object, String, Object]),
+    __metadata("design:returntype", Promise)
+], QuotationController.prototype, "publicPdf", null);
+__decorate([
+    (0, common_1.Get)('my'),
+    __param(0, (0, core_1.Ctx)()),
+    __param(1, (0, common_1.Res)()),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [core_1.RequestContext, Object]),
+    __metadata("design:returntype", Promise)
+], QuotationController.prototype, "myQuotes", null);
+__decorate([
+    (0, common_1.Post)('quote/:token'),
+    __param(0, (0, common_1.Req)()),
+    __param(1, (0, common_1.Param)('token')),
+    __param(2, (0, common_1.Body)()),
+    __param(3, (0, common_1.Res)()),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [Object, String, Object, Object]),
     __metadata("design:returntype", Promise)
 ], QuotationController.prototype, "publicRespond", null);
 __decorate([
     (0, common_1.Post)('request'),
-    __param(0, (0, common_1.Req)()),
-    __param(1, (0, common_1.Body)()),
-    __param(2, (0, common_1.Res)()),
+    __param(0, (0, core_1.Ctx)()),
+    __param(1, (0, common_1.Req)()),
+    __param(2, (0, common_1.Body)()),
+    __param(3, (0, common_1.Res)()),
     __metadata("design:type", Function),
-    __metadata("design:paramtypes", [Object, Object, Object]),
+    __metadata("design:paramtypes", [core_1.RequestContext, Object, Object, Object]),
     __metadata("design:returntype", Promise)
 ], QuotationController.prototype, "publicRequest", null);
 __decorate([
@@ -747,6 +1106,15 @@ __decorate([
     __metadata("design:returntype", Promise)
 ], QuotationController.prototype, "send", null);
 __decorate([
+    (0, common_1.Post)('quotes/:id/mark-sent'),
+    __param(0, (0, core_1.Ctx)()),
+    __param(1, (0, common_1.Res)()),
+    __param(2, (0, common_1.Param)('id')),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [core_1.RequestContext, Object, String]),
+    __metadata("design:returntype", Promise)
+], QuotationController.prototype, "markSent", null);
+__decorate([
     (0, common_1.Post)('quotes/:id/convert'),
     __param(0, (0, core_1.Ctx)()),
     __param(1, (0, common_1.Res)()),
@@ -839,8 +1207,237 @@ __decorate([
     __metadata("design:paramtypes", [core_1.RequestContext, Object, String, String]),
     __metadata("design:returntype", Promise)
 ], QuotationController.prototype, "variants", null);
+__decorate([
+    (0, common_1.Get)('quotes/:id/page'),
+    __param(0, (0, core_1.Ctx)()),
+    __param(1, (0, common_1.Res)()),
+    __param(2, (0, common_1.Param)('id')),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [core_1.RequestContext, Object, String]),
+    __metadata("design:returntype", Promise)
+], QuotationController.prototype, "staffPreview", null);
+__decorate([
+    (0, common_1.Get)('quotes/:id/pdf'),
+    __param(0, (0, core_1.Ctx)()),
+    __param(1, (0, common_1.Res)()),
+    __param(2, (0, common_1.Param)('id')),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [core_1.RequestContext, Object, String]),
+    __metadata("design:returntype", Promise)
+], QuotationController.prototype, "adminPdf", null);
+__decorate([
+    (0, common_1.Get)('reports/monthly'),
+    __param(0, (0, core_1.Ctx)()),
+    __param(1, (0, common_1.Res)()),
+    __param(2, (0, common_1.Query)('channelId')),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [core_1.RequestContext, Object, String]),
+    __metadata("design:returntype", Promise)
+], QuotationController.prototype, "monthly", null);
+__decorate([
+    (0, common_1.Get)('reports/sales'),
+    __param(0, (0, core_1.Ctx)()),
+    __param(1, (0, common_1.Res)()),
+    __param(2, (0, common_1.Query)('from')),
+    __param(3, (0, common_1.Query)('to')),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [core_1.RequestContext, Object, String, String]),
+    __metadata("design:returntype", Promise)
+], QuotationController.prototype, "sales", null);
+__decorate([
+    (0, common_1.Get)('reports/sales-csv'),
+    __param(0, (0, core_1.Ctx)()),
+    __param(1, (0, common_1.Res)()),
+    __param(2, (0, common_1.Query)('from')),
+    __param(3, (0, common_1.Query)('to')),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [core_1.RequestContext, Object, String, String]),
+    __metadata("design:returntype", Promise)
+], QuotationController.prototype, "salesCsv", null);
+__decorate([
+    (0, common_1.Get)('pro/settings'),
+    __param(0, (0, core_1.Ctx)()),
+    __param(1, (0, common_1.Res)()),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [core_1.RequestContext, Object]),
+    __metadata("design:returntype", Promise)
+], QuotationController.prototype, "proSettings", null);
+__decorate([
+    (0, common_1.Post)('pro/settings'),
+    __param(0, (0, core_1.Ctx)()),
+    __param(1, (0, common_1.Res)()),
+    __param(2, (0, common_1.Body)()),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [core_1.RequestContext, Object, Object]),
+    __metadata("design:returntype", Promise)
+], QuotationController.prototype, "saveProSettings", null);
+__decorate([
+    (0, common_1.Get)('templates'),
+    __param(0, (0, core_1.Ctx)()),
+    __param(1, (0, common_1.Res)()),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [core_1.RequestContext, Object]),
+    __metadata("design:returntype", Promise)
+], QuotationController.prototype, "templates", null);
+__decorate([
+    (0, common_1.Post)('quotes/:id/save-template'),
+    __param(0, (0, core_1.Ctx)()),
+    __param(1, (0, common_1.Res)()),
+    __param(2, (0, common_1.Param)('id')),
+    __param(3, (0, common_1.Body)()),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [core_1.RequestContext, Object, String, Object]),
+    __metadata("design:returntype", Promise)
+], QuotationController.prototype, "saveTemplate", null);
+__decorate([
+    (0, common_1.Post)('templates/:id/new-quote'),
+    __param(0, (0, core_1.Ctx)()),
+    __param(1, (0, common_1.Res)()),
+    __param(2, (0, common_1.Param)('id')),
+    __param(3, (0, common_1.Body)()),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [core_1.RequestContext, Object, String, Object]),
+    __metadata("design:returntype", Promise)
+], QuotationController.prototype, "quoteFromTemplate", null);
+__decorate([
+    (0, common_1.Put)('templates/:id'),
+    __param(0, (0, core_1.Ctx)()),
+    __param(1, (0, common_1.Res)()),
+    __param(2, (0, common_1.Param)('id')),
+    __param(3, (0, common_1.Body)()),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [core_1.RequestContext, Object, String, Object]),
+    __metadata("design:returntype", Promise)
+], QuotationController.prototype, "renameTemplate", null);
+__decorate([
+    (0, common_1.Delete)('templates/:id'),
+    __param(0, (0, core_1.Ctx)()),
+    __param(1, (0, common_1.Res)()),
+    __param(2, (0, common_1.Param)('id')),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [core_1.RequestContext, Object, String]),
+    __metadata("design:returntype", Promise)
+], QuotationController.prototype, "deleteTemplate", null);
+__decorate([
+    (0, common_1.Get)('quotes/:id/approval'),
+    __param(0, (0, core_1.Ctx)()),
+    __param(1, (0, common_1.Res)()),
+    __param(2, (0, common_1.Param)('id')),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [core_1.RequestContext, Object, String]),
+    __metadata("design:returntype", Promise)
+], QuotationController.prototype, "approval", null);
+__decorate([
+    (0, common_1.Post)('quotes/:id/approval/request'),
+    __param(0, (0, core_1.Ctx)()),
+    __param(1, (0, common_1.Res)()),
+    __param(2, (0, common_1.Param)('id')),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [core_1.RequestContext, Object, String]),
+    __metadata("design:returntype", Promise)
+], QuotationController.prototype, "requestApproval", null);
+__decorate([
+    (0, common_1.Post)('quotes/:id/approval/decide'),
+    __param(0, (0, core_1.Ctx)()),
+    __param(1, (0, common_1.Res)()),
+    __param(2, (0, common_1.Param)('id')),
+    __param(3, (0, common_1.Body)()),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [core_1.RequestContext, Object, String, Object]),
+    __metadata("design:returntype", Promise)
+], QuotationController.prototype, "decideApproval", null);
+__decorate([
+    (0, common_1.Get)('approvals/pending'),
+    __param(0, (0, core_1.Ctx)()),
+    __param(1, (0, common_1.Res)()),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [core_1.RequestContext, Object]),
+    __metadata("design:returntype", Promise)
+], QuotationController.prototype, "pendingApprovals", null);
+__decorate([
+    (0, common_1.Get)('webhooks/log'),
+    __param(0, (0, core_1.Ctx)()),
+    __param(1, (0, common_1.Res)()),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [core_1.RequestContext, Object]),
+    __metadata("design:returntype", Promise)
+], QuotationController.prototype, "webhookLog", null);
+__decorate([
+    (0, common_1.Post)('webhooks/:hookId/test'),
+    __param(0, (0, core_1.Ctx)()),
+    __param(1, (0, common_1.Res)()),
+    __param(2, (0, common_1.Param)('hookId')),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [core_1.RequestContext, Object, String]),
+    __metadata("design:returntype", Promise)
+], QuotationController.prototype, "webhookTest", null);
+__decorate([
+    (0, common_1.Post)('webhooks/log/:id/retry'),
+    __param(0, (0, core_1.Ctx)()),
+    __param(1, (0, common_1.Res)()),
+    __param(2, (0, common_1.Param)('id')),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [core_1.RequestContext, Object, String]),
+    __metadata("design:returntype", Promise)
+], QuotationController.prototype, "webhookRetry", null);
+__decorate([
+    (0, common_1.Post)('webhooks/secret/regenerate'),
+    __param(0, (0, core_1.Ctx)()),
+    __param(1, (0, common_1.Res)()),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [core_1.RequestContext, Object]),
+    __metadata("design:returntype", Promise)
+], QuotationController.prototype, "webhookSecret", null);
+__decorate([
+    (0, common_1.Get)('quotes/:id/payment'),
+    __param(0, (0, core_1.Ctx)()),
+    __param(1, (0, common_1.Res)()),
+    __param(2, (0, common_1.Param)('id')),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [core_1.RequestContext, Object, String]),
+    __metadata("design:returntype", Promise)
+], QuotationController.prototype, "payment", null);
+__decorate([
+    (0, common_1.Post)('quotes/:id/pay-link'),
+    __param(0, (0, core_1.Ctx)()),
+    __param(1, (0, common_1.Res)()),
+    __param(2, (0, common_1.Param)('id')),
+    __param(3, (0, common_1.Body)()),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [core_1.RequestContext, Object, String, Object]),
+    __metadata("design:returntype", Promise)
+], QuotationController.prototype, "payLink", null);
+__decorate([
+    (0, common_1.Post)('quotes/:id/pay-link/email'),
+    __param(0, (0, core_1.Ctx)()),
+    __param(1, (0, common_1.Res)()),
+    __param(2, (0, common_1.Param)('id')),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [core_1.RequestContext, Object, String]),
+    __metadata("design:returntype", Promise)
+], QuotationController.prototype, "payLinkEmail", null);
+__decorate([
+    (0, common_1.Post)('quotes/:id/deposit'),
+    __param(0, (0, core_1.Ctx)()),
+    __param(1, (0, common_1.Res)()),
+    __param(2, (0, common_1.Param)('id')),
+    __param(3, (0, common_1.Body)()),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [core_1.RequestContext, Object, String, Object]),
+    __metadata("design:returntype", Promise)
+], QuotationController.prototype, "deposit", null);
+__decorate([
+    (0, common_1.Post)('quotes/:id/balance'),
+    __param(0, (0, core_1.Ctx)()),
+    __param(1, (0, common_1.Res)()),
+    __param(2, (0, common_1.Param)('id')),
+    __param(3, (0, common_1.Body)()),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [core_1.RequestContext, Object, String, Object]),
+    __metadata("design:returntype", Promise)
+], QuotationController.prototype, "balance", null);
 exports.QuotationController = QuotationController = __decorate([
     (0, common_1.Controller)('quotations'),
-    __metadata("design:paramtypes", [quotation_service_1.QuotationService])
+    __metadata("design:paramtypes", [quotation_service_1.QuotationService, pro_service_1.QuotationProService, payment_service_1.QuotationPaymentService])
 ], QuotationController);
 //# sourceMappingURL=quotation.controller.js.map
