@@ -122,7 +122,7 @@ export class QuotationsPlugin {
         if (QuotationsPlugin.evalClient) {
             QuotationsPlugin.evalClient.start();
         } else {
-            QuotationsPlugin.evalClient = new EvaluationClient({ packageName: PKG_NAME, packageVersion: PKG_VERSION });
+            QuotationsPlugin.evalClient = new EvaluationClient({ packageName: PKG_NAME, packageVersion: PKG_VERSION, site: () => QuotationsPlugin.licenceHost || null });
             QuotationsPlugin.evalClient.start();
         }
     }
@@ -185,7 +185,7 @@ export class QuotationsPlugin {
             // premium paths stay enabled while it runs; when it ends the plugin
             // drops to the free tier (quoting, sending, reminders, pay links).
             if (!QuotationsPlugin.evalClient) {
-                QuotationsPlugin.evalClient = new EvaluationClient({ packageName: PKG_NAME, packageVersion: PKG_VERSION });
+                QuotationsPlugin.evalClient = new EvaluationClient({ packageName: PKG_NAME, packageVersion: PKG_VERSION, site: () => QuotationsPlugin.licenceHost || null });
                 QuotationsPlugin.evalClient.start();
             }
             // eslint-disable-next-line no-console
