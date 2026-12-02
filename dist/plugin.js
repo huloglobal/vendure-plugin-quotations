@@ -93,7 +93,7 @@ let QuotationsPlugin = QuotationsPlugin_1 = class QuotationsPlugin {
             QuotationsPlugin_1.evalClient.start();
         }
         else {
-            QuotationsPlugin_1.evalClient = new vendure_licence_sdk_1.EvaluationClient({ packageName: PKG_NAME, packageVersion: PKG_VERSION });
+            QuotationsPlugin_1.evalClient = new vendure_licence_sdk_1.EvaluationClient({ packageName: PKG_NAME, packageVersion: PKG_VERSION, site: () => QuotationsPlugin_1.licenceHost || null });
             QuotationsPlugin_1.evalClient.start();
         }
     }
@@ -164,7 +164,7 @@ let QuotationsPlugin = QuotationsPlugin_1 = class QuotationsPlugin {
             // premium paths stay enabled while it runs; when it ends the plugin
             // drops to the free tier (quoting, sending, reminders, pay links).
             if (!QuotationsPlugin_1.evalClient) {
-                QuotationsPlugin_1.evalClient = new vendure_licence_sdk_1.EvaluationClient({ packageName: PKG_NAME, packageVersion: PKG_VERSION });
+                QuotationsPlugin_1.evalClient = new vendure_licence_sdk_1.EvaluationClient({ packageName: PKG_NAME, packageVersion: PKG_VERSION, site: () => QuotationsPlugin_1.licenceHost || null });
                 QuotationsPlugin_1.evalClient.start();
             }
             // eslint-disable-next-line no-console
