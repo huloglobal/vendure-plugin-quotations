@@ -1,6 +1,8 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.renderQuotePage = renderQuotePage;
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 HULO Global Limited
 const pricing_1 = require("./pricing");
 const quote_version_1 = require("./quote-version");
 function esc(s) {

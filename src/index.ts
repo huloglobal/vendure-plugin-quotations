@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 HULO Global Limited
 export { QuotationsPlugin, getOptions } from './plugin';
 export type { QuotationsInitOptions } from './plugin';
 export { QuotationService } from './quotation.service';

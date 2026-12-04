@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 HULO Global Limited
 /**
  * Settings for the premium features: deposits, discount approval, follow-up
  * sequences and webhooks. Stored as one JSON value in the plugin's prefs

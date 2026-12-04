@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 HULO Global Limited
 /**
  * One e-mail design for every message Quotations sends: a 600px white card
  * on a light grey background, the store's logo (or name) over a 3px accent

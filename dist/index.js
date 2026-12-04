@@ -15,6 +15,8 @@ var __exportStar = (this && this.__exportStar) || function(m, exports) {
 };
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.requestClientIp = exports.requestVatRate = exports.isInclusive = exports.totalsRows = exports.netOfGross = exports.formatMoney = exports.lineTotal = exports.quoteTotals = exports.QuotationEvent = exports.QuotationPaymentService = exports.QuotationProService = exports.QuotationService = exports.getOptions = exports.QuotationsPlugin = void 0;
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 HULO Global Limited
 var plugin_1 = require("./plugin");
 Object.defineProperty(exports, "QuotationsPlugin", { enumerable: true, get: function () { return plugin_1.QuotationsPlugin; } });
 Object.defineProperty(exports, "getOptions", { enumerable: true, get: function () { return plugin_1.getOptions; } });

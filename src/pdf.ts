@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 HULO Global Limited
 import * as zlib from 'zlib';
 import { formatMoney, isInclusive, totalsRows } from './pricing';
 import { QuoteChannelConfig } from './types';

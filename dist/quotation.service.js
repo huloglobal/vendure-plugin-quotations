@@ -44,6 +44,8 @@ var __metadata = (this && this.__metadata) || function (k, v) {
 var QuotationService_1;
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.QuotationService = exports.STAT_DEFS = exports.PREMIUM_FEATURES = void 0;
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 HULO Global Limited
 const common_1 = require("@nestjs/common");
 const core_1 = require("@vendure/core");
 const crypto = __importStar(require("crypto"));

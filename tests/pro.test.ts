@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 HULO Global Limited
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import * as http from 'http';
 import * as zlib from 'zlib';

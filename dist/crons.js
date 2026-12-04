@@ -10,6 +10,8 @@ var __metadata = (this && this.__metadata) || function (k, v) {
 };
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.QuotationCrons = void 0;
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 HULO Global Limited
 const common_1 = require("@nestjs/common");
 const schedule_1 = require("@nestjs/schedule");
 const core_1 = require("@vendure/core");

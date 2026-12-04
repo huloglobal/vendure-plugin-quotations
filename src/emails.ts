@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 HULO Global Limited
 /**
  * The e-mails Quotations sends, as EmailDocs for email-layout.ts. Pure: the
  * service passes in the quote, the channel settings and the rendered

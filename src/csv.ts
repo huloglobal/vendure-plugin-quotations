@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 HULO Global Limited
 /** A cell a spreadsheet will not run as a formula: text starting with = + - @ or a tab/CR gets a leading apostrophe. */
 export function csvCell(v: unknown): string {
     let s = v === null || v === undefined ? '' : v instanceof Date ? v.toISOString() : String(v);

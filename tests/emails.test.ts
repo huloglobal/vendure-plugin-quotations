@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 HULO Global Limited
 import { describe, expect, it } from 'vitest';
 import { renderEmail, safeAccent, safeUrl, hasOwnSignOff, paragraphs } from '../src/email-layout';
 import { brandOf, customerQuoteMail, requestAckMail, staffMail } from '../src/emails';

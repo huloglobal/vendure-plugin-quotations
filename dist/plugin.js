@@ -12,6 +12,8 @@ var QuotationsPlugin_1;
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.QuotationsPlugin = void 0;
 exports.getOptions = getOptions;
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 HULO Global Limited
 const core_1 = require("@vendure/core");
 const vendure_licence_sdk_1 = require("@huloglobal/vendure-licence-sdk");
 const quotation_service_1 = require("./quotation.service");

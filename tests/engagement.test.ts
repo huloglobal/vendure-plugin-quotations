@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 HULO Global Limited
 import { beforeEach, describe, expect, it } from 'vitest';
 import { QuotationService } from '../src/quotation.service';
 

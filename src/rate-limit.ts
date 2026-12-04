@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright (C) 2026 HULO Global Limited
 /**
  * A small in-memory sliding-window limiter for the public routes (per client
  * address and bucket). Per process; the request route also counts in the
