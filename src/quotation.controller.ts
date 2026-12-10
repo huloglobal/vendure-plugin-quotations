@@ -19,10 +19,48 @@ import { requestClientIp } from './client-ip';
 const PLUGIN_ID = 'vendure-plugin-quotations';
 const BUY_URL = `https://elite.charity/licence/buy/${PLUGIN_ID}`;
 
-function denyUnlessAdmin(ctx: RequestContext, res: Response, write: boolean): boolean {
-    const needed = write ? [Permission.UpdateSettings] : [Permission.ReadSettings];
+function denyUnlessAdmin(ctx: RequestContext, res: Response, write: boolean | 'superadmin'): boolean {
+    const needed = write === 'superadmin' ? [Permission.SuperAdmin] : write ? [Permission.UpdateSettings] : [Permission.ReadSettings];
     if (!isAdminApiSession(ctx) || !ctx.userHasPermissions(needed)) { res.status(403).json({ error: 'forbidden' }); return true; }
     return false;
+}
+
+const DEFAULT_CHANNEL_CODE = '__default_channel__';
+/** null = every channel; otherwise the channel ids the caller may see or change. */
+export type ChannelScope = number[] | null;
+
+/**
+ * The channels an admin request may see or change. `userHasPermissions` only proves the
+ * permission on the ACTIVE channel (the `vendure-token` header), so an administrator whose
+ * role covers one channel could read and change every channel's quotes, customers and
+ * settings. Holding the permission on the default channel means every channel; otherwise
+ * only the active channel.
+ */
+export function channelScope(ctx: RequestContext, write = false): ChannelScope {
+    const needed = write ? Permission.UpdateSettings : Permission.ReadSettings;
+    const def = (ctx.session?.user?.channelPermissions || []).find((c: any) => c.code === DEFAULT_CHANNEL_CODE);
+    if (def && (def.permissions.includes(needed) || def.permissions.includes(Permission.SuperAdmin))) return null;
+    return [Number(ctx.channelId)];
+}
+
+/** Install-wide settings (licence, weekly report, webhooks, sales reports, Pro settings): default-channel admins only. */
+function denyUnlessInstallAdmin(ctx: RequestContext, res: Response, write: boolean | 'superadmin'): boolean {
+    if (denyUnlessAdmin(ctx, res, write)) return true;
+    if (channelScope(ctx, write !== false) !== null) { res.status(403).json({ error: 'forbidden', message: 'Install-wide settings need a role on the default channel.' }); return true; }
+    return false;
+}
+
+/**
+ * The channel filter for a request that names one (or none = "all"): `undefined` when the
+ * named channel is outside the caller's scope; a scoped caller asking for "all" gets their own.
+ */
+function scopedChannelFilter(ctx: RequestContext, raw: any, write = false): number | null | undefined {
+    const scope = channelScope(ctx, write);
+    const id = raw === undefined || raw === null || raw === '' ? null : Number(raw);
+    if (id !== null && (!Number.isInteger(id) || id <= 0)) return undefined;
+    if (!scope) return id;
+    if (id === null) return scope[0];
+    return scope.includes(id) ? id : undefined;
 }
 
 /** Premium = licensed OR inside the 14-day evaluation. */
@@ -207,7 +245,7 @@ export class QuotationController {
 
     @Post('digest/settings')
     async digestUpdate(@Ctx() ctx: RequestContext, @Res() res: Response, @Body() body: any) {
-        if (denyUnlessAdmin(ctx, res, true)) return;
+        if (denyUnlessInstallAdmin(ctx, res, true)) return;
         const d = this.service.digest();
         if (!d) return res.status(503).json({ message: 'Weekly report not initialised' });
         const patch: { enabled?: boolean; recipient?: string | null } = {};
@@ -220,7 +258,7 @@ export class QuotationController {
     /** Send the week-to-date report now (does not move the weekly clock). */
     @Post('digest/send-test')
     async digestSendTest(@Ctx() ctx: RequestContext, @Res() res: Response, @Body() body: any) {
-        if (denyUnlessAdmin(ctx, res, true)) return;
+        if (denyUnlessInstallAdmin(ctx, res, true)) return;
         if (denyUnlessPremium(res, 'The weekly report')) return;
         const d = this.service.digest();
         if (!d) return res.status(503).json({ sent: false, to: null, reason: 'Weekly report not initialised' });
@@ -232,7 +270,7 @@ export class QuotationController {
     @Get('digest/preview')
     async digestPreview(@Ctx() ctx: RequestContext, @Res() res: Response) {
         noStore(res);
-        if (denyUnlessAdmin(ctx, res, false)) return;
+        if (denyUnlessInstallAdmin(ctx, res, false)) return;
         if (denyUnlessPremium(res, 'The weekly report')) return;
         const mail = await this.service.digestPreview();
         return res.type('html').send(mail.html);
@@ -261,7 +299,7 @@ export class QuotationController {
     /** Admin-UI licence activation: verify + persist a key at runtime. */
     @Post('licence/activate')
     async licenceActivate(@Ctx() ctx: RequestContext, @Res() res: Response, @Body() body: any) {
-        if (denyUnlessAdmin(ctx, res, true)) return;
+        if (denyUnlessInstallAdmin(ctx, res, true)) return;
         const key = String(body?.key || '').trim();
         if (!key) return res.status(400).json({ ok: false, message: 'Paste a licence key first' });
         const status = QuotationsPlugin.activateRuntimeLicence(key);
@@ -272,7 +310,7 @@ export class QuotationController {
 
     @Post('licence/deactivate')
     async licenceDeactivate(@Ctx() ctx: RequestContext, @Res() res: Response) {
-        if (denyUnlessAdmin(ctx, res, true)) return;
+        if (denyUnlessInstallAdmin(ctx, res, true)) return;
         await this.service.clearStoredLicenceKey();
         QuotationsPlugin.deactivateRuntimeLicence();
         return res.json({ ok: true });
@@ -284,7 +322,7 @@ export class QuotationController {
      *  round-trip, no .env edit, no restart. */
     @Post('licence/purchase-link')
     async licencePurchaseLink(@Ctx() ctx: RequestContext, @Res() res: Response, @Body() body: any) {
-        if (denyUnlessAdmin(ctx, res, true)) return;
+        if (denyUnlessInstallAdmin(ctx, res, true)) return;
         const plan = (['monthly', 'annual', 'lifetime'].includes(String(body?.plan)) ? String(body.plan) : 'annual') as 'monthly' | 'annual' | 'lifetime';
         try {
             const r = await this.purchaseClaimClient().createPurchaseLink(plan, String(body?.email || '').trim() || undefined);
@@ -311,7 +349,7 @@ export class QuotationController {
      *  the buy-from-admin claim or by the stored licence key itself. */
     @Post('licence/portal-link')
     async licencePortalLink(@Ctx() ctx: RequestContext, @Res() res: Response) {
-        if (denyUnlessAdmin(ctx, res, true)) return;
+        if (denyUnlessInstallAdmin(ctx, res, true)) return;
         let storedKey: string | null = null;
         try { storedKey = await this.service.loadStoredLicenceKey(); } catch { storedKey = null; }
         const url = await this.purchaseClaimClient().billingPortalUrl(storedKey);
@@ -341,7 +379,7 @@ export class QuotationController {
     /** One-click in-app update (installs a registry-verified version). */
     @Post('update/run')
     async updateRun(@Ctx() ctx: RequestContext, @Res() res: Response, @Body() body: any) {
-        if (denyUnlessAdmin(ctx, res, true)) return;
+        if (denyUnlessInstallAdmin(ctx, res, 'superadmin')) return;
         const updater = QuotationsPlugin.getUpdateChecker();
         const target = String(body?.version || updater?.getStatus()?.latest || '').trim();
         if (!target) return res.status(400).json({ ok: false, message: 'No target version known yet — the registry check runs daily; try again shortly.' });
@@ -352,7 +390,7 @@ export class QuotationController {
     /** Opt-in evaluation reminder lead — forwarded to the licence server. */
     @Post('eval/remind-me')
     async evalRemindMe(@Ctx() ctx: RequestContext, @Res() res: Response, @Body() body: any) {
-        if (denyUnlessAdmin(ctx, res, true)) return;
+        if (denyUnlessInstallAdmin(ctx, res, true)) return;
         const email = String(body?.email || '').trim();
         const instanceId = QuotationsPlugin.getEvalInstanceId();
         if (!email || !instanceId) return res.status(400).json({ error: 'bad-request' });
@@ -377,13 +415,16 @@ export class QuotationController {
     @Get('config')
     async getConfig(@Ctx() ctx: RequestContext, @Res() res: Response) {
         if (denyUnlessAdmin(ctx, res, false)) return;
-        return res.json(await this.service.getAllConfigs());
+        const scope = channelScope(ctx);
+        const all = await this.service.getAllConfigs();
+        return res.json(scope ? all.filter(c => scope.includes(Number(c.channelId))) : all);
     }
 
     @Post('config')
     async saveConfig(@Ctx() ctx: RequestContext, @Res() res: Response, @Body() body: any) {
         if (denyUnlessAdmin(ctx, res, true)) return;
         if (!body?.channelId) return res.status(400).json({ error: 'channelId required' });
+        if (!scopedChannelFilter(ctx, body.channelId, true)) return res.status(403).json({ error: 'forbidden' });
         await this.service.saveConfig(body);
         return res.json({ ok: true });
     }
@@ -392,8 +433,10 @@ export class QuotationController {
     @Get('quotes')
     async list(@Ctx() ctx: RequestContext, @Res() res: Response, @Query() query: any) {
         if (denyUnlessAdmin(ctx, res, false)) return;
+        const channelId = scopedChannelFilter(ctx, query.channelId || null);
+        if (channelId === undefined) return res.status(403).json({ error: 'forbidden' });
         return res.json(await this.service.listQuotes(
-            query.channelId ? Number(query.channelId) : null,
+            channelId,
             { status: query.status, search: query.q, page: Number(query.page) || 1, perPage: Number(query.perPage) || 25 },
         ));
     }
@@ -401,6 +444,7 @@ export class QuotationController {
     @Get('quotes/:id')
     async get(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string) {
         if (denyUnlessAdmin(ctx, res, false)) return;
+        if (await this.denyQuote(ctx, res, id, false)) return;
         const q = await this.service.getQuote(Number(id));
         if (!q) return res.status(404).json({ error: 'not-found' });
         return res.json({ ...q, publicUrl: this.service.quoteUrl(q.token) });
@@ -409,8 +453,10 @@ export class QuotationController {
     @Post('quotes')
     async create(@Ctx() ctx: RequestContext, @Res() res: Response, @Body() body: any) {
         if (denyUnlessAdmin(ctx, res, true)) return;
+        const channelId = scopedChannelFilter(ctx, Number(body?.channelId) || (channelScope(ctx, true) ? null : 1), true);
+        if (!channelId) return res.status(403).json({ error: 'forbidden' });
         try {
-            const q = await this.service.createQuote(Number(body?.channelId) || 1, body, this.actor(ctx));
+            const q = await this.service.createQuote(channelId, body, this.actor(ctx));
             return res.json(q);
         } catch (e: any) { return res.status(400).json({ error: e.message }); }
     }
@@ -418,6 +464,7 @@ export class QuotationController {
     @Put('quotes/:id')
     async update(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string, @Body() body: any) {
         if (denyUnlessAdmin(ctx, res, true)) return;
+        if (await this.denyQuote(ctx, res, id, true)) return;
         try { return res.json(await this.service.updateQuote(Number(id), body, this.actor(ctx))); }
         catch (e: any) { return res.status(400).json({ error: e.message }); }
     }
@@ -425,6 +472,7 @@ export class QuotationController {
     @Delete('quotes/:id')
     async remove(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string) {
         if (denyUnlessAdmin(ctx, res, true)) return;
+        if (await this.denyQuote(ctx, res, id, true)) return;
         try { await this.service.deleteQuote(Number(id)); return res.json({ ok: true }); }
         catch (e: any) { return res.status(400).json({ error: e.message }); }
     }
@@ -432,6 +480,7 @@ export class QuotationController {
     @Post('quotes/:id/cancel')
     async cancel(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string) {
         if (denyUnlessAdmin(ctx, res, true)) return;
+        if (await this.denyQuote(ctx, res, id, true)) return;
         try { return res.json(await this.service.cancelQuote(Number(id), this.actor(ctx))); }
         catch (e: any) { return res.status(400).json({ error: e.message }); }
     }
@@ -439,6 +488,7 @@ export class QuotationController {
     @Post('quotes/:id/duplicate')
     async duplicate(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string, @Body() body: any) {
         if (denyUnlessAdmin(ctx, res, true)) return;
+        if (await this.denyQuote(ctx, res, id, true)) return;
         try { return res.json(await this.service.duplicateQuote(Number(id), this.actor(ctx), !!body?.asRevision)); }
         catch (e: any) { return res.status(400).json({ error: e.message }); }
     }
@@ -447,6 +497,7 @@ export class QuotationController {
     @Post('quotes/:id/send')
     async send(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string) {
         if (denyUnlessAdmin(ctx, res, true)) return;
+        if (await this.denyQuote(ctx, res, id, true)) return;
         const result = await this.service.sendQuote(Number(id), await this.actorLabel(ctx));
         return res.status(result.ok ? 200 : 400).json(result);
     }
@@ -455,6 +506,7 @@ export class QuotationController {
     @Post('quotes/:id/mark-sent')
     async markSent(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string) {
         if (denyUnlessAdmin(ctx, res, true)) return;
+        if (await this.denyQuote(ctx, res, id, true)) return;
         const result = await this.service.markSent(Number(id), await this.actorLabel(ctx));
         return res.status(result.ok ? 200 : 400).json(result);
     }
@@ -463,6 +515,7 @@ export class QuotationController {
     @Post('quotes/:id/convert')
     async convert(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string) {
         if (denyUnlessAdmin(ctx, res, true)) return;
+        if (await this.denyQuote(ctx, res, id, true)) return;
         if (denyUnlessPremium(res, 'Converting quotes to draft orders from the admin')) return;
         const result = await this.service.convertToDraftOrder(ctx, Number(id), this.actor(ctx));
         return res.status(result.ok ? 200 : 400).json(result);
@@ -471,7 +524,9 @@ export class QuotationController {
     @Get('stats')
     async stats(@Ctx() ctx: RequestContext, @Res() res: Response, @Query('channelId') channelId?: string) {
         if (denyUnlessAdmin(ctx, res, false)) return;
-        return res.json(await this.service.stats(channelId ? Number(channelId) : null));
+        const ch = scopedChannelFilter(ctx, channelId || null);
+        if (ch === undefined) return res.status(403).json({ error: 'forbidden' });
+        return res.json(await this.service.stats(ch));
     }
 
     @Get('staff/search')
@@ -491,13 +546,16 @@ export class QuotationController {
     @Get('customers/search')
     async customers(@Ctx() ctx: RequestContext, @Res() res: Response, @Query('q') q?: string) {
         if (denyUnlessAdmin(ctx, res, false)) return;
-        return res.json(await this.service.searchCustomers(String(q || '')));
+        // A channel-scoped administrator only finds the customers of their own channel.
+        const scope = channelScope(ctx);
+        return res.json(await this.service.searchCustomers(String(q || ''), scope ? scope[0] : null));
     }
 
     /** Send the quote email to a staff address for checking. Free. */
     @Post('quotes/:id/test-send')
     async testSend(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string, @Body() body: any) {
         if (denyUnlessAdmin(ctx, res, true)) return;
+        if (await this.denyQuote(ctx, res, id, true)) return;
         const to = String(body?.to || '').trim();
         if (!/.+@.+\..+/.test(to)) return res.status(400).json({ ok: false, reason: 'A valid email address is required' });
         const result = await this.service.testSend(Number(id), to);
@@ -509,6 +567,7 @@ export class QuotationController {
     async preview(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string) {
         noStore(res);
         if (denyUnlessAdmin(ctx, res, false)) return;
+        if (await this.denyQuote(ctx, res, id, false)) return;
         const result = await this.service.previewEmail(Number(id));
         if (!result.ok) return res.status(404).json(result);
         return res.type('html').send(result.html);
@@ -517,6 +576,7 @@ export class QuotationController {
     @Post('quotes/:id/extend')
     async extend(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string, @Body() body: any) {
         if (denyUnlessAdmin(ctx, res, true)) return;
+        if (await this.denyQuote(ctx, res, id, true)) return;
         try { return res.json(await this.service.extendValidity(Number(id), Number(body?.days) || 30, this.actor(ctx))); }
         catch (e: any) { return res.status(400).json({ error: e.message }); }
     }
@@ -524,6 +584,7 @@ export class QuotationController {
     @Post('quotes/:id/comment')
     async comment(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string, @Body() body: any) {
         if (denyUnlessAdmin(ctx, res, true)) return;
+        if (await this.denyQuote(ctx, res, id, true)) return;
         try { return res.json(await this.service.addComment(Number(id), String(body?.text || ''), this.actor(ctx))); }
         catch (e: any) { return res.status(400).json({ error: e.message }); }
     }
@@ -531,7 +592,9 @@ export class QuotationController {
     @Get('variants/search')
     async variants(@Ctx() ctx: RequestContext, @Res() res: Response, @Query('channelId') channelId?: string, @Query('q') q?: string) {
         if (denyUnlessAdmin(ctx, res, false)) return;
-        return res.json(await this.service.searchVariants(Number(channelId) || 1, String(q || '')));
+        const ch = scopedChannelFilter(ctx, Number(channelId) || (channelScope(ctx) ? null : 1));
+        if (!ch) return res.status(403).json({ error: 'forbidden' });
+        return res.json(await this.service.searchVariants(ch, String(q || '')));
     }
 
     // ── Admin: staff preview, PDF, 12-month report (free) ───────────────
@@ -540,6 +603,7 @@ export class QuotationController {
     async staffPreview(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string) {
         noStore(res);
         if (denyUnlessAdmin(ctx, res, false)) return;
+        if (await this.denyQuote(ctx, res, id, false)) return;
         const html = await this.service.staffPreviewHtml(Number(id));
         if (!html) return res.status(404).json({ error: 'not-found' });
         return res.type('html').send(html);
@@ -549,6 +613,7 @@ export class QuotationController {
     async adminPdf(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string) {
         noStore(res);
         if (denyUnlessAdmin(ctx, res, false)) return;
+        if (await this.denyQuote(ctx, res, id, false)) return;
         const out = await this.service.quotePdf(Number(id));
         if (!out) return res.status(404).json({ error: 'not-found' });
         res.setHeader('Content-Disposition', `inline; filename="${out.filename}"`);
@@ -558,13 +623,15 @@ export class QuotationController {
     @Get('reports/monthly')
     async monthly(@Ctx() ctx: RequestContext, @Res() res: Response, @Query('channelId') channelId?: string) {
         if (denyUnlessAdmin(ctx, res, false)) return;
-        return res.json(await this.service.monthlyReport(channelId ? Number(channelId) : null));
+        const ch = scopedChannelFilter(ctx, channelId || null);
+        if (ch === undefined) return res.status(403).json({ error: 'forbidden' });
+        return res.json(await this.service.monthlyReport(ch));
     }
 
     // ── Admin: sales reports (premium) ──────────────────────────────────
     @Get('reports/sales')
     async sales(@Ctx() ctx: RequestContext, @Res() res: Response, @Query('from') from?: string, @Query('to') to?: string) {
-        if (denyUnlessAdmin(ctx, res, false)) return;
+        if (denyUnlessInstallAdmin(ctx, res, false)) return;
         try {
             const r = QuotationProService.range(from, to);
             return res.json({
@@ -578,7 +645,7 @@ export class QuotationController {
     @Get('reports/sales-csv')
     async salesCsv(@Ctx() ctx: RequestContext, @Res() res: Response, @Query('from') from?: string, @Query('to') to?: string) {
         noStore(res);
-        if (denyUnlessAdmin(ctx, res, false)) return;
+        if (denyUnlessInstallAdmin(ctx, res, false)) return;
         try {
             const r = QuotationProService.range(from, to);
             const csv = await this.pro.reportCsv(r.from, r.to);
@@ -592,7 +659,8 @@ export class QuotationController {
     async proSettings(@Ctx() ctx: RequestContext, @Res() res: Response) {
         if (denyUnlessAdmin(ctx, res, false)) return;
         const settings = await this.pro.settings();
-        const canWrite = ctx.userHasPermissions([Permission.UpdateSettings]);
+        // The webhook signing secret is install-wide: only for default-channel administrators who can change settings.
+        const canWrite = ctx.userHasPermissions([Permission.UpdateSettings]) && channelScope(ctx, true) === null;
         return res.json({
             settings, premium: QuotationsPlugin.hasPremiumAccess(), webhookEvents: WEBHOOK_EVENTS,
             // The signing secret is shown to administrators who can change settings only.
@@ -603,7 +671,7 @@ export class QuotationController {
 
     @Post('pro/settings')
     async saveProSettings(@Ctx() ctx: RequestContext, @Res() res: Response, @Body() body: any) {
-        if (denyUnlessAdmin(ctx, res, true)) return;
+        if (denyUnlessInstallAdmin(ctx, res, true)) return;
         try {
             const r = await this.pro.saveSettings(body || {});
             return res.json({ ok: r.errors.length === 0, settings: r.settings, errors: r.errors });
@@ -620,6 +688,7 @@ export class QuotationController {
     @Post('quotes/:id/save-template')
     async saveTemplate(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string, @Body() body: any) {
         if (denyUnlessAdmin(ctx, res, true)) return;
+        if (await this.denyQuote(ctx, res, id, true)) return;
         try { return res.json(await this.pro.saveTemplateFromQuote(Number(id), String(body?.name || ''), await this.actorLabel(ctx))); }
         catch (e: any) { return fail(res, e); }
     }
@@ -629,20 +698,22 @@ export class QuotationController {
         if (denyUnlessAdmin(ctx, res, true)) return;
         try {
             const me = ctx.activeUserId ? await this.service.staffForUser(Number(ctx.activeUserId)) : null;
-            return res.json(await this.pro.quoteFromTemplate(Number(id), Number(body?.channelId) || 1, await this.actorLabel(ctx), me || {}));
+            const channelId = scopedChannelFilter(ctx, Number(body?.channelId) || (channelScope(ctx, true) ? null : 1), true);
+            if (!channelId) return res.status(403).json({ error: 'forbidden' });
+            return res.json(await this.pro.quoteFromTemplate(Number(id), channelId, await this.actorLabel(ctx), me || {}));
         } catch (e: any) { return fail(res, e); }
     }
 
     @Put('templates/:id')
     async renameTemplate(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string, @Body() body: any) {
-        if (denyUnlessAdmin(ctx, res, true)) return;
+        if (denyUnlessInstallAdmin(ctx, res, true)) return;
         try { await this.pro.renameTemplate(Number(id), String(body?.name || '')); return res.json({ ok: true }); }
         catch (e: any) { return fail(res, e); }
     }
 
     @Delete('templates/:id')
     async deleteTemplate(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string) {
-        if (denyUnlessAdmin(ctx, res, true)) return;
+        if (denyUnlessInstallAdmin(ctx, res, true)) return;
         try { await this.pro.deleteTemplate(Number(id)); return res.json({ ok: true }); }
         catch (e: any) { return fail(res, e); }
     }
@@ -651,6 +722,7 @@ export class QuotationController {
     @Get('quotes/:id/approval')
     async approval(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string) {
         if (denyUnlessAdmin(ctx, res, false)) return;
+        if (await this.denyQuote(ctx, res, id, false)) return;
         try {
             const info = await this.pro.approvalInfo(Number(id));
             const me = ctx.activeUserId ? await this.service.staffForUser(Number(ctx.activeUserId)) : null;
@@ -666,6 +738,7 @@ export class QuotationController {
     @Post('quotes/:id/approval/request')
     async requestApproval(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string) {
         if (denyUnlessAdmin(ctx, res, true)) return;
+        if (await this.denyQuote(ctx, res, id, true)) return;
         try { await this.pro.requestApproval(Number(id), await this.actorLabel(ctx)); return res.json({ ok: true }); }
         catch (e: any) { return fail(res, e); }
     }
@@ -673,6 +746,7 @@ export class QuotationController {
     @Post('quotes/:id/approval/decide')
     async decideApproval(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string, @Body() body: any) {
         if (denyUnlessAdmin(ctx, res, true)) return;
+        if (await this.denyQuote(ctx, res, id, true)) return;
         try {
             const me = ctx.activeUserId ? await this.service.staffForUser(Number(ctx.activeUserId)) : null;
             if (!me?.email) return res.status(403).json({ error: 'You are not an approver for discount approval.' });
@@ -685,19 +759,21 @@ export class QuotationController {
     @Get('approvals/pending')
     async pendingApprovals(@Ctx() ctx: RequestContext, @Res() res: Response) {
         if (denyUnlessAdmin(ctx, res, false)) return;
-        return res.json({ items: await this.pro.pendingApprovals() });
+        const scope = channelScope(ctx);
+        const items = await this.pro.pendingApprovals();
+        return res.json({ items: scope ? items.filter((i: any) => scope.includes(Number(i.channelId))) : items });
     }
 
     // ── Admin: webhooks (premium) ───────────────────────────────────────
     @Get('webhooks/log')
     async webhookLog(@Ctx() ctx: RequestContext, @Res() res: Response) {
-        if (denyUnlessAdmin(ctx, res, false)) return;
+        if (denyUnlessInstallAdmin(ctx, res, false)) return;
         return res.json({ items: await this.pro.webhookLog(100) });
     }
 
     @Post('webhooks/:hookId/test')
     async webhookTest(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('hookId') hookId: string) {
-        if (denyUnlessAdmin(ctx, res, true)) return;
+        if (denyUnlessInstallAdmin(ctx, res, true)) return;
         try {
             const row = await this.pro.testWebhook(String(hookId));
             if (!row) return res.status(404).json({ error: 'Webhook not found' });
@@ -707,14 +783,14 @@ export class QuotationController {
 
     @Post('webhooks/log/:id/retry')
     async webhookRetry(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string) {
-        if (denyUnlessAdmin(ctx, res, true)) return;
+        if (denyUnlessInstallAdmin(ctx, res, true)) return;
         try { return res.json({ ok: await this.pro.retryWebhook(Number(id)) }); }
         catch (e: any) { return fail(res, e); }
     }
 
     @Post('webhooks/secret/regenerate')
     async webhookSecret(@Ctx() ctx: RequestContext, @Res() res: Response) {
-        if (denyUnlessAdmin(ctx, res, true)) return;
+        if (denyUnlessInstallAdmin(ctx, res, true)) return;
         try { return res.json({ secret: await this.pro.regenerateWebhookSecret() }); }
         catch (e: any) { return fail(res, e); }
     }
@@ -723,6 +799,7 @@ export class QuotationController {
     @Get('quotes/:id/payment')
     async payment(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string) {
         if (denyUnlessAdmin(ctx, res, false)) return;
+        if (await this.denyQuote(ctx, res, id, false)) return;
         try { return res.json(await this.payments.adminInfo(Number(id))); }
         catch (e: any) { return fail(res, e); }
     }
@@ -730,6 +807,7 @@ export class QuotationController {
     @Post('quotes/:id/pay-link')
     async payLink(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string, @Body() body: any) {
         if (denyUnlessAdmin(ctx, res, true)) return;
+        if (await this.denyQuote(ctx, res, id, true)) return;
         const r = await this.payments.createPayLink(Number(id), await this.actorLabel(ctx), { email: !!body?.email });
         return res.status(r.ok ? 200 : 400).json(r);
     }
@@ -737,6 +815,7 @@ export class QuotationController {
     @Post('quotes/:id/pay-link/email')
     async payLinkEmail(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string) {
         if (denyUnlessAdmin(ctx, res, true)) return;
+        if (await this.denyQuote(ctx, res, id, true)) return;
         const r = await this.payments.emailPayLink(Number(id), await this.actorLabel(ctx));
         return res.status(r.ok ? 200 : 400).json(r);
     }
@@ -744,6 +823,7 @@ export class QuotationController {
     @Post('quotes/:id/deposit')
     async deposit(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string, @Body() body: any) {
         if (denyUnlessAdmin(ctx, res, true)) return;
+        if (await this.denyQuote(ctx, res, id, true)) return;
         try { await this.payments.setDepositOverride(Number(id), String(body?.mode || ''), body?.pct); return res.json(await this.payments.adminInfo(Number(id))); }
         catch (e: any) { return fail(res, e); }
     }
@@ -751,8 +831,19 @@ export class QuotationController {
     @Post('quotes/:id/balance')
     async balance(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string, @Body() body: any) {
         if (denyUnlessAdmin(ctx, res, true)) return;
+        if (await this.denyQuote(ctx, res, id, true)) return;
         const r = await this.payments.createBalance(Number(id), await this.actorLabel(ctx), { email: !!body?.email });
         return res.status(r.ok ? 200 : 400).json(r);
+    }
+
+    /** True (and a 404 sent) when quote `id` is outside the caller's channels. */
+    private async denyQuote(ctx: RequestContext, res: Response, id: string, write: boolean): Promise<boolean> {
+        const scope = channelScope(ctx, write);
+        if (!scope) return false;
+        const q = await this.service.getQuote(Number(id)).catch(() => null);
+        if (q && scope.includes(Number(q.channelId))) return false;
+        res.status(404).json({ error: 'not-found' });
+        return true;
     }
 
     private actor(ctx: RequestContext): string {

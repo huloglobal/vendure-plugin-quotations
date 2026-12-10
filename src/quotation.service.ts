@@ -406,7 +406,8 @@ export class QuotationService implements OnModuleInit {
                 addressText=VALUES(addressText), footerNote=VALUES(footerNote),
                 acceptRequests=VALUES(acceptRequests), requestAckBody=VALUES(requestAckBody),
                 payLinkOnAccept=VALUES(payLinkOnAccept), attachPdf=VALUES(attachPdf)`,
-            [c.channelId, c.numberPrefix || 'Q-', Math.max(1, Number(c.nextNumber) || 1),
+            // numberPrefix is VARCHAR(12): a longer one failed the save (strict mode) or was cut silently.
+            [c.channelId, String(c.numberPrefix || 'Q-').replace(/[\r\n]/g, '').slice(0, 12) || 'Q-', Math.max(1, Number(c.nextNumber) || 1),
              Math.max(1, Number(c.defaultValidityDays) || 30), Number(c.defaultVatRate) || 0, String(c.defaultTerms || '').slice(0, 4000),
              c.businessName || '', c.replyTo || '', c.notifyEmail || '', (c.currency || 'GBP').toUpperCase().slice(0, 3),
              c.logoUrl || '', c.accentColor || '#1d4ed8', c.chaserEnabled ? 1 : 0, Math.max(1, Number(c.chaserAfterDays) || 3),
@@ -1435,15 +1436,16 @@ export class QuotationService implements OnModuleInit {
     }
 
     /** Existing Vendure customers for the editor's customer picker. */
-    async searchCustomers(term: string): Promise<any[]> {
+    async searchCustomers(term: string, channelId: number | null = null): Promise<any[]> {
         const like = `%${String(term || '').slice(0, 80)}%`;
+        const inChannel = channelId ? ' AND id IN (SELECT `customerId` FROM customer_channels_channel WHERE `channelId` = ?)' : '';
         return this.db.query(
             `SELECT id AS customerId, \`firstName\` AS firstName, \`lastName\` AS lastName, \`emailAddress\` AS emailAddress, \`phoneNumber\` AS phoneNumber,
                     (SELECT company FROM address WHERE \`customerId\` = customer.id AND company <> '' LIMIT 1) AS company
              FROM customer
-             WHERE \`deletedAt\` IS NULL AND (\`firstName\` LIKE ? OR \`lastName\` LIKE ? OR \`emailAddress\` LIKE ?)
+             WHERE \`deletedAt\` IS NULL AND (\`firstName\` LIKE ? OR \`lastName\` LIKE ? OR \`emailAddress\` LIKE ?)${inChannel}
              ORDER BY \`lastName\` ASC LIMIT 20`,
-            [like, like, like]).catch(() => []);
+            channelId ? [like, like, like, channelId] : [like, like, like]).catch(() => []);
     }
 
     /** Send the real quote email to a staff address instead of the customer. The quote does not change. Free. */

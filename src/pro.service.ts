@@ -393,7 +393,7 @@ export class QuotationProService implements OnModuleInit {
         for (const r of rows) {
             const q = await this.core.getQuote(Number(r.quoteId));
             if (q && approvalStatus(q, s, await this.approvalRow(q.id)) === 'pending') {
-                out.push({ id: q.id, reference: q.reference, customerName: q.customerName, customerCompany: q.customerCompany, totalPence: q.totalPence, currency: q.currency, reasons: approvalReasons(q, s) });
+                out.push({ id: q.id, channelId: q.channelId, reference: q.reference, customerName: q.customerName, customerCompany: q.customerCompany, totalPence: q.totalPence, currency: q.currency, reasons: approvalReasons(q, s) });
             }
         }
         return out;

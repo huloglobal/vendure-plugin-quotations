@@ -48,7 +48,11 @@ function controller() {
 }
 
 /** An admin's request context; `allowed: false` is an administrator without ReadSettings. */
-const ctx = (allowed = true): any => ({ channelId: 1, activeUserId: 1, userHasPermissions: () => allowed });
+const ctx = (allowed = true): any => ({
+    channelId: 1, activeUserId: 1, userHasPermissions: () => allowed,
+    // A role on the default channel: every channel's quotes and the install-wide settings.
+    session: { apiType: 'admin', user: { channelPermissions: [{ code: '__default_channel__', permissions: allowed ? ['SuperAdmin'] : [] }] } },
+});
 
 describe('GET /quotations/quote/:token (customer page)', () => {
     it('sends the quote page with Cache-Control: private, no-store', async () => {
