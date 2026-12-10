@@ -5,6 +5,12 @@ documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) and this project
 adheres to [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.11.1] — 2026-12-10
+
+### Security
+- Admin routes are held to the administrator's channels: quotes, customer search and settings of other channels return 404 or are refused; install-wide routes (licence, weekly report, Pro settings, webhooks, sales CSV) need a default-channel role and `update/run` needs SuperAdmin.
+- The public quote page only links http(s) store and logo URLs and accepts only a colour value as accent; the number prefix length is capped.
+
 ## [0.11.0] — 2026-12-04
 
 ### Changed

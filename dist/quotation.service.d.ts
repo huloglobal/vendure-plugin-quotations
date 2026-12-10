@@ -285,7 +285,7 @@ export declare class QuotationService implements OnModuleInit {
         email: string;
     } | null>;
     /** Existing Vendure customers for the editor's customer picker. */
-    searchCustomers(term: string): Promise<any[]>;
+    searchCustomers(term: string, channelId?: number | null): Promise<any[]>;
     /** Send the real quote email to a staff address instead of the customer. The quote does not change. Free. */
     testSend(quoteId: number, to: string): Promise<{
         ok: boolean;

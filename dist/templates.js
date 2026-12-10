@@ -1,5 +1,7 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
+exports.pageAccent = pageAccent;
+exports.websiteHref = websiteHref;
 exports.renderQuotePage = renderQuotePage;
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 HULO Global Limited
@@ -8,6 +10,22 @@ const quote_version_1 = require("./quote-version");
 function esc(s) {
     return String(s !== null && s !== void 0 ? s : '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 }
+/** A #rgb / #rrggbb colour, else the default: the accent lands inside the page's <style> block. */
+function pageAccent(c) {
+    const v = String(c !== null && c !== void 0 ? c : '').trim();
+    return /^#(?:[0-9a-f]{3}|[0-9a-f]{6})$/i.test(v) ? v : '#1d4ed8';
+}
+/** The store's website for an href: http(s) as typed, a bare domain gets https://, any other scheme (javascript:, data:) is dropped. */
+function websiteHref(u) {
+    const v = String(u !== null && u !== void 0 ? u : '').trim();
+    if (!v || /[\s"'<>]/.test(v))
+        return '';
+    if (/^https?:\/\//i.test(v))
+        return v;
+    if (/^[a-z][a-z0-9+.-]*:/i.test(v) || v.startsWith('/'))
+        return '';
+    return `https://${v}`;
+}
 function fmtDate(d) {
     if (!d)
         return '';
@@ -15,9 +33,11 @@ function fmtDate(d) {
     return dt.toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric' });
 }
 function renderQuotePage(q, cfg, opts = {}) {
-    const accent = cfg.accentColor || '#1d4ed8';
+    const accent = pageAccent(cfg.accentColor);
     const extra = opts.extra || {};
-    const safeUrl = (u) => (u && /^https?:\/\//i.test(u) ? u : '');
+    const safeUrl = (u) => (u && /^https?:\/\/[^\s"'<>]+$/i.test(u) ? u : '');
+    const logoUrl = safeUrl(cfg.logoUrl);
+    const website = websiteHref(cfg.websiteUrl);
     const money = (p) => (0, pricing_1.formatMoney)(p, q.currency);
     const open = ['sent', 'viewed'].includes(q.status);
     const expired = q.status === 'expired' || (q.validUntil && new Date(q.validUntil) < new Date() && open);
@@ -102,7 +122,7 @@ function renderQuotePage(q, cfg, opts = {}) {
         : safeUrl(extra.payUrl) && (q.status === 'accepted' || q.status === 'converted') ? `<div class="paybox"><div>${esc(extra.payLabel || 'Pay securely online')}</div><a class="paybtn" href="${esc(safeUrl(extra.payUrl))}" rel="noopener">${esc(extra.payLabel ? 'Pay now' : 'Pay now')} →</a></div>` : ''}
   <div class="card">
     <div class="head">
-      ${cfg.logoUrl ? `<img src="${esc(cfg.logoUrl)}" alt="${esc(cfg.businessName)}">` : `<span class="biz">${esc(cfg.businessName || 'Quotation')}</span>`}
+      ${logoUrl ? `<img src="${esc(logoUrl)}" alt="${esc(cfg.businessName)}">` : `<span class="biz">${esc(cfg.businessName || 'Quotation')}</span>`}
       <span class="ref">Quotation ${esc(q.reference)}</span>
     </div>
     <div class="body">
@@ -144,7 +164,7 @@ function renderQuotePage(q, cfg, opts = {}) {
   <p style="text-align:center;font-size:12px;color:#9ca3af;margin:18px 0">
     Questions? Just reply to the email this quotation arrived in.
     ${cfg.businessName ? `<br>${esc(cfg.businessName)}${cfg.addressText ? ' · ' + esc(cfg.addressText).replace(/\n/g, ', ') : ''}` : ''}
-    ${cfg.phone || cfg.websiteUrl ? `<br>${[cfg.phone ? esc(cfg.phone) : '', cfg.websiteUrl ? `<a href="${esc(cfg.websiteUrl)}" style="color:#9ca3af">${esc(cfg.websiteUrl.replace(/^https?:\/\//, ''))}</a>` : ''].filter(Boolean).join(' · ')}` : ''}
+    ${cfg.phone || cfg.websiteUrl ? `<br>${[cfg.phone ? esc(cfg.phone) : '', website ? `<a href="${esc(website)}" style="color:#9ca3af">${esc(String(cfg.websiteUrl).trim().replace(/^https?:\/\//, ''))}</a>` : ''].filter(Boolean).join(' · ')}` : ''}
   </p>
 </div>
 </body>

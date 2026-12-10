@@ -4,6 +4,16 @@ import { HitLimiter } from './rate-limit';
 import { QuotationService } from './quotation.service';
 import { QuotationProService } from './pro.service';
 import { QuotationPaymentService } from './payment.service';
+/** null = every channel; otherwise the channel ids the caller may see or change. */
+export type ChannelScope = number[] | null;
+/**
+ * The channels an admin request may see or change. `userHasPermissions` only proves the
+ * permission on the ACTIVE channel (the `vendure-token` header), so an administrator whose
+ * role covers one channel could read and change every channel's quotes, customers and
+ * settings. Holding the permission on the default channel means every channel; otherwise
+ * only the active channel.
+ */
+export declare function channelScope(ctx: RequestContext, write?: boolean): ChannelScope;
 export declare class QuotationController {
     private service;
     private pro;
@@ -119,6 +129,8 @@ export declare class QuotationController {
     payLinkEmail(ctx: RequestContext, res: Response, id: string): Promise<Response<any, Record<string, any>> | undefined>;
     deposit(ctx: RequestContext, res: Response, id: string, body: any): Promise<Response<any, Record<string, any>> | undefined>;
     balance(ctx: RequestContext, res: Response, id: string, body: any): Promise<Response<any, Record<string, any>> | undefined>;
+    /** True (and a 404 sent) when quote `id` is outside the caller's channels. */
+    private denyQuote;
     private actor;
     /** The administrator's e-mail address for the trail (falls back to the user id). */
     private actorLabel;

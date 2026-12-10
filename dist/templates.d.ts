@@ -1,4 +1,8 @@
 import { QuoteChannelConfig } from './types';
+/** A #rgb / #rrggbb colour, else the default: the accent lands inside the page's <style> block. */
+export declare function pageAccent(c: unknown): string;
+/** The store's website for an href: http(s) as typed, a bare domain gets https://, any other scheme (javascript:, data:) is dropped. */
+export declare function websiteHref(u: unknown): string;
 /** The public customer-facing quote page (view / accept / decline / print). */
 export interface QuotePageExtras {
     /** HULO Payments (or host) pay link for what is due now */
