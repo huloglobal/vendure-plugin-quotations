@@ -30,6 +30,18 @@ export const PUBLISHED_EVENT_TYPES: ReadonlySet<string> = new Set<QuotationEvent
     'converted', 'paid', 'payment', 'approval', 'followup', 'deleted',
 ]);
 
+/** One line of the quote: the SKU and the manufacturer part number ('' when none) both, for the store's own systems. */
+export interface QuotationEventLine {
+    productVariantId: number | null;
+    sku: string;
+    partNumber: string;
+    description: string;
+    quantity: number;
+    unitPricePence: number;
+    lineDiscountPercent: number;
+    totalPence: number;
+}
+
 /** A small, stable picture of the quote at the time of the event (no token, no internal notes). */
 export interface QuotationEventQuote {
     id: number;
@@ -56,6 +68,8 @@ export interface QuotationEventQuote {
     preparedByName: string;
     preparedByEmail: string;
     requestSource: string;
+    /** the quote's lines, in order (empty when they were not loaded) */
+    lines: QuotationEventLine[];
 }
 
 export function eventQuote(q: any): QuotationEventQuote {
@@ -83,6 +97,16 @@ export function eventQuote(q: any): QuotationEventQuote {
         preparedByName: String(q.preparedByName || ''),
         preparedByEmail: String(q.preparedByEmail || ''),
         requestSource: String(q.requestSource || ''),
+        lines: (Array.isArray(q.lines) ? q.lines : []).map((l: any) => ({
+            productVariantId: l.productVariantId ? Number(l.productVariantId) : null,
+            sku: String(l.sku || ''),
+            partNumber: String(l.partNumber || ''),
+            description: String(l.description || ''),
+            quantity: Number(l.quantity || 0),
+            unitPricePence: Number(l.unitPricePence || 0),
+            lineDiscountPercent: Number(l.lineDiscountPercent || 0),
+            totalPence: Number(l.totalPence || 0),
+        })),
     };
 }
 

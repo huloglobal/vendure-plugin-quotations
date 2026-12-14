@@ -1,3 +1,4 @@
+import { PartNumberDisplay } from './part-numbers';
 import { QuoteChannelConfig } from './types';
 /** A #rgb / #rrggbb colour, else the default: the accent lands inside the page's <style> block. */
 export declare function pageAccent(c: unknown): string;
@@ -14,10 +15,16 @@ export interface QuotePageExtras {
     depositText?: string;
     pdfUrl?: string;
 }
+/**
+ * `codes` decides the code under each line: the part number with its label,
+ * else the SKU unless `hideSku` (see part-numbers.ts). Default: part numbers
+ * labelled "Part no.", the SKU otherwise.
+ */
 export declare function renderQuotePage(q: any, cfg: QuoteChannelConfig, opts?: {
     message?: string;
     done?: boolean;
     preview?: boolean;
     extra?: QuotePageExtras;
+    codes?: PartNumberDisplay;
 }): string;
 //# sourceMappingURL=templates.d.ts.map

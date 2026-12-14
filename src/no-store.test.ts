@@ -43,6 +43,7 @@ function controller() {
         digestPreview: async () => ({ html: '<!doctype html><title>Quotations weekly report</title>' }),
         previewEmail: async (id: number) => (id === 7 ? { ok: true, html: '<!doctype html><title>Your quotation Q-2026-0007</title>' } : { ok: false, reason: 'Quote not found' }),
         pageExtras: async () => ({ pdfUrl: 'https://shop.example.test/quotations/quote/good-token/pdf' }),
+        partNumberDisplay: () => ({ label: 'Part no.', hideSku: false }),
     };
     return new QuotationController(service, {} as any, { available: () => false } as any);
 }

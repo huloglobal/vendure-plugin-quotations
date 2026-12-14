@@ -8,6 +8,8 @@ type Tab = 'quotes' | 'editor' | 'reports' | 'templates' | 'settings';
 
 interface QuoteLine {
     productVariantId?: number | null; sku?: string; description: string;
+    /** manufacturer part number shown to the customer instead of the SKU ('' = the catalogue's, if any) */
+    partNumber?: string;
     quantity: number; unitPricePence: number; lineDiscountPercent: number;
 }
 
@@ -327,7 +329,7 @@ interface QuoteLine {
                         <thead><tr><th>Item</th><th class="num">Qty</th><th class="num">Unit</th><th class="num">Disc.</th><th class="num">Total</th></tr></thead>
                         <tbody>
                             <tr *ngFor="let l of detail.lines">
-                                <td>{{ l.description }}<div class="hint" *ngIf="l.sku">{{ l.sku }}</div></td>
+                                <td>{{ l.description }}<div class="hint" *ngIf="l.sku || l.partNumber"><span *ngIf="l.sku">SKU {{ l.sku }}</span><span *ngIf="l.sku && l.partNumber"> · </span><span *ngIf="l.partNumber">{{ partLabel() }} {{ l.partNumber }}</span><span *ngIf="partNumbersOn() && !l.partNumber" class="pn-cust"> · {{ meta?.partNumbers?.hideSku ? 'no code shown to the customer' : 'the customer sees the SKU' }}</span></div></td>
                                 <td class="num">{{ l.quantity }}</td>
                                 <td class="num">{{ money(l.unitPricePence, detail.currency) }}</td>
                                 <td class="num">{{ l.lineDiscountPercent > 0 ? l.lineDiscountPercent + '%' : '—' }}</td>
@@ -409,15 +411,16 @@ interface QuoteLine {
                             <button class="gbtn gbtn-outline gbtn-sm" (click)="addCustomLine()">+ Custom line</button>
                             <div class="dropdown" *ngIf="variantResults.length">
                                 <div class="dropdown-item" *ngFor="let v of variantResults" (click)="addVariantLine(v)">
-                                    {{ v.name }} <span class="hint">{{ v.sku }} · {{ money(v.pricePence) }}</span>
+                                    {{ v.name }} <span class="hint">{{ v.sku }}<span *ngIf="v.partNumber"> · {{ partLabel() }} {{ v.partNumber }}</span> · {{ money(v.pricePence) }}</span>
                                 </div>
                             </div>
                         </div>
                         <table class="table" *ngIf="editing.lines.length">
-                            <thead><tr><th style="min-width:260px">Description</th><th>Qty</th><th>Unit £ ({{ editing.pricesIncludeTax ? 'inc' : 'ex' }} VAT)</th><th>Disc %</th><th class="num">Total</th><th></th></tr></thead>
+                            <thead><tr><th style="min-width:260px">Description</th><th *ngIf="partNumbersOn()" title="Shown to the customer instead of the SKU. Empty: the catalogue's part number, if it has one.">{{ partLabel() }}</th><th>Qty</th><th>Unit £ ({{ editing.pricesIncludeTax ? 'inc' : 'ex' }} VAT)</th><th>Disc %</th><th class="num">Total</th><th></th></tr></thead>
                             <tbody>
                                 <tr *ngFor="let l of editing.lines; let i = index">
-                                    <td><input class="form-input" [(ngModel)]="l.description"><div class="hint" *ngIf="l.sku">{{ l.sku }}</div></td>
+                                    <td><input class="form-input" [(ngModel)]="l.description"><div class="hint" *ngIf="l.sku">SKU {{ l.sku }}</div></td>
+                                    <td *ngIf="partNumbersOn()"><input class="form-input pn-in" maxlength="64" [(ngModel)]="l.partNumber" [placeholder]="l.productVariantId ? 'From catalogue' : 'Optional'"></td>
                                     <td><input class="form-input num-in" type="number" min="1" [(ngModel)]="l.quantity"></td>
                                     <td><input class="form-input num-in" type="number" min="0" step="0.01" [ngModel]="l.unitPricePence / 100" (ngModelChange)="l.unitPricePence = toPence($event)"></td>
                                     <td><input class="form-input num-in" type="number" min="0" max="100" [(ngModel)]="l.lineDiscountPercent"></td>
@@ -482,7 +485,7 @@ interface QuoteLine {
                             <table class="table">
                                 <tbody>
                                     <tr *ngFor="let l of editing.lines">
-                                        <td>{{ l.description }}</td>
+                                        <td>{{ l.description }}<div class="hint" *ngIf="customerCode(l)">{{ customerCode(l) }}</div></td>
                                         <td class="num">{{ l.quantity }} × {{ money(l.unitPricePence) }}<span *ngIf="l.lineDiscountPercent > 0"> −{{ l.lineDiscountPercent }}%</span></td>
                                         <td class="num">{{ money(lineTotal(l)) }}</td>
                                     </tr>
@@ -897,6 +900,8 @@ interface QuoteLine {
     .row-click:hover td { background: var(--color-component-bg-200, #f8fafc); }
     .num { text-align: right; white-space: nowrap; }
     .num-in { max-width: 110px; }
+    .pn-in { max-width: 150px; }
+    .pn-cust { opacity: 0.8; }
     .form-row.wide { grid-column: 1 / -1; }
     .dropdown { position: absolute; top: 100%; left: 0; z-index: 30; min-width: 380px; background: var(--color-component-bg-100, #fff); border: 1px solid var(--color-component-border-200, #e5e7eb); border-radius: 8px; box-shadow: 0 8px 22px rgba(15,20,25,.12); max-height: 300px; overflow-y: auto; }
     .dropdown-item { padding: 9px 13px; cursor: pointer; }
@@ -1414,7 +1419,7 @@ export class QuotationsComponent implements OnInit, OnDestroy {
             validityDays: Number(q.validityDays) || 30, currency: q.currency || 'GBP',
             preparedByName: q.preparedByName || this.me?.name || '', preparedByEmail: q.preparedByEmail || this.me?.email || '',
             lines: (q.lines || []).map((l: any) => ({
-                productVariantId: l.productVariantId, sku: l.sku, description: l.description,
+                productVariantId: l.productVariantId, sku: l.sku, partNumber: l.partNumber || '', description: l.description,
                 quantity: l.quantity, unitPricePence: l.unitPricePence, lineDiscountPercent: Number(l.lineDiscountPercent),
             })),
         };
@@ -1434,7 +1439,7 @@ export class QuotationsComponent implements OnInit, OnDestroy {
 
     addVariantLine(v: any) {
         this.editing.lines.push({
-            productVariantId: v.productVariantId, sku: v.sku, description: v.name,
+            productVariantId: v.productVariantId, sku: v.sku, partNumber: v.partNumber || '', description: v.name,
             quantity: 1, unitPricePence: Number(v.pricePence) || 0, lineDiscountPercent: 0,
         });
         this.variantSearch = '';
@@ -1442,7 +1447,7 @@ export class QuotationsComponent implements OnInit, OnDestroy {
     }
 
     addCustomLine() {
-        this.editing.lines.push({ productVariantId: null, sku: '', description: '', quantity: 1, unitPricePence: 0, lineDiscountPercent: 0 });
+        this.editing.lines.push({ productVariantId: null, sku: '', partNumber: '', description: '', quantity: 1, unitPricePence: 0, lineDiscountPercent: 0 });
     }
 
     searchCustomers() {
@@ -1513,6 +1518,18 @@ export class QuotationsComponent implements OnInit, OnDestroy {
             next: () => { this.busy = false; this.commentText = ''; this.openQuote(q.id); },
             error: e => { this.busy = false; this.notify.error(e?.error?.error || 'Could not add the note'); this.cdr.markForCheck(); },
         });
+    }
+
+    // ── part numbers (0.13.0) ───────────────────────────────────────────
+    /** The partNumbers option is set: the editor shows the per-line part number column. */
+    partNumbersOn(): boolean { return !!this.meta?.partNumbers?.configured; }
+    partLabel(): string { return this.meta?.partNumbers?.label || 'Part no.'; }
+    /** Mirrors the server's customerLineCode (src/part-numbers.ts): what the customer sees under the line. */
+    customerCode(l: QuoteLine): string {
+        const pn = String(l?.partNumber || '').trim();
+        if (pn) return `${this.partLabel()} ${pn}`;
+        if (this.meta?.partNumbers?.hideSku) return '';
+        return String(l?.sku || '').trim();
     }
 
     toPence(v: any): number { return Math.max(0, Math.round(Number(v || 0) * 100)); }

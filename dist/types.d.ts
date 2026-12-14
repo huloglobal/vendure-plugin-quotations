@@ -3,6 +3,12 @@ export type DiscountType = 'none' | 'percent' | 'fixed';
 export interface QuoteLineInput {
     productVariantId?: number | null;
     sku?: string;
+    /**
+     * Manufacturer part number shown to the customer instead of the SKU (up to
+     * 64 characters). Empty: a catalogue line takes the variant's (see the
+     * `partNumbers` option). Left out of an update: the line keeps the one it has.
+     */
+    partNumber?: string | null;
     description: string;
     quantity: number;
     /** unit price in minor units (pence): excluding VAT, or including it when the quote's `pricesIncludeTax` is set */
@@ -146,5 +152,14 @@ export interface QuotationsPluginOptions {
      * peers. Off by default.
      */
     trustedClientIp?: import('./client-ip').QuotationsTrustedClientIpOptions;
+    /**
+     * Show customers a manufacturer part number instead of the SKU. Catalogue
+     * lines take it from a ProductVariant custom field (`customField`) when they
+     * are created or priced, if the value matches `pattern`; staff can type or
+     * change it per line. Customers see `label` + the part number (default
+     * "Part no."); with `hideSku: true` a line without one shows no code, so the
+     * SKU never reaches a customer. Staff still see both. Free.
+     */
+    partNumbers?: import('./part-numbers').PartNumbersOptions;
 }
 //# sourceMappingURL=types.d.ts.map

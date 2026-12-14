@@ -11,6 +11,8 @@ import {
     Order,
     OrderService,
     Permission,
+    ProductVariant,
+    ProductVariantTranslation,
     RequestContext,
     RequestContextService,
     Surcharge,
@@ -33,6 +35,10 @@ import { customerQuoteMail, requestAckMail, staffMail, CustomerKind } from './em
 import { EmailField } from './email-layout';
 import { eventQuote, PUBLISHED_EVENT_TYPES, QuotationEvent, QuotationEventType } from './events';
 import { renderQuotePdf } from './pdf';
+import {
+    carryPartNumbers, checkVariantCustomField, cleanPartNumber, compilePattern, customerLineCode, customFieldColumn, isSafeColumn,
+    partDisplay, PartNumberDisplay, PartNumbersOptions, pickTranslated, publishablePartNumber, ResolvedPartNumbers, staffLineCodes,
+} from './part-numbers';
 import {
     cleanPoNumber, cleanVatNumber, describeReferenceChange, orderReferenceFields, orNull, referenceRows, referencesNote,
 } from './references';
@@ -216,6 +222,8 @@ export class QuotationService implements OnModuleInit {
 
     async onModuleInit() {
         await this.ensureSchema();
+        // Checks the partNumbers option against the host's custom fields now, so a problem is in the start-up log.
+        this.partNumberConfig();
         await this.repairDoubleVatRequests();
         await this.licenceStore.ensureTable();
         await this.prefs.ensureTable();
@@ -336,6 +344,8 @@ export class QuotationService implements OnModuleInit {
                 totalPence INT NOT NULL DEFAULT 0,
                 INDEX idx_ql_quote (quoteId)
             )`);
+        // 0.13.0: the manufacturer part number customers see instead of the SKU (NULL = none).
+        await this.db.query(`ALTER TABLE quotation_line ADD COLUMN IF NOT EXISTS partNumber VARCHAR(64) NULL`);
         await this.db.query(`
             CREATE TABLE IF NOT EXISTS quotation_event (
                 id INT AUTO_INCREMENT PRIMARY KEY,
@@ -493,6 +503,126 @@ export class QuotationService implements OnModuleInit {
         throw new Error('Could not allocate a quote number — please try again');
     }
 
+    // ── Part numbers (0.13.0) ───────────────────────────────────────────
+    private partCfg: { opts: unknown; resolved: ResolvedPartNumbers } | null = null;
+
+    /**
+     * The `partNumbers` option, checked once per options object against the
+     * host's Vendure config: the custom field must be a single, unencrypted
+     * text field on ProductVariant and the pattern must compile. Otherwise
+     * part numbers are not taken from the catalogue (one warning in the log);
+     * the label, `hideSku` and part numbers typed by staff still apply.
+     */
+    partNumberConfig(): ResolvedPartNumbers {
+        const opts = this.options.partNumbers;
+        if (this.partCfg && this.partCfg.opts === opts) return this.partCfg.resolved;
+        const resolved = this.resolvePartNumbers(opts);
+        this.partCfg = { opts, resolved };
+        if (resolved.configured && !resolved.fromCatalogue) {
+            Logger.warn(`partNumbers: ${resolved.reason}. Part numbers will not be taken from the catalogue; ` +
+                `part numbers typed on quote lines${resolved.display.hideSku ? ' and hideSku' : ''} still apply.`, loggerCtx);
+        }
+        return resolved;
+    }
+
+    private resolvePartNumbers(opts: PartNumbersOptions | undefined): ResolvedPartNumbers {
+        const display = partDisplay(opts);
+        const off = (reason: string): ResolvedPartNumbers => ({
+            configured: !!opts, fromCatalogue: false, customField: String(opts?.customField || ''), column: '', localized: false, pattern: null, display, reason,
+        });
+        if (!opts) return off('not configured');
+        const field = checkVariantCustomField(this.configService?.customFields, opts.customField);
+        if (!field.ok) return off(field.reason || 'the custom field cannot be used');
+        const pattern = compilePattern(opts.pattern);
+        if (pattern.error) return off(pattern.error);
+        const column = this.customFieldColumnName(String(opts.customField), field.localized);
+        if (!isSafeColumn(column)) return off(`the database column of "${opts.customField}" could not be resolved`);
+        return { configured: true, fromCatalogue: true, customField: String(opts.customField), column, localized: field.localized, pattern: pattern.re, display };
+    }
+
+    /** The custom field's column, from TypeORM's metadata (any naming strategy), else Vendure's default naming. */
+    private customFieldColumnName(name: string, localized: boolean): string {
+        try {
+            const meta = this.connection.rawConnection.getMetadata(localized ? ProductVariantTranslation : ProductVariant);
+            const col = meta.findColumnWithPropertyPath(`customFields.${name}`);
+            if (col?.databaseName) return col.databaseName;
+        } catch { /* not initialised (tests): the default naming below */ }
+        return customFieldColumn(name);
+    }
+
+    /** How line codes are shown to customers (label, hideSku). */
+    partNumberDisplay(): PartNumberDisplay { return this.partNumberConfig().display; }
+
+    /** For the admin page: whether part numbers are on, where they come from, and how they show. */
+    partNumberSettings(): { configured: boolean; fromCatalogue: boolean; customField: string; label: string; hideSku: boolean; problem: string | null } {
+        const p = this.partNumberConfig();
+        return {
+            configured: p.configured, fromCatalogue: p.fromCatalogue, customField: p.customField, label: p.display.label, hideSku: p.display.hideSku,
+            problem: p.configured && !p.fromCatalogue ? p.reason || null : null,
+        };
+    }
+
+    /** The channel's default language (localized part number fields prefer it). */
+    private async channelLanguage(channelId?: number | null): Promise<string> {
+        if (!channelId) return 'en';
+        const [row] = await this.db.query(`SELECT \`defaultLanguageCode\` AS languageCode FROM channel WHERE id = ?`, [channelId]).catch(() => []);
+        return String(row?.languageCode || 'en');
+    }
+
+    /**
+     * Each variant's part number that may be shown to customers (the custom
+     * field's value, cleaned, matching the pattern), by variant id. Empty when
+     * part numbers are not taken from the catalogue. Never throws.
+     */
+    async catalogueParts(variantIds: unknown[], channelId?: number | null): Promise<Map<number, string>> {
+        const out = new Map<number, string>();
+        const p = this.partNumberConfig();
+        const ids = [...new Set(variantIds.map(Number).filter(n => Number.isInteger(n) && n > 0))].slice(0, 500);
+        if (!p.fromCatalogue || !ids.length) return out;
+        const partCol = p.column;
+        try {
+            if (!p.localized) {
+                const rows = await this.db.query(
+                    `SELECT pv.id AS productVariantId, pv.\`${partCol}\` AS partNumber FROM product_variant pv WHERE pv.id IN (${ids.map(() => '?').join(',')})`, ids);
+                for (const r of rows) {
+                    const v = publishablePartNumber(r.partNumber, p.pattern);
+                    if (v) out.set(Number(r.productVariantId), v);
+                }
+            } else {
+                const rows = await this.db.query(
+                    `SELECT t.\`baseId\` AS productVariantId, t.\`languageCode\` AS languageCode, t.\`${partCol}\` AS partNumber
+                     FROM product_variant_translation t WHERE t.\`baseId\` IN (${ids.map(() => '?').join(',')})`, ids);
+                const prefer = [await this.channelLanguage(channelId), 'en'];
+                const byId = new Map<number, any[]>();
+                for (const r of rows) byId.set(Number(r.productVariantId), [...(byId.get(Number(r.productVariantId)) || []), r]);
+                for (const [id, list] of byId) {
+                    const v = pickTranslated(list, prefer, p.pattern);
+                    if (v) out.set(id, v);
+                }
+            }
+        } catch (e: any) {
+            Logger.warn(`part number lookup failed: ${e?.message}`, loggerCtx);
+        }
+        return out;
+    }
+
+    /**
+     * The part numbers of a quote's lines as they are stored: a line sent
+     * without one keeps the one stored at its position (an edit from a page
+     * or API client that does not know the field); a catalogue line with none
+     * takes the variant's from the catalogue; one typed by staff is kept as
+     * typed and never replaced.
+     */
+    private async withPartNumbers(lines: QuoteLineInput[], channelId: number, previous?: any[] | null): Promise<QuoteLineInput[]> {
+        const carried = carryPartNumbers(lines, previous);
+        const missing = carried.filter(l => l.productVariantId && !cleanPartNumber(l.partNumber)).map(l => Number(l.productVariantId));
+        const fromCatalogue = missing.length ? await this.catalogueParts(missing, channelId) : new Map<number, string>();
+        return carried.map(l => ({
+            ...l,
+            partNumber: cleanPartNumber(l.partNumber) || (l.productVariantId ? fromCatalogue.get(Number(l.productVariantId)) || '' : ''),
+        }));
+    }
+
     // ── CRUD ────────────────────────────────────────────────────────────
     private sanitizeLines(lines: QuoteLineInput[]): QuoteLineInput[] {
         return (lines || [])
@@ -501,6 +631,8 @@ export class QuotationService implements OnModuleInit {
             .map(l => ({
                 productVariantId: l.productVariantId ? Number(l.productVariantId) : null,
                 sku: String(l.sku || '').slice(0, 64),
+                // Left out (undefined): an edit keeps the line's stored part number (see withPartNumbers).
+                ...(l.partNumber === undefined ? {} : { partNumber: cleanPartNumber(l.partNumber) }),
                 description: String(l.description || '').slice(0, 500),
                 quantity: Math.max(1, Math.min(100000, Math.floor(Number(l.quantity) || 1))),
                 unitPricePence: Math.max(0, Math.floor(Number(l.unitPricePence) || 0)),
@@ -510,7 +642,7 @@ export class QuotationService implements OnModuleInit {
 
     async createQuote(channelId: number, input: QuoteInput, actor: string): Promise<any> {
         const cfg = await this.getConfig(channelId);
-        const lines = this.sanitizeLines(input.lines);
+        const lines = await this.withPartNumbers(this.sanitizeLines(input.lines), channelId);
         if (!lines.length) throw new Error('A quote needs at least one line');
         const vatRate = input.vatRate ?? cfg.defaultVatRate;
         const discountType = input.discountType || 'none';
@@ -551,11 +683,11 @@ export class QuotationService implements OnModuleInit {
         await this.db.query(`DELETE FROM quotation_line WHERE quoteId = ?`, [quoteId]);
         if (!lines.length) return;
         // One statement for all lines: the window in which a quote has partial lines is a single INSERT.
-        const placeholders = lines.map(() => '(?, ?, ?, ?, ?, ?, ?, ?, ?)').join(',');
-        const params = lines.flatMap((l, pos) => [quoteId, pos, l.productVariantId || null, l.sku || '', l.description, l.quantity,
-            l.unitPricePence, l.lineDiscountPercent || 0, lineTotal(l)]);
+        const placeholders = lines.map(() => '(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').join(',');
+        const params = lines.flatMap((l, pos) => [quoteId, pos, l.productVariantId || null, l.sku || '', orNull(cleanPartNumber(l.partNumber)),
+            l.description, l.quantity, l.unitPricePence, l.lineDiscountPercent || 0, lineTotal(l)]);
         await this.db.query(
-            `INSERT INTO quotation_line (quoteId, position, productVariantId, sku, description, quantity, unitPricePence, lineDiscountPercent, totalPence)
+            `INSERT INTO quotation_line (quoteId, position, productVariantId, sku, partNumber, description, quantity, unitPricePence, lineDiscountPercent, totalPence)
              VALUES ${placeholders}`, params);
     }
 
@@ -565,7 +697,7 @@ export class QuotationService implements OnModuleInit {
         if (!EDITABLE_STATUSES.includes(existing.status)) {
             throw new Error(`A ${existing.status} quote can no longer be edited — create a revision instead`);
         }
-        const lines = this.sanitizeLines(input.lines);
+        const lines = await this.withPartNumbers(this.sanitizeLines(input.lines), Number(existing.channelId), existing.lines);
         if (!lines.length) throw new Error('A quote needs at least one line');
         const vatRate = input.vatRate ?? existing.vatRate;
         const discountType = input.discountType || 'none';
@@ -664,7 +796,9 @@ export class QuotationService implements OnModuleInit {
             vatRate: q.vatRate, pricesIncludeTax: isInclusive(q), discountType: q.discountType, discountValue: q.discountValue,
             currency: q.currency, validityDays: this.validityDaysOf(q),
             lines: q.lines.map((l: any) => ({
-                productVariantId: l.productVariantId, sku: l.sku, description: l.description,
+                // A part number the source line has (from the catalogue or typed) goes with it; an empty one is
+                // taken from the catalogue as it is now.
+                productVariantId: l.productVariantId, sku: l.sku, partNumber: l.partNumber || '', description: l.description,
                 quantity: l.quantity, unitPricePence: l.unitPricePence, lineDiscountPercent: l.lineDiscountPercent,
             })),
         }, actor);
@@ -744,6 +878,8 @@ export class QuotationService implements OnModuleInit {
             const q = typeof quoteIdOrQuote === 'object' ? quoteIdOrQuote
                 : (await this.db.query(`SELECT * FROM quotation WHERE id = ?`, [quoteIdOrQuote]))[0];
             if (!q) return;
+            // The event carries the lines (with their SKU and part number).
+            if (!Array.isArray(q.lines)) q.lines = await this.db.query(`SELECT * FROM quotation_line WHERE quoteId = ? ORDER BY position`, [q.id]).catch(() => []);
             const ctx = await this.systemCtx(Number(q.channelId) || 1);
             await this.eventBus.publish(new QuotationEvent(ctx, type, eventQuote(q), detail, actor));
         } catch (e: any) {
@@ -932,7 +1068,7 @@ export class QuotationService implements OnModuleInit {
                 text: mail.text,
                 html: mail.html,
                 attachments: opts.attachPdf
-                    ? [{ filename: `Quotation-${String(q.reference).replace(/[^A-Za-z0-9._-]/g, '_')}.pdf`, content: renderQuotePdf(q, cfg, url), contentType: 'application/pdf' }]
+                    ? [{ filename: `Quotation-${String(q.reference).replace(/[^A-Za-z0-9._-]/g, '_')}.pdf`, content: renderQuotePdf(q, cfg, url, { codes: this.partNumberDisplay() }), contentType: 'application/pdf' }]
                     : undefined,
             });
             return { ok: true };
@@ -1384,7 +1520,13 @@ export class QuotationService implements OnModuleInit {
         if (rated.mixed) {
             await this.logEvent(q.id, 'comment', `The requested items carry different VAT rates (${rated.rates.join('%, ')}%); the quote uses ${rated.rate}% for all of them — check the VAT before sending`, 'system');
         }
-        const summary = lines.map(l => `${l.quantity} × ${l.description}${l.unitPricePence ? ` @ ${formatMoney(l.unitPricePence, q.currency)}` : ''}`).join('\n');
+        // The stored lines: catalogue lines carry their part numbers by now. Staff see the SKU and the part number.
+        const stored: any[] = q.lines?.length ? q.lines : lines;
+        const display = this.partNumberDisplay();
+        const summary = stored.map(l => {
+            const codes = staffLineCodes(l, display);
+            return `${l.quantity} × ${l.description}${codes ? ` (${codes})` : ''}${Number(l.unitPricePence) ? ` @ ${formatMoney(Number(l.unitPricePence), q.currency)}` : ''}`;
+        }).join('\n');
         const indicative = lines.some(l => l.unitPricePence > 0) ? ` — indicative ${formatMoney(q.totalPence, q.currency)} at list` : '';
         void this.notifyMerchant(q, cfg, `New quote request ${q.reference} from ${q.customerCompany || q.customerName}`, staffMail(cfg, {
             heading: `New quote request ${q.reference}`,
@@ -1404,10 +1546,11 @@ export class QuotationService implements OnModuleInit {
         }));
         // The endpoint is public, so the acknowledgement must not relay anything the requester typed (name,
         // free-text lines, message) to an address they chose: it lists catalogue lines by their catalogue name only.
-        const catalogueLines = lines.filter(l => l.productVariantId && l.unitPricePence > 0);
-        const others = lines.length - catalogueLines.length;
+        // A catalogue line shows its part number (from the catalogue, never typed by the requester); never the SKU.
+        const catalogueLines = stored.filter(l => l.productVariantId && Number(l.unitPricePence) > 0);
+        const others = stored.length - catalogueLines.length;
         const ackSummary = [
-            ...catalogueLines.map(l => `${l.quantity} × ${l.description}`),
+            ...catalogueLines.map(l => `${l.quantity} × ${l.description}${String(l.partNumber || '').trim() ? ` (${customerLineCode({ partNumber: l.partNumber }, display)})` : ''}`),
             ...(others ? [`${others} further item${others === 1 ? '' : 's'} for us to price`] : []),
         ].join('\n');
         void this.sendRequestAck(q, cfg, ackSummary).catch((e: any) => Logger.warn(`request acknowledgement failed: ${e?.message}`, loggerCtx));
@@ -1481,7 +1624,14 @@ export class QuotationService implements OnModuleInit {
         return pick;
     }
 
+    /** Catalogue search for the editor; each row carries the variant's part number ('' when none, or when part numbers are off). */
     async searchVariants(channelId: number, term: string, lang = 'en'): Promise<any[]> {
+        const rows = await this.searchVariantRows(channelId, term, lang);
+        const parts = await this.catalogueParts(rows.map(r => r.productVariantId), channelId);
+        return rows.map(r => ({ ...r, partNumber: parts.get(Number(r.productVariantId)) || '' }));
+    }
+
+    private async searchVariantRows(channelId: number, term: string, lang = 'en'): Promise<any[]> {
         const t = String(term || '').slice(0, 80);
         const pick = await this.catalogueSource(channelId, lang);
         // SKU matches by prefix so the index can help; names still match anywhere.
@@ -1567,7 +1717,7 @@ export class QuotationService implements OnModuleInit {
             q.validUntil = new Date(Date.now() + this.validityDaysOf(q, cfg) * DAY_MS);
             q.status = 'sent';
         }
-        return renderQuotePage(q, cfg, { preview: true, extra: await this.pageExtras(q) });
+        return renderQuotePage(q, cfg, { preview: true, extra: await this.pageExtras(q), codes: this.partNumberDisplay() });
     }
 
     /** Payment / deposit text and buttons for the customer page (filled in by the payment service). */
@@ -1591,7 +1741,7 @@ export class QuotationService implements OnModuleInit {
         const acceptUrl = OPEN_STATUSES.includes(q.status) ? this.quoteUrl(q.token) : null;
         return {
             filename: `Quotation-${String(q.reference).replace(/[^A-Za-z0-9._-]/g, '_')}.pdf`,
-            pdf: renderQuotePdf(q, cfg, acceptUrl, { depositText: extras?.depositText }),
+            pdf: renderQuotePdf(q, cfg, acceptUrl, { depositText: extras?.depositText, codes: this.partNumberDisplay() }),
         };
     }
 
@@ -1616,6 +1766,21 @@ export class QuotationService implements OnModuleInit {
         const rows = await this.db.query(
             `SELECT id, channelId, reference, status, token, currency, totalPence, validUntil, sentAt, createdAt, respondedAt, paidAt, payUrl, convertedOrderId, poNumber
              FROM quotation WHERE customerId = ?${chan} AND status <> 'draft' ORDER BY id DESC LIMIT 100`, params);
+        // The lines of the quotes the customer can open, with the code a customer may see (never the SKU under hideSku).
+        const display = this.partNumberDisplay();
+        const openIds = rows.filter((r: any) => r.status !== 'requested').map((r: any) => Number(r.id));
+        const lineRows = openIds.length ? await this.db.query(
+            `SELECT quoteId, description, quantity, sku, partNumber FROM quotation_line WHERE quoteId IN (${openIds.map(() => '?').join(',')}) ORDER BY quoteId, position`,
+            openIds).catch(() => []) : [];
+        const linesOf = new Map<number, any[]>();
+        for (const l of lineRows) {
+            const list = linesOf.get(Number(l.quoteId)) || [];
+            list.push({
+                description: String(l.description || ''), quantity: Number(l.quantity),
+                partNumber: String(l.partNumber || ''), code: customerLineCode(l, display),
+            });
+            linesOf.set(Number(l.quoteId), list);
+        }
         const out: any[] = [];
         for (const r of rows) {
             const extras = this.pageExtrasProvider ? await this.pageExtrasProvider(r).catch(() => ({} as any)) : {} as any;
@@ -1633,6 +1798,8 @@ export class QuotationService implements OnModuleInit {
                 canRespond: OPEN_STATUSES.includes(r.status),
                 /** the customer's own PO number ('' when none) */
                 poNumber: String(r.poNumber || ''),
+                /** what is quoted (not for requests still awaiting a price): description, quantity, part number and the code to show */
+                lines: visible ? linesOf.get(Number(r.id)) || [] : [],
             });
         }
         return out;

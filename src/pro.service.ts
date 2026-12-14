@@ -146,6 +146,8 @@ export class QuotationProService implements OnModuleInit {
         return {
             lines: (q.lines || []).map((l: any) => ({
                 productVariantId: l.productVariantId ? Number(l.productVariantId) : null, sku: String(l.sku || ''),
+                // '' = the catalogue's part number when a quote is made from the template.
+                partNumber: String(l.partNumber || ''),
                 description: String(l.description || ''), quantity: Number(l.quantity) || 1,
                 unitPricePence: Number(l.unitPricePence) || 0, lineDiscountPercent: Number(l.lineDiscountPercent) || 0,
             })),
@@ -565,6 +567,7 @@ export class QuotationProService implements OnModuleInit {
             customerEmail: 'customer@example.com', currency: cur, totalPence: 12000, subTotalPence: 10000, discountPence: 0, vatPence: 2000,
             validUntil: new Date(Date.now() + 30 * DAY_MS), sentAt: new Date(), paidAt: null, preparedByName: '', preparedByEmail: '', requestSource: '',
             poNumber: 'PO-0001', customerVatNumber: '',
+            lines: [{ productVariantId: null, sku: 'SKU-0001', partNumber: 'ABC-12345', description: 'Example item', quantity: 1, unitPricePence: 10000, lineDiscountPercent: 0, totalPence: 10000 }],
         };
         const key = `test-${crypto.randomBytes(5).toString('hex')}`;
         await this.queueDelivery(hook, 'quote_sent', key, q, 'Test delivery from HULO Quotations', new Date());
@@ -665,7 +668,9 @@ export class QuotationProService implements OnModuleInit {
         'Customer', 'E-mail', 'Company', 'Phone', 'Prepared by', 'Prepared by e-mail', 'Source', 'Currency', 'Subtotal', 'Discount', 'VAT', 'Total',
         'Deposit', 'Balance', 'Accepted by', 'Order id', 'Revision of', 'Channel',
         // 0.12.0: appended, so the columns before them keep their positions.
-        'PO number', 'VAT number'];
+        'PO number', 'VAT number',
+        // 0.13.0: the part numbers of the quote's lines, in line order, separated by "; ".
+        'Part number'];
     private static CSV_AMOUNTS = [16, 17, 18, 19, 20, 21];
 
     /** The CSV of quotes created in [from, to): a header line, then one line per quote (amounts as plain numbers, per row currency). */
@@ -681,6 +686,13 @@ export class QuotationProService implements OnModuleInit {
                  LEFT JOIN quotation_deposit d ON d.quoteId = q.id AND d.depositRef <> ''
                  LEFT JOIN quotation r ON r.id = q.revisionOf
                  WHERE q.createdAt >= ? AND q.createdAt < ? AND q.id > ? ORDER BY q.id LIMIT 500`, [from, to, last]);
+            // The lines' part numbers for this batch, in one query.
+            const ids = rows.map((r: any) => Number(r.id));
+            const partRows = ids.length ? await this.db.query(
+                `SELECT quoteId, partNumber FROM quotation_line WHERE quoteId IN (${ids.map(() => '?').join(',')}) AND partNumber IS NOT NULL AND partNumber <> '' ORDER BY quoteId, position`,
+                ids).catch(() => []) : [];
+            const partsOf = new Map<number, string[]>();
+            for (const r of partRows) partsOf.set(Number(r.quoteId), [...(partsOf.get(Number(r.quoteId)) || []), String(r.partNumber)]);
             for (const q of rows) {
                 last = Number(q.id);
                 csv += csvLine([
@@ -690,6 +702,7 @@ export class QuotationProService implements OnModuleInit {
                     csvAmount(q.subTotalPence), csvAmount(q.discountPence), csvAmount(q.vatPence), csvAmount(q.totalPence),
                     csvAmount(q.proDeposit), csvAmount(q.proBalance), q.acceptedBy, q.convertedOrderId || '', q.revisionRef || '', q.channelId,
                     q.poNumber || '', q.customerVatNumber || '',
+                    (partsOf.get(Number(q.id)) || []).join('; '),
                 ], QuotationProService.CSV_AMOUNTS);
             }
             if (rows.length < 500) break;

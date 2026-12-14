@@ -5,6 +5,19 @@ documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) and this project
 adheres to [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.13.0] — 2026-12-14
+
+### Added
+- **Manufacturer part numbers instead of SKUs.** New option `partNumbers: { customField, pattern?, label?, hideSku? }`. Each quote line keeps its SKU and gets its own part number: a catalogue line takes the value of the named ProductVariant custom field (string, text or localeString) when it is created or priced — in the editor, from a catalogue pick, a storefront request, a revision or duplicate, or a template — if it is set and matches `pattern`. Customers see "Part no. EP2-25205" (the label is configurable) on the quote page, the PDF, e-mails, the request acknowledgement and "My quotes"; a line without one shows its SKU as before or, with `hideSku: true`, no code at all, so an internal SKU never reaches a customer. Staff see both in the admin and store notifications. Free, no licence needed.
+- The editor has a per-line **Part no.** field (trimmed, tags and control characters removed, 64 characters at most). A typed part number is never replaced from the catalogue; an empty one takes the catalogue's. An edit that does not send the field (an older admin page or an API client) keeps each line's part number. The catalogue search shows the part number next to the SKU; the detail panel shows what the customer sees.
+- "My quotes" (`GET /quotations/my`) lists each quote's lines (`description`, `quantity`, `partNumber` and `code`, the code to show), except for requests still awaiting a price.
+- The sales CSV has a "Part number" column at the end (the lines' part numbers in order). Webhook payloads have `lines` (the first 50, with `sku` and `part_number`) and `line_count`; EventBus quotes have `lines` with `sku` and `partNumber`.
+- New nullable column `quotation_line.partNumber` (VARCHAR 64), added on start-up (MariaDB and PostgreSQL; no migration to run).
+
+### Changed
+- The acceptance fingerprint includes a line's part number only when it has one, so quotes without part numbers keep their fingerprint and links already sent stay valid. The approval hash is unchanged.
+- The option is checked at start-up against the host's custom fields: a missing, list, secret or non-text field, or an invalid `pattern`, logs one warning and turns off the catalogue lookup; the label, `hideSku` and typed part numbers still apply.
+
 ## [0.12.0] — 2026-12-14
 
 ### Added

@@ -128,10 +128,14 @@ export function signWebhook(secret: string, body: string, timestamp: number): st
     return 'sha256=' + crypto.createHmac('sha256', secret).update(`${timestamp}.${body}`).digest('hex');
 }
 
+/** Lines in a webhook payload: the first 50 (the delivery log keeps a payload in a TEXT column); `line_count` has them all. */
+export const WEBHOOK_MAX_LINES = 50;
+
 /** The quote summary every format is built from. */
 export function webhookSummary(q: any, adminUrl: string | null): Record<string, any> {
     const cur = String(q.currency || 'GBP');
     const iso = (v: any) => (v ? new Date(v).toISOString() : null);
+    const lines: any[] = Array.isArray(q.lines) ? q.lines : [];
     return {
         id: Number(q.id),
         reference: String(q.reference || ''),
@@ -155,6 +159,17 @@ export function webhookSummary(q: any, adminUrl: string | null): Record<string, 
         prepared_by: { name: String(q.preparedByName || ''), email: String(q.preparedByEmail || '') },
         source: reportSource(String(q.requestSource || '')),
         link: adminUrl ? `${adminUrl}?quote=${Number(q.id)}` : null,
+        // The store's own systems get both codes: the SKU and the manufacturer part number ('' when none).
+        line_count: lines.length,
+        lines: lines.slice(0, WEBHOOK_MAX_LINES).map((l: any) => ({
+            product_variant_id: l.productVariantId ? Number(l.productVariantId) : null,
+            sku: String(l.sku || ''),
+            part_number: String(l.partNumber || ''),
+            description: String(l.description || '').slice(0, 200),
+            quantity: Number(l.quantity || 0),
+            unit_minor: Number(l.unitPricePence || 0),
+            total_minor: Number(l.totalPence || 0),
+        })),
     };
 }
 

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 HULO Global Limited
 import * as zlib from 'zlib';
+import { customerLineCode, partDisplay, PartNumberDisplay } from './part-numbers';
 import { formatMoney, isInclusive, totalsRows } from './pricing';
 import { referenceRows } from './references';
 import { QuoteChannelConfig } from './types';
@@ -205,9 +206,11 @@ export function pdfMoney(minor: number, currency: string): string {
 
 /**
  * The quotation as a PDF. `acceptUrl` adds the "Accept this quotation online"
- * line (the quote is open for the customer's response).
+ * line (the quote is open for the customer's response). `codes` decides the
+ * code under each line, as on the quote page (see part-numbers.ts).
  */
-export function renderQuotePdf(q: any, cfg: QuoteChannelConfig, acceptUrl?: string | null, extra?: { depositText?: string }): Buffer {
+export function renderQuotePdf(q: any, cfg: QuoteChannelConfig, acceptUrl?: string | null, extra?: { depositText?: string; codes?: PartNumberDisplay }): Buffer {
+    const codes = extra?.codes || partDisplay();
     const p = new PdfWriter();
     const accent = cfg.accentColor || '#1d4ed8';
     const money = (v: number) => pdfMoney(Number(v || 0), String(q.currency || 'GBP'));
@@ -265,11 +268,12 @@ export function renderQuotePdf(q: any, cfg: QuoteChannelConfig, acceptUrl?: stri
     header();
     for (const l of q.lines || []) {
         const desc = wrapText(String(l.description || ''), descW, 9.5);
-        const h = desc.length * 12 + (l.sku ? 11 : 0) + 8;
+        const code = customerLineCode(l, codes);
+        const h = desc.length * 12 + (code ? 11 : 0) + 8;
         if (p.y + h > H - 70) { p.newPage(); header(); }
         const top = p.y;
         desc.forEach((d, j) => p.text(L, top + j * 12, d, 9.5));
-        if (l.sku) p.text(L, top + desc.length * 12, String(l.sku), 7.5, false, '#9ca3af');
+        if (code) p.text(L, top + desc.length * 12, code, 7.5, false, '#9ca3af');
         p.textRight(cols.qty, top, String(l.quantity), 9.5);
         p.textRight(cols.unit, top, money(l.unitPricePence), 9.5);
         p.textRight(cols.disc, top, Number(l.lineDiscountPercent) > 0 ? pctText(Number(l.lineDiscountPercent)) : '-', 9.5);

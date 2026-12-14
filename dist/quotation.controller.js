@@ -124,7 +124,7 @@ let QuotationController = class QuotationController {
         if (!q || q.status === 'draft' || q.status === 'requested')
             return res.status(404).type('html').send(this.notFoundHtml());
         const cfg = await this.service.getConfig(q.channelId);
-        return res.type('html').send((0, templates_1.renderQuotePage)(q, cfg, { extra: await this.service.pageExtras(q) }));
+        return res.type('html').send((0, templates_1.renderQuotePage)(q, cfg, { extra: await this.service.pageExtras(q), codes: this.service.partNumberDisplay() }));
     }
     /** The quote as a PDF, from the customer link. Does not count as opening the quote. */
     async publicPdf(req, token, res) {
@@ -172,6 +172,7 @@ let QuotationController = class QuotationController {
                 : result.reason,
             done: result.ok,
             extra: await this.service.pageExtras(q),
+            codes: this.service.partNumberDisplay(),
         }));
     }
     // ── Public: customer-initiated quote requests ───────────────────────
@@ -225,6 +226,8 @@ let QuotationController = class QuotationController {
             premiumFeatures: quotation_service_1.PREMIUM_FEATURES,
             recentStats: await this.service.recentStats(),
             buyUrl: BUY_URL,
+            // 0.13.0: manufacturer part numbers on quote lines (the editor's "Part no." column).
+            partNumbers: this.service.partNumberSettings(),
         });
     }
     tier() {

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 HULO Global Limited
 import * as http from 'http';
+import * as zlib from 'zlib';
 import {
     EventBus, LanguageCode, Logger, mergeConfig, OrderService, PaymentMethodHandler, PaymentService, RequestContextService, TransactionalConnection, User,
 } from '@vendure/core';
@@ -47,6 +48,7 @@ const PORT = 3067;
 const RELAY_SECRET = 'e2e-relay-secret';
 const BASE = `http://localhost:${PORT}`;
 const run = DB ? describe : describe.skip;
+const PART_OPTIONS = { customField: 'mpn', pattern: '^[A-Z0-9]{2,4}-\\d{5}$', label: 'Part no.', hideSku: true };
 
 async function postRequest(body: Record<string, unknown>, headers: Record<string, string> = {}) {
     const res = await fetch(`${BASE}/quotations/request`, {
@@ -74,12 +76,15 @@ run('@huloglobal/vendure-plugin-quotations (MariaDB)', () => {
             allowPrivateWebhooks: true,
             // The storefront relay's shared secret (the per-IP request limit test below).
             trustedClientIp: { secret: RELAY_SECRET },
+            // Manufacturer part numbers from the host's ProductVariant custom field, as ELITE sets it (PARTS tests).
+            partNumbers: PART_OPTIONS,
         })],
         paymentOptions: { paymentMethodHandlers: [testPayHandler] },
         // The host's own places for a customer's PO and VAT numbers (ELITE has both): conversion fills them.
         customFields: {
             Order: [{ name: 'poNumber', type: 'string', nullable: true }],
             Address: [{ name: 'vat', type: 'string', nullable: true }],
+            ProductVariant: [{ name: 'mpn', type: 'string', nullable: true }],
         },
     });
     const { server, adminClient, shopClient } = createTestEnvironment(config);
@@ -1091,7 +1096,8 @@ run('@huloglobal/vendure-plugin-quotations (MariaDB)', () => {
         // The sales CSV has both columns.
         setPremium(true);
         const csv = await pro().reportCsv(new Date(Date.now() - 86_400_000), new Date(Date.now() + 86_400_000));
-        expect(csv.split('\r\n')[0].endsWith(',PO number,VAT number')).toBe(true);
+        // 0.13.0 appended "Part number" after them.
+        expect(csv.split('\r\n')[0].endsWith(',PO number,VAT number,Part number')).toBe(true);
         expect(csv).toContain(',1562/2026,');
     });
 
@@ -1138,5 +1144,176 @@ run('@huloglobal/vendure-plugin-quotations (MariaDB)', () => {
         const plain = await acceptedQuote(1, 'USD');
         const res2 = await svc().convertToDraftOrder(await adminCtx(), plain.id, 'e2e');
         expect(await orderNotes(Number(res2.orderId))).toEqual([]);
+    });
+    // ── 0.13.0 manufacturer part numbers ───────────────────────────────
+    const setMpn = async (mpn: string | null) => {
+        await adminClient.asSuperAdmin();
+        await adminClient.query(gql`mutation ($id: ID!, $mpn: String) { updateProductVariants(input: [{ id: $id, customFields: { mpn: $mpn } }]) { id } }`, { id: variantId, mpn });
+    };
+    const pdfText = (pdf: Buffer) => [...pdf.toString('latin1').matchAll(/stream\n([\s\S]*?)\nendstream/g)]
+        .map(m => { try { return zlib.inflateSync(Buffer.from(m[1], 'latin1')).toString('latin1'); } catch { return ''; } }).join('\n');
+    const catalogueLine = (over: any = {}) => ({ productVariantId: dbId(variantId), sku: 'QT-OFFICE', description: 'Office licence', quantity: 1, unitPricePence: 10_000, ...over });
+    /** Run with other partNumbers options, then put the suite's back. */
+    async function withPartOptions(opts: any, fn: () => Promise<void>) {
+        const before = (svc() as any).options.partNumbers;
+        (svc() as any).options.partNumbers = opts;
+        try { await fn(); } finally { (svc() as any).options.partNumbers = before; }
+    }
+
+    it('PARTS: the column exists and the option is checked against the host config', async () => {
+        const cols = await db().query("SELECT COLUMN_NAME AS c, CHARACTER_MAXIMUM_LENGTH AS n, IS_NULLABLE AS nul FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'quotation_line' AND COLUMN_NAME = 'partNumber'");
+        expect(cols.map((r: any) => ({ ...r, n: Number(r.n) }))).toEqual([{ c: 'partNumber', n: 64, nul: 'YES' }]);
+        await (svc() as any).ensureSchema(); // idempotent
+        expect(svc().partNumberSettings()).toEqual({ configured: true, fromCatalogue: true, customField: 'mpn', label: 'Part no.', hideSku: true, problem: null });
+        const meta = await (await fetch(`${BASE}/quotations/meta`, { headers: await authHeaders() })).json();
+        expect(meta.partNumbers).toMatchObject({ configured: true, fromCatalogue: true, hideSku: true, label: 'Part no.' });
+    });
+
+    it('PARTS: a catalogue line takes the variant\'s part number; page, PDF and e-mailed PDF show it and never the SKU', async () => {
+        freshLimits();
+        await catalogue();
+        await setMpn('EP2-25205');
+        const cfg = (await svc().getAllConfigs()).find(c => c.channelId === 1)!;
+        await svc().saveConfig({ ...cfg, attachPdf: true });
+        const q = await svc().createQuote(1, {
+            customerName: 'Phil', customerEmail: 'parts@example.org',
+            lines: [catalogueLine(), { description: 'Set-up (free text)', sku: 'INTERNAL-FT-9', quantity: 1, unitPricePence: 5_000 }],
+        } as any, 'e2e');
+        expect(q.lines.map((l: any) => [l.sku, l.partNumber ?? null])).toEqual([['QT-OFFICE', 'EP2-25205'], ['INTERNAL-FT-9', null]]);
+        expect((await svc().sendQuote(q.id, 'e2e')).ok).toBe(true); // to the e2e mail recorder
+        const page = await (await fetch(`${BASE}/quotations/quote/${q.token}`)).text();
+        expect(page).toContain('Part no. EP2-25205');
+        expect(page).not.toContain('QT-OFFICE');
+        expect(page).not.toContain('INTERNAL-FT-9');
+        const pdf = pdfText(Buffer.from(await (await fetch(`${BASE}/quotations/quote/${q.token}/pdf`)).arrayBuffer()));
+        expect(pdf).toContain('Part no. EP2-25205');
+        expect(pdf).not.toContain('QT-OFFICE');
+        expect(pdf).not.toContain('INTERNAL-FT-9');
+        for (let i = 0; i < 20 && !mails.some(m => m.to === 'parts@example.org'); i++) await sleep(50);
+        const mail = mails.find(m => m.to === 'parts@example.org');
+        expect(mail).toBeTruthy();
+        expect(`${mail.text}${mail.html}`).not.toContain('QT-OFFICE');
+        const attached = pdfText(mail.attachments?.[0]?.content || Buffer.alloc(0));
+        expect(attached).toContain('Part no. EP2-25205');
+        expect(attached).not.toContain('QT-OFFICE');
+        // The admin PDF is the customer's document, so it follows the customer rule too.
+        expect(svc().partNumberDisplay()).toEqual({ label: 'Part no.', hideSku: true });
+        await svc().saveConfig({ ...cfg, attachPdf: false });
+        // The search shows the part number next to the SKU.
+        const found = (await svc().searchVariants(1, 'QT-OFF')).find((r: any) => r.sku === 'QT-OFFICE');
+        expect(found?.partNumber).toBe('EP2-25205');
+    });
+
+    it('PARTS: a storefront request snapshots it; the acknowledgement shows it, never the SKU; staff get both', async () => {
+        freshLimits();
+        await catalogue();
+        await setMpn('EP2-25205');
+        // A requester cannot set a part number: only the catalogue's is used.
+        const r = await postRequest({ name: 'Req Parts', email: 'req-parts@example.org', lines: [{ sku: 'QT-OFFICE', quantity: 2, partNumber: 'EVIL-99999' }] });
+        expect(r.status).toBe(200);
+        const found = (await svc().listQuotes(null, { search: r.json.reference })).items;
+        const q = await svc().getQuote(found[0].id);
+        expect(q.lines.map((l: any) => [l.sku, l.partNumber])).toEqual([['QT-OFFICE', 'EP2-25205']]);
+        for (let i = 0; i < 20 && !mails.some(m => m.to === 'req-parts@example.org'); i++) await sleep(50);
+        const ack = mails.find(m => m.to === 'req-parts@example.org');
+        expect(ack.text).toContain('2 × Office licence (Part no. EP2-25205)');
+        expect(`${ack.text}${ack.html}`).not.toContain('QT-OFFICE');
+        expect(`${ack.text}${ack.html}`).not.toContain('EVIL-99999');
+        const events = await db().query("SELECT type FROM quotation_event WHERE quoteId = ? ORDER BY id", [q.id]);
+        expect(events.map((e: any) => e.type)).toContain('requested');
+    });
+
+    it('PARTS: a value that fails the pattern is not used; hideSku shows no code; without hideSku the SKU (as before)', async () => {
+        freshLimits();
+        await catalogue();
+        await setMpn('P73-08328202524');
+        const q = await svc().createQuote(1, { customerName: 'Aysha', customerEmail: 'aysha@example.org', lines: [catalogueLine()] } as any, 'e2e');
+        expect(q.lines[0].partNumber ?? null).toBeNull();
+        await fetch(`${BASE}/quotations/quotes/${q.id}/mark-sent`, { method: 'POST', headers: await authHeaders() });
+        const hidden = await (await fetch(`${BASE}/quotations/quote/${q.token}`)).text();
+        expect(hidden).toContain('Office licence');
+        expect(hidden).not.toContain('QT-OFFICE');
+        expect(hidden).not.toContain('Part no.');
+        await withPartOptions({ ...PART_OPTIONS, hideSku: false }, async () => {
+            const shown = await (await fetch(`${BASE}/quotations/quote/${q.token}`)).text();
+            expect(shown).toContain('<div class="sku">QT-OFFICE</div>');
+        });
+        // Without the option at all, exactly as before 0.13.0.
+        await withPartOptions(undefined, async () => {
+            expect(await (await fetch(`${BASE}/quotations/quote/${q.token}`)).text()).toContain('<div class="sku">QT-OFFICE</div>');
+        });
+    });
+
+    it('PARTS: a part number typed by staff is kept through re-pricing and edits that leave it out; an empty one is refilled', async () => {
+        freshLimits();
+        await catalogue();
+        await setMpn('EP2-25205');
+        const auth = { ...(await authHeaders()), 'content-type': 'application/json' };
+        const base = { customerName: 'Ed', customerEmail: 'ed@example.org' };
+        const created = await (await fetch(`${BASE}/quotations/quotes`, { method: 'POST', headers: auth,
+            body: JSON.stringify({ ...base, lines: [catalogueLine({ partNumber: '  <b>MY-OWN</b>\u0000-1 ' })] }) })).json();
+        expect(created.lines[0].partNumber).toBe('MY-OWN -1');
+        const put = async (lines: any[]) => (await fetch(`${BASE}/quotations/quotes/${created.id}`, { method: 'PUT', headers: auth, body: JSON.stringify({ ...base, lines }) })).json();
+        // Re-priced in the editor: the typed part number stays.
+        let q = await put([catalogueLine({ partNumber: 'MY-OWN -1', unitPricePence: 12_345 })]);
+        expect([q.lines[0].partNumber, q.lines[0].unitPricePence]).toEqual(['MY-OWN -1', 12_345]);
+        // An older page or API client that does not send the field: the stored one stays.
+        q = await put([catalogueLine({ unitPricePence: 11_000 })]);
+        expect(q.lines[0].partNumber).toBe('MY-OWN -1');
+        // Emptied: the catalogue's again.
+        q = await put([catalogueLine({ partNumber: '' })]);
+        expect(q.lines[0].partNumber).toBe('EP2-25205');
+        // 65 characters are cut to 64.
+        q = await put([catalogueLine({ partNumber: 'X'.repeat(65) })]);
+        expect(q.lines[0].partNumber).toBe('X'.repeat(64));
+        // A revision carries it.
+        const rev = await svc().duplicateQuote(q.id, 'e2e', true);
+        expect(rev.lines[0].partNumber).toBe('X'.repeat(64));
+        // The event and the fingerprint follow it; a quote without part numbers keeps its 0.12 fingerprint (unit-tested).
+        const evQuote = (await svc().getQuote(q.id));
+        expect(evQuote.lines[0].sku).toBe('QT-OFFICE');
+    });
+
+    it('PARTS: My quotes lists each quote\'s lines with the customer\'s code only', async () => {
+        freshLimits();
+        await catalogue();
+        await setMpn('EP2-25205');
+        const withPart = await svc().createQuote(1, { customerName: 'Mo', customerEmail: 'mo@example.org', lines: [catalogueLine()] } as any, 'e2e');
+        await setMpn(null);
+        const without = await svc().createQuote(1, { customerName: 'Mo', customerEmail: 'mo@example.org', lines: [catalogueLine()] } as any, 'e2e');
+        const auth = await authHeaders();
+        for (const q of [withPart, without]) {
+            await fetch(`${BASE}/quotations/quotes/${q.id}/mark-sent`, { method: 'POST', headers: auth });
+            await db().query('UPDATE quotation SET customerId = 424242 WHERE id = ?', [q.id]);
+        }
+        const mine = await svc().quotesForCustomer(424242, 1);
+        const byRef = new Map(mine.map((m: any) => [m.reference, m]));
+        expect(byRef.get(withPart.reference).lines).toEqual([{ description: 'Office licence', quantity: 1, partNumber: 'EP2-25205', code: 'Part no. EP2-25205' }]);
+        expect(byRef.get(without.reference).lines).toEqual([{ description: 'Office licence', quantity: 1, partNumber: '', code: '' }]);
+        expect(JSON.stringify(mine)).not.toContain('QT-OFFICE');
+    });
+
+    it('PARTS: a field the host does not have warns once; typed part numbers and hideSku still apply', async () => {
+        freshLimits();
+        await catalogue();
+        await setMpn('EP2-25205');
+        const warn = jest.spyOn(Logger, 'warn');
+        try {
+            await withPartOptions({ customField: 'noSuchField', hideSku: true }, async () => {
+                svc().partNumberConfig(); svc().partNumberConfig();
+                const q = await svc().createQuote(1, { customerName: 'W', customerEmail: 'w@example.org', lines: [catalogueLine(), catalogueLine({ partNumber: 'TYPED-1' })] } as any, 'e2e');
+                expect(q.lines.map((l: any) => l.partNumber ?? null)).toEqual([null, 'TYPED-1']);
+                expect(svc().partNumberSettings()).toMatchObject({ configured: true, fromCatalogue: false, hideSku: true });
+                await fetch(`${BASE}/quotations/quotes/${q.id}/mark-sent`, { method: 'POST', headers: await authHeaders() });
+                const page = await (await fetch(`${BASE}/quotations/quote/${q.token}`)).text();
+                expect(page).toContain('Part no. TYPED-1');
+                expect(page).not.toContain('QT-OFFICE');
+            });
+            const warnings = warn.mock.calls.map(c => String(c[0])).filter(m => m.startsWith('partNumbers:'));
+            expect(warnings).toHaveLength(1);
+            expect(warnings[0]).toContain('"noSuchField" is not a ProductVariant custom field');
+        } finally {
+            warn.mockRestore();
+        }
     });
 });

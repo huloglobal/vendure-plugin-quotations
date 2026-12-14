@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 HULO Global Limited
+import { customerLineCode, partDisplay, PartNumberDisplay } from './part-numbers';
 import { formatMoney, isInclusive, totalsRows } from './pricing';
 import { quoteVersion } from './quote-version';
 import { PO_NUMBER_MAX, referenceRows, VAT_NUMBER_MAX } from './references';
@@ -42,8 +43,14 @@ export interface QuotePageExtras {
     pdfUrl?: string;
 }
 
-export function renderQuotePage(q: any, cfg: QuoteChannelConfig, opts: { message?: string; done?: boolean; preview?: boolean; extra?: QuotePageExtras } = {}): string {
+/**
+ * `codes` decides the code under each line: the part number with its label,
+ * else the SKU unless `hideSku` (see part-numbers.ts). Default: part numbers
+ * labelled "Part no.", the SKU otherwise.
+ */
+export function renderQuotePage(q: any, cfg: QuoteChannelConfig, opts: { message?: string; done?: boolean; preview?: boolean; extra?: QuotePageExtras; codes?: PartNumberDisplay } = {}): string {
     const accent = pageAccent(cfg.accentColor);
+    const codes = opts.codes || partDisplay();
     const extra = opts.extra || {};
     const safeUrl = (u?: string) => (u && /^https?:\/\/[^\s"'<>]+$/i.test(u) ? u : '');
     const logoUrl = safeUrl(cfg.logoUrl);
@@ -62,14 +69,17 @@ export function renderQuotePage(q: any, cfg: QuoteChannelConfig, opts: { message
                         ? `<div class="banner warn">This quotation has been withdrawn. Contact us for an updated version.</div>`
                         : '';
 
-    const rows = (q.lines || []).map((l: any) => `
+    const rows = (q.lines || []).map((l: any) => {
+        const code = customerLineCode(l, codes);
+        return `
         <tr>
-          <td>${esc(l.description)}${l.sku ? `<div class="sku">${esc(l.sku)}</div>` : ''}</td>
+          <td>${esc(l.description)}${code ? `<div class="sku">${esc(code)}</div>` : ''}</td>
           <td class="num">${l.quantity}</td>
           <td class="num">${money(l.unitPricePence)}</td>
           <td class="num">${Number(l.lineDiscountPercent) > 0 ? esc(Number(l.lineDiscountPercent).toFixed(1).replace(/\.0$/, '')) + '%' : '—'}</td>
           <td class="num">${money(l.totalPence)}</td>
-        </tr>`).join('');
+        </tr>`;
+    }).join('');
 
     return `<!doctype html>
 <html lang="en">

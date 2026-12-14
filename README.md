@@ -161,6 +161,51 @@ has them: an `Order` custom field `poNumber` (string) and an `Address` custom
 field `vat` (string) on the draft order's billing address. Either way the draft
 order gets a private note with both, and they stay on the quote.
 
+## Manufacturer part numbers instead of SKUs
+
+If your SKUs are your own stock or supplier codes, customers can see the
+manufacturer's part number instead. Keep the part number in a ProductVariant
+custom field and point the plugin at it:
+
+```ts
+QuotationsPlugin.init({
+  // …
+  partNumbers: {
+    customField: 'mpn',                // a string, text or localeString ProductVariant custom field
+    pattern: '^[A-Z0-9]{2,4}-\\d{5}$', // optional: only values matching this are used
+    label: 'Part no.',                 // optional, the default
+    hideSku: true,                     // optional: never show the SKU to customers
+  },
+}),
+```
+
+- Each quote line keeps its SKU and gets its own **part number**. A catalogue
+  line takes the variant's value when it is created or priced (in the editor, a
+  catalogue pick, a storefront request, a revision or duplicate, a template), if
+  it is set and matches `pattern`. It is a snapshot: changing the catalogue
+  later does not change quotes already made.
+- In the editor each line has a **Part no.** field. A part number typed there is
+  kept as typed (trimmed, tags and control characters removed, 64 characters at
+  most) and is never replaced from the catalogue; clear it to take the
+  catalogue's again. The catalogue search shows the part number next to the SKU.
+- **Customers** (quote page, PDF, e-mails, request acknowledgement, "My quotes")
+  see `Part no. EP2-25205`. A line without a part number shows its SKU as before,
+  or, with `hideSku: true`, no code at all.
+- **Staff** (admin, store notifications) see both. The sales CSV has a
+  "Part number" column at the end, and webhooks (`lines[].part_number`) and
+  EventBus quotes (`lines[].partNumber`) carry both codes.
+- Converting a quote to an order uses the line's variant, as before; SKUs are
+  never changed.
+- The option is checked at start-up: if the custom field is not a single,
+  unencrypted text field on ProductVariant, or `pattern` is not a valid regular
+  expression, a warning is logged once and part numbers are not taken from the
+  catalogue; the label, `hideSku` and part numbers typed in the editor still
+  apply. Free, no licence needed.
+
+The column `quotation_line.partNumber` (VARCHAR 64, nullable) is added on
+start-up. Quotes without part numbers keep their acceptance fingerprint, so
+links already sent stay valid.
+
 ## "My quotes" for signed-in customers
 
 ```ts
@@ -168,11 +213,14 @@ const res = await fetch('https://shop.example.com/quotations/my', {
   headers: { authorization: `Bearer ${shopToken}`, 'vendure-token': CHANNEL_TOKEN },
 });
 // → { items: [{ reference, status, statusLabel, date, validUntil, totalPence, currency,
-//              url, pdfUrl, payUrl, paid, canRespond, poNumber }] }   (401 when not signed in)
+//              url, pdfUrl, payUrl, paid, canRespond, poNumber,
+//              lines: [{ description, quantity, partNumber, code }] }] }   (401 when not signed in)
 ```
 
 Only quotes linked to the customer's account are listed (staff link them with
-the customer picker); drafts are never shown.
+the customer picker); drafts are never shown. `lines` is empty for a request
+still awaiting a price; `code` is what to show under a line (the part number
+with its label, else the SKU unless `hideSku`, else '').
 
 ## E-mails
 

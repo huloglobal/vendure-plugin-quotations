@@ -42,9 +42,17 @@ function baseClean(v: unknown): string {
         .trim();
 }
 
+/**
+ * Short free text as it is stored: trimmed, control and invisible characters
+ * and tags removed, single spaces, at most `max` characters ('' when empty).
+ */
+export function cleanFreeText(v: unknown, max: number): string {
+    return capChars(baseClean(v), max);
+}
+
 /** A purchase-order number as it is stored ('' when there is none). */
 export function cleanPoNumber(v: unknown): string {
-    return capChars(baseClean(v), PO_NUMBER_MAX);
+    return cleanFreeText(v, PO_NUMBER_MAX);
 }
 
 /** A VAT number as it is stored: letters, digits, spaces and hyphens, in upper case ('' when there is none). */

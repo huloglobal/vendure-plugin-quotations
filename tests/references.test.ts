@@ -199,12 +199,13 @@ describe('the references in events, webhooks and the CSV', () => {
 
     it('CSV: two columns appended (earlier columns keep their positions), formula-safe', async () => {
         const headers = QuotationProService.CSV_HEADERS;
-        expect(headers.slice(-2)).toEqual(['PO number', 'VAT number']);
+        // 0.13.0 appended "Part number" after them.
+        expect(headers.slice(-3, -1)).toEqual(['PO number', 'VAT number']);
         expect(headers.indexOf('Subtotal')).toBe(16);
         const rows = [{ ...quote({ poNumber: '=HYPERLINK("x")', customerVatNumber: 'GB1' }), createdAt: new Date('2026-12-01T00:00:00Z') }];
-        const pro = new QuotationProService({ isPremium: () => true, sql: { query: async () => rows } } as any);
+        const pro = new QuotationProService({ isPremium: () => true, sql: { query: async (sql: string) => (/FROM quotation_line/.test(sql) ? [] : rows) } } as any);
         const csv = await pro.reportCsv(new Date('2026-12-01'), new Date('2026-12-31'));
         const line = csv.split('\r\n')[1];
-        expect(line.endsWith(`"'=HYPERLINK(""x"")",GB1`)).toBe(true);
+        expect(line.endsWith(`"'=HYPERLINK(""x"")",GB1,`)).toBe(true);
     });
 });

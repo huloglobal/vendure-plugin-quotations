@@ -5,6 +5,7 @@ exports.websiteHref = websiteHref;
 exports.renderQuotePage = renderQuotePage;
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 HULO Global Limited
+const part_numbers_1 = require("./part-numbers");
 const pricing_1 = require("./pricing");
 const quote_version_1 = require("./quote-version");
 const references_1 = require("./references");
@@ -33,8 +34,14 @@ function fmtDate(d) {
     const dt = new Date(d);
     return dt.toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric' });
 }
+/**
+ * `codes` decides the code under each line: the part number with its label,
+ * else the SKU unless `hideSku` (see part-numbers.ts). Default: part numbers
+ * labelled "Part no.", the SKU otherwise.
+ */
 function renderQuotePage(q, cfg, opts = {}) {
     const accent = pageAccent(cfg.accentColor);
+    const codes = opts.codes || (0, part_numbers_1.partDisplay)();
     const extra = opts.extra || {};
     const safeUrl = (u) => (u && /^https?:\/\/[^\s"'<>]+$/i.test(u) ? u : '');
     const logoUrl = safeUrl(cfg.logoUrl);
@@ -51,14 +58,17 @@ function renderQuotePage(q, cfg, opts = {}) {
                 : q.status === 'cancelled'
                     ? `<div class="banner warn">This quotation has been withdrawn. Contact us for an updated version.</div>`
                     : '';
-    const rows = (q.lines || []).map((l) => `
+    const rows = (q.lines || []).map((l) => {
+        const code = (0, part_numbers_1.customerLineCode)(l, codes);
+        return `
         <tr>
-          <td>${esc(l.description)}${l.sku ? `<div class="sku">${esc(l.sku)}</div>` : ''}</td>
+          <td>${esc(l.description)}${code ? `<div class="sku">${esc(code)}</div>` : ''}</td>
           <td class="num">${l.quantity}</td>
           <td class="num">${money(l.unitPricePence)}</td>
           <td class="num">${Number(l.lineDiscountPercent) > 0 ? esc(Number(l.lineDiscountPercent).toFixed(1).replace(/\.0$/, '')) + '%' : '—'}</td>
           <td class="num">${money(l.totalPence)}</td>
-        </tr>`).join('');
+        </tr>`;
+    }).join('');
     return `<!doctype html>
 <html lang="en">
 <head>

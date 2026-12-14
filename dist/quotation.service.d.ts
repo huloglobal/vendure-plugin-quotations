@@ -3,6 +3,7 @@ import { ChannelService, ConfigService, CustomerService, EventBus, Order, OrderS
 import { PurchaseClaimClient, PluginPrefs, WeeklyDigest, DigestFormat, DigestMail, EvaluationState, LicenceStatus } from '@huloglobal/vendure-licence-sdk';
 import { CustomerKind } from './emails';
 import { QuotationEventType } from './events';
+import { PartNumberDisplay, ResolvedPartNumbers } from './part-numbers';
 import { QuoteChannelConfig, QuoteInput, QuotationsPluginOptions, QuoteRequestInput } from './types';
 /**
  * What the free tier does not have — shown on the admin banners and in the
@@ -112,6 +113,45 @@ export declare class QuotationService implements OnModuleInit {
     repairDoubleVatRequests(): Promise<string[]>;
     /** Atomically claims the next quote number for a channel. */
     private nextReference;
+    private partCfg;
+    /**
+     * The `partNumbers` option, checked once per options object against the
+     * host's Vendure config: the custom field must be a single, unencrypted
+     * text field on ProductVariant and the pattern must compile. Otherwise
+     * part numbers are not taken from the catalogue (one warning in the log);
+     * the label, `hideSku` and part numbers typed by staff still apply.
+     */
+    partNumberConfig(): ResolvedPartNumbers;
+    private resolvePartNumbers;
+    /** The custom field's column, from TypeORM's metadata (any naming strategy), else Vendure's default naming. */
+    private customFieldColumnName;
+    /** How line codes are shown to customers (label, hideSku). */
+    partNumberDisplay(): PartNumberDisplay;
+    /** For the admin page: whether part numbers are on, where they come from, and how they show. */
+    partNumberSettings(): {
+        configured: boolean;
+        fromCatalogue: boolean;
+        customField: string;
+        label: string;
+        hideSku: boolean;
+        problem: string | null;
+    };
+    /** The channel's default language (localized part number fields prefer it). */
+    private channelLanguage;
+    /**
+     * Each variant's part number that may be shown to customers (the custom
+     * field's value, cleaned, matching the pattern), by variant id. Empty when
+     * part numbers are not taken from the catalogue. Never throws.
+     */
+    catalogueParts(variantIds: unknown[], channelId?: number | null): Promise<Map<number, string>>;
+    /**
+     * The part numbers of a quote's lines as they are stored: a line sent
+     * without one keeps the one stored at its position (an edit from a page
+     * or API client that does not know the field); a catalogue line with none
+     * takes the variant's from the catalogue; one typed by staff is kept as
+     * typed and never replaced.
+     */
+    private withPartNumbers;
     private sanitizeLines;
     createQuote(channelId: number, input: QuoteInput, actor: string): Promise<any>;
     private replaceLines;
@@ -305,7 +345,9 @@ export declare class QuotationService implements OnModuleInit {
     /** Per channel+language: which catalogue the search reads (see catalogue-search.ts); re-checked every minute. */
     private catalogueSources;
     private catalogueSource;
+    /** Catalogue search for the editor; each row carries the variant's part number ('' when none, or when part numbers are off). */
     searchVariants(channelId: number, term: string, lang?: string): Promise<any[]>;
+    private searchVariantRows;
     /** Administrators for the "send as" picker. */
     searchStaff(term: string): Promise<any[]>;
     /** The signed-in administrator, for defaulting the "send as" picker. */
