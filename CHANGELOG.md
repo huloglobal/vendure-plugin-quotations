@@ -5,6 +5,16 @@ documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) and this project
 adheres to [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.13.1] — 2026-12-14
+
+### Fixed
+- **MySQL 8.** Vendure did not start on MySQL 8 with this plugin, on new installs as well as upgrades: the start-up schema check adds the columns and indexes of later releases with `ADD COLUMN IF NOT EXISTS` and `CREATE INDEX IF NOT EXISTS`, which MySQL 8 rejects ("You have an error in your SQL syntax … near 'IF NOT EXISTS preparedByName …'"). Licence SDK 0.16.1 turns each into an `information_schema` check and a plain statement. Nothing changes on MariaDB or PostgreSQL.
+- **PostgreSQL.** Quote ids read back from the database (in admin and storefront answers and EventBus events) were strings on PostgreSQL; they are numbers, as on MySQL and MariaDB.
+- Needs `@huloglobal/vendure-licence-sdk` 0.16.1 or later (MySQL 8 support; ids as numbers on PostgreSQL).
+
+### Changed
+- Checked on MySQL 8.4, MariaDB 12 and PostgreSQL 17: the full end-to-end suite passes on each, as a fresh install and as an upgrade from 0.13.0 and 0.8.6.
+
 ## [0.13.0] — 2026-12-14
 
 ### Added
