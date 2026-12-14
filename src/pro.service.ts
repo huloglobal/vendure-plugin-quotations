@@ -564,6 +564,7 @@ export class QuotationProService implements OnModuleInit {
             id: 0, channelId: 1, reference: 'TEST-0001', status: 'sent', customerName: 'Test Customer', customerCompany: 'Example Ltd',
             customerEmail: 'customer@example.com', currency: cur, totalPence: 12000, subTotalPence: 10000, discountPence: 0, vatPence: 2000,
             validUntil: new Date(Date.now() + 30 * DAY_MS), sentAt: new Date(), paidAt: null, preparedByName: '', preparedByEmail: '', requestSource: '',
+            poNumber: 'PO-0001', customerVatNumber: '',
         };
         const key = `test-${crypto.randomBytes(5).toString('hex')}`;
         await this.queueDelivery(hook, 'quote_sent', key, q, 'Test delivery from HULO Quotations', new Date());
@@ -662,7 +663,9 @@ export class QuotationProService implements OnModuleInit {
 
     static CSV_HEADERS = ['Reference', 'Status', 'Created (UTC)', 'Sent (UTC)', 'Opened (UTC)', 'Responded (UTC)', 'Valid until (UTC)', 'Paid (UTC)',
         'Customer', 'E-mail', 'Company', 'Phone', 'Prepared by', 'Prepared by e-mail', 'Source', 'Currency', 'Subtotal', 'Discount', 'VAT', 'Total',
-        'Deposit', 'Balance', 'Accepted by', 'Order id', 'Revision of', 'Channel'];
+        'Deposit', 'Balance', 'Accepted by', 'Order id', 'Revision of', 'Channel',
+        // 0.12.0: appended, so the columns before them keep their positions.
+        'PO number', 'VAT number'];
     private static CSV_AMOUNTS = [16, 17, 18, 19, 20, 21];
 
     /** The CSV of quotes created in [from, to): a header line, then one line per quote (amounts as plain numbers, per row currency). */
@@ -686,6 +689,7 @@ export class QuotationProService implements OnModuleInit {
                     reportSource(String(q.requestSource || '')), q.currency,
                     csvAmount(q.subTotalPence), csvAmount(q.discountPence), csvAmount(q.vatPence), csvAmount(q.totalPence),
                     csvAmount(q.proDeposit), csvAmount(q.proBalance), q.acceptedBy, q.convertedOrderId || '', q.revisionRef || '', q.channelId,
+                    q.poNumber || '', q.customerVatNumber || '',
                 ], QuotationProService.CSV_AMOUNTS);
             }
             if (rows.length < 500) break;

@@ -33,6 +33,7 @@ const VENDURE_STAND_INS = [
     `CREATE TABLE product_variant_price ("id" SERIAL PRIMARY KEY, "variantId" INT, "channelId" INT, "currencyCode" VARCHAR(255), "price" INT)`,
     `CREATE TABLE customer ("id" SERIAL PRIMARY KEY, "firstName" VARCHAR(255), "lastName" VARCHAR(255), "emailAddress" VARCHAR(255), "phoneNumber" VARCHAR(255), "title" VARCHAR(255), "userId" INT, "createdAt" TIMESTAMP, "updatedAt" TIMESTAMP, "deletedAt" TIMESTAMP)`,
     `CREATE TABLE address ("id" SERIAL PRIMARY KEY, "customerId" INT, "company" VARCHAR(255), "postalCode" VARCHAR(255), "countryCode" VARCHAR(255))`,
+    `CREATE TABLE customer_channels_channel ("customerId" INT, "channelId" INT, PRIMARY KEY ("customerId", "channelId"))`,
     `CREATE TABLE administrator ("id" SERIAL PRIMARY KEY, "firstName" VARCHAR(255), "lastName" VARCHAR(255), "emailAddress" VARCHAR(255), "userId" INT, "deletedAt" TIMESTAMP)`,
     `CREATE TABLE role ("id" SERIAL PRIMARY KEY, "code" VARCHAR(255), "permissions" TEXT)`,
     `CREATE TABLE user_roles_role ("userId" INT, "roleId" INT, PRIMARY KEY ("userId", "roleId"))`,
@@ -53,6 +54,7 @@ const INTERPOLATIONS: Record<string, string | string[]> = {
     column: 'chaserSentAt',
     chan: ' AND channelId = ?',
     t: 'quotation_followup',
+    inChannel: ' AND id IN (SELECT `customerId` FROM customer_channels_channel WHERE `channelId` = ?)',
     MAX_TEMPLATES: '500',
 };
 

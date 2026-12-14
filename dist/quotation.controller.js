@@ -159,7 +159,7 @@ let QuotationController = class QuotationController {
         if (!this.limiter.allow('respond', req.ip || 'unknown', RESPOND_PER_MINUTE))
             return res.status(429).type('text').send('Too many attempts — try again in a minute.');
         const action = (body === null || body === void 0 ? void 0 : body.action) === 'decline' ? 'decline' : 'accept';
-        const result = await this.service.respond(String(token || ''), action, String((body === null || body === void 0 ? void 0 : body.name) || ''), String((body === null || body === void 0 ? void 0 : body.comment) || ''), String((body === null || body === void 0 ? void 0 : body.v) || ''));
+        const result = await this.service.respond(String(token || ''), action, String((body === null || body === void 0 ? void 0 : body.name) || ''), String((body === null || body === void 0 ? void 0 : body.comment) || ''), String((body === null || body === void 0 ? void 0 : body.v) || ''), { poNumber: body === null || body === void 0 ? void 0 : body.poNumber, vatNumber: body === null || body === void 0 ? void 0 : body.vatNumber });
         const q = result.quote || (await this.service.getQuoteByToken(String(token || '')));
         if (!q)
             return res.status(404).type('html').send(this.notFoundHtml());
@@ -625,6 +625,19 @@ let QuotationController = class QuotationController {
             return;
         try {
             return res.json(await this.service.extendValidity(Number(id), Number(body === null || body === void 0 ? void 0 : body.days) || 30, this.actor(ctx)));
+        }
+        catch (e) {
+            return res.status(400).json({ error: e.message });
+        }
+    }
+    /** The customer's PO and VAT numbers, in any state (they are not part of what the customer accepts). Free. */
+    async references(ctx, res, id, body) {
+        if (denyUnlessAdmin(ctx, res, true))
+            return;
+        if (await this.denyQuote(ctx, res, id, true))
+            return;
+        try {
+            return res.json(await this.service.setReferences(Number(id), { poNumber: body === null || body === void 0 ? void 0 : body.poNumber, customerVatNumber: body === null || body === void 0 ? void 0 : body.customerVatNumber }, this.actor(ctx)));
         }
         catch (e) {
             return res.status(400).json({ error: e.message });
@@ -1315,6 +1328,16 @@ __decorate([
     __metadata("design:paramtypes", [core_1.RequestContext, Object, String, Object]),
     __metadata("design:returntype", Promise)
 ], QuotationController.prototype, "extend", null);
+__decorate([
+    (0, common_1.Post)('quotes/:id/references'),
+    __param(0, (0, core_1.Ctx)()),
+    __param(1, (0, common_1.Res)()),
+    __param(2, (0, common_1.Param)('id')),
+    __param(3, (0, common_1.Body)()),
+    __metadata("design:type", Function),
+    __metadata("design:paramtypes", [core_1.RequestContext, Object, String, Object]),
+    __metadata("design:returntype", Promise)
+], QuotationController.prototype, "references", null);
 __decorate([
     (0, common_1.Post)('quotes/:id/comment'),
     __param(0, (0, core_1.Ctx)()),

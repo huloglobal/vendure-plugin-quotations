@@ -143,7 +143,8 @@ export class QuotationController {
         noStore(res);
         if (!this.limiter.allow('respond', req.ip || 'unknown', RESPOND_PER_MINUTE)) return res.status(429).type('text').send('Too many attempts — try again in a minute.');
         const action = body?.action === 'decline' ? 'decline' : 'accept';
-        const result = await this.service.respond(String(token || ''), action, String(body?.name || ''), String(body?.comment || ''), String(body?.v || ''));
+        const result = await this.service.respond(String(token || ''), action, String(body?.name || ''), String(body?.comment || ''), String(body?.v || ''),
+            { poNumber: body?.poNumber, vatNumber: body?.vatNumber });
         const q = result.quote || (await this.service.getQuoteByToken(String(token || '')));
         if (!q) return res.status(404).type('html').send(this.notFoundHtml());
         const cfg = await this.service.getConfig(q.channelId);
@@ -579,6 +580,16 @@ export class QuotationController {
         if (await this.denyQuote(ctx, res, id, true)) return;
         try { return res.json(await this.service.extendValidity(Number(id), Number(body?.days) || 30, this.actor(ctx))); }
         catch (e: any) { return res.status(400).json({ error: e.message }); }
+    }
+
+    /** The customer's PO and VAT numbers, in any state (they are not part of what the customer accepts). Free. */
+    @Post('quotes/:id/references')
+    async references(@Ctx() ctx: RequestContext, @Res() res: Response, @Param('id') id: string, @Body() body: any) {
+        if (denyUnlessAdmin(ctx, res, true)) return;
+        if (await this.denyQuote(ctx, res, id, true)) return;
+        try {
+            return res.json(await this.service.setReferences(Number(id), { poNumber: body?.poNumber, customerVatNumber: body?.customerVatNumber }, this.actor(ctx)));
+        } catch (e: any) { return res.status(400).json({ error: e.message }); }
     }
 
     @Post('quotes/:id/comment')

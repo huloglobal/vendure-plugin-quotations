@@ -16,6 +16,16 @@ export interface QuoteInput {
     customerEmail: string;
     customerCompany?: string;
     customerPhone?: string;
+    /**
+     * The customer's purchase-order number (optional, up to 64 characters).
+     * Left out of an update, the stored one is kept; '' or null removes it.
+     */
+    poNumber?: string | null;
+    /**
+     * The customer's VAT number (optional, up to 32 characters: letters,
+     * digits, spaces and hyphens). Left out of an update, the stored one is kept.
+     */
+    customerVatNumber?: string | null;
     /** customer-visible notes shown on the quote */
     notes?: string;
     /** internal only — never rendered on the customer page/email */
@@ -92,6 +102,10 @@ export interface QuoteRequestInput {
     email: string;
     company?: string;
     phone?: string;
+    /** the requester's purchase-order number, if they have one (optional) */
+    poNumber?: string;
+    /** the requester's VAT number (optional) */
+    vatNumber?: string;
     /** free-text requirements / message from the customer */
     message?: string;
     /** where the request came from, e.g. "basket", "calculator", "product:office-2021" */

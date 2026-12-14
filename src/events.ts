@@ -40,6 +40,10 @@ export interface QuotationEventQuote {
     customerName: string;
     customerEmail: string;
     customerCompany: string;
+    /** the customer's purchase-order number ('' when none) */
+    poNumber: string;
+    /** the customer's VAT number ('' when none) */
+    customerVatNumber: string;
     currency: string;
     subTotalPence: number;
     discountPence: number;
@@ -65,6 +69,8 @@ export function eventQuote(q: any): QuotationEventQuote {
         customerName: String(q.customerName || ''),
         customerEmail: String(q.customerEmail || ''),
         customerCompany: String(q.customerCompany || ''),
+        poNumber: String(q.poNumber || ''),
+        customerVatNumber: String(q.customerVatNumber || ''),
         currency: String(q.currency || ''),
         subTotalPence: Number(q.subTotalPence || 0),
         discountPence: Number(q.discountPence || 0),

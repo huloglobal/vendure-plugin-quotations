@@ -137,7 +137,11 @@ export function webhookSummary(q: any, adminUrl: string | null): Record<string, 
         reference: String(q.reference || ''),
         status: String(q.status || ''),
         channelId: Number(q.channelId || 0),
-        customer: { name: String(q.customerName || ''), company: String(q.customerCompany || ''), email: String(q.customerEmail || '') },
+        customer: {
+            name: String(q.customerName || ''), company: String(q.customerCompany || ''), email: String(q.customerEmail || ''),
+            vat_number: String(q.customerVatNumber || ''),
+        },
+        po_number: String(q.poNumber || ''),
         currency: cur,
         total_minor: Number(q.totalPence || 0),
         total: (Number(q.totalPence || 0) / 100).toFixed(2),
@@ -170,7 +174,10 @@ export function webhookPayload(format: WebhookFormat, event: string, q: any, det
     const who = s.customer.company || s.customer.name || s.customer.email;
     const line = `${label}: quote ${s.reference} for ${who} (${s.total_formatted})`;
     if (format === 'slack') {
-        return { text: s.link ? `${line} <${s.link}|Open the quote>` : line };
+        // Slack reads <…> as links and mentions: the customer's own text (a company name from a storefront
+        // request) is escaped so it can never become a link in the store's channel.
+        const safe = line.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+        return { text: s.link ? `${safe} <${s.link}|Open the quote>` : safe };
     }
     if (format === 'teams') {
         return {

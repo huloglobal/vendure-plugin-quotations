@@ -7,6 +7,7 @@ exports.renderQuotePage = renderQuotePage;
 // Copyright (C) 2026 HULO Global Limited
 const pricing_1 = require("./pricing");
 const quote_version_1 = require("./quote-version");
+const references_1 = require("./references");
 function esc(s) {
     return String(s !== null && s !== void 0 ? s : '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 }
@@ -103,6 +104,8 @@ function renderQuotePage(q, cfg, opts = {}) {
   .respond .accept { background:#059669; color:#fff; }
   .respond .decline { background:#fff; color:#b91c1c; border:1.5px solid #fca5a5; margin-left:10px; }
   .respond .sig-note { font-size:12px; color:#6b7280; margin:4px 0 12px; }
+  .respond .refs { display:grid; grid-template-columns:1fr 1fr; gap:0 12px; }
+  @media (max-width:560px) { .respond .refs { grid-template-columns:1fr; } }
   .toolbar { display:flex; justify-content:flex-end; margin:0 0 12px; }
   .toolbar button { background:#fff; border:1px solid #d1d5db; border-radius:8px; padding:8px 16px; cursor:pointer; font-size:13px; }
   @media print {
@@ -128,6 +131,7 @@ function renderQuotePage(q, cfg, opts = {}) {
     <div class="body">
       <div class="meta">
         <div>Prepared for<strong>${esc(q.customerName)}${q.customerCompany ? ' · ' + esc(q.customerCompany) : ''}</strong></div>
+        ${(0, references_1.referenceRows)(q, 'customer').map(r => `<div>${esc(r.label)}<strong>${esc(r.value)}</strong></div>`).join('\n        ')}
         <div>Date<strong>${esc(fmtDate(q.createdAt))}</strong></div>
         <div>Valid until<strong>${esc(fmtDate(q.validUntil))}</strong></div>
         <div>Total inc. VAT<strong>${esc(money(q.totalPence))}</strong></div>
@@ -153,6 +157,12 @@ function renderQuotePage(q, cfg, opts = {}) {
           <label for="sig">Your full name</label>
           <input type="text" id="sig" name="name" placeholder="Type your full name" autocomplete="name">
           <p class="sig-note">Typing your name and clicking Accept acts as your signature on this quotation.</p>
+          <div class="refs">
+            <div><label for="po">Purchase order number (optional)</label>
+              <input type="text" id="po" name="poNumber" maxlength="${references_1.PO_NUMBER_MAX}" autocomplete="off" value="${esc(q.poNumber || '')}"></div>
+            <div><label for="vatno">VAT number (optional)</label>
+              <input type="text" id="vatno" name="vatNumber" maxlength="${references_1.VAT_NUMBER_MAX}" autocomplete="off" value="${esc(q.customerVatNumber || '')}"></div>
+          </div>
           <label for="cmt">Comment (optional)</label>
           <textarea id="cmt" name="comment" rows="2" placeholder="Anything we should know?"></textarea>
           <button type="submit" class="accept" onclick="document.getElementById('action-field').value='accept'">Accept quotation</button>

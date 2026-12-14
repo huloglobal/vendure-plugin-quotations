@@ -6,6 +6,7 @@
  * template text, and sends the html/text it gets back.
  */
 import { formatMoney } from './pricing';
+import { referenceRows } from './references';
 import { QuoteChannelConfig } from './types';
 import { EmailBlock, EmailBrand, EmailButton, EmailDoc, EmailField, hasOwnSignOff, paragraphs, renderEmail, isSignOff } from './email-layout';
 
@@ -76,7 +77,11 @@ export function customerQuoteMail(i: CustomerMailInput): { html: string; text: s
             { label: 'Valid until', value: isPay ? '' : fmtLongDate(q.validUntil) },
             { label: 'Total', value: money },
         ],
-        rows: isPay && i.amountDue ? [{ label: i.kind === 'pay-deposit' ? 'Deposit due now' : i.kind === 'pay-balance' ? 'Balance due now' : 'Due now', value: i.amountDue }] : [],
+        rows: [
+            ...(isPay && i.amountDue ? [{ label: i.kind === 'pay-deposit' ? 'Deposit due now' : i.kind === 'pay-balance' ? 'Balance due now' : 'Due now', value: i.amountDue }] : []),
+            // The customer's own references, when the quote has them (escaped like every value in the layout).
+            ...referenceRows(q, 'customer'),
+        ],
     };
     const cta: EmailBlock = { type: 'buttons', primary, secondary };
     // The paragraph that is only the link becomes the button (the plain text keeps the link).

@@ -1,5 +1,5 @@
 import { OnModuleInit } from '@nestjs/common';
-import { ChannelService, CustomerService, EventBus, Order, OrderService, RequestContext, RequestContextService, TransactionalConnection } from '@vendure/core';
+import { ChannelService, ConfigService, CustomerService, EventBus, Order, OrderService, RequestContext, RequestContextService, TransactionalConnection } from '@vendure/core';
 import { PurchaseClaimClient, PluginPrefs, WeeklyDigest, DigestFormat, DigestMail, EvaluationState, LicenceStatus } from '@huloglobal/vendure-licence-sdk';
 import { CustomerKind } from './emails';
 import { QuotationEventType } from './events';
@@ -55,6 +55,7 @@ export declare class QuotationService implements OnModuleInit {
     private eventBus?;
     private requestContextService?;
     private customerService?;
+    private configService?;
     private options;
     private licenceStore;
     /** Small per-plugin settings (weekly report recipient, dismissed set-up items, trial lead). */
@@ -69,7 +70,7 @@ export declare class QuotationService implements OnModuleInit {
         instanceId: () => string | null;
         onLicence: (key: string) => Promise<boolean>;
     }): PurchaseClaimClient;
-    constructor(connection: TransactionalConnection, channelService: ChannelService, orderService: OrderService, eventBus?: EventBus | undefined, requestContextService?: RequestContextService | undefined, customerService?: CustomerService | undefined);
+    constructor(connection: TransactionalConnection, channelService: ChannelService, orderService: OrderService, eventBus?: EventBus | undefined, requestContextService?: RequestContextService | undefined, customerService?: CustomerService | undefined, configService?: ConfigService | undefined);
     private get db();
     /** The SQL adapter (MariaDB/MySQL/Postgres) the companion services share. */
     get sql(): import("@huloglobal/vendure-licence-sdk").DbAdapter;
@@ -115,6 +116,17 @@ export declare class QuotationService implements OnModuleInit {
     createQuote(channelId: number, input: QuoteInput, actor: string): Promise<any>;
     private replaceLines;
     updateQuote(quoteId: number, input: QuoteInput, actor: string): Promise<any>;
+    /**
+     * Record or change the customer's PO and VAT numbers, in any state: they
+     * are the customer's own references, not part of what they accept (an
+     * accepted quote often gets its PO afterwards). A field left out is kept;
+     * '' or null removes it. A converted quote's draft order keeps the copy it
+     * was given at conversion.
+     */
+    setReferences(quoteId: number, input: {
+        poNumber?: unknown;
+        customerVatNumber?: unknown;
+    }, actor: string): Promise<any>;
     deleteQuote(quoteId: number): Promise<void>;
     cancelQuote(quoteId: number, actor: string): Promise<any>;
     duplicateQuote(quoteId: number, actor: string, asRevision?: boolean): Promise<any>;
@@ -203,8 +215,16 @@ export declare class QuotationService implements OnModuleInit {
     private quoteRows;
     private adminButton;
     markViewed(token: string): Promise<any | null>;
-    /** `version` is the fingerprint the quote page embedded (see quote-version.ts); an acceptance must carry the current one. */
-    respond(token: string, action: 'accept' | 'decline', name: string, comment: string, version?: string): Promise<{
+    /**
+     * `version` is the fingerprint the quote page embedded (see quote-version.ts); an acceptance must carry the current one.
+     * `refs` are the optional PO and VAT numbers from the accept form: saved with an acceptance (an empty
+     * field keeps what the quote already has), ignored on a decline. They are the customer's own references,
+     * so they are not part of the fingerprint.
+     */
+    respond(token: string, action: 'accept' | 'decline', name: string, comment: string, version?: string, refs?: {
+        poNumber?: unknown;
+        vatNumber?: unknown;
+    }): Promise<{
         ok: boolean;
         reason?: string;
         quote?: any;
@@ -231,6 +251,15 @@ export declare class QuotationService implements OnModuleInit {
      * customer, as before, for the admin to set.
      */
     private attachCustomer;
+    /**
+     * Carry the customer's PO and VAT numbers onto the draft order, where the
+     * host has a place for them: the Order custom field `poNumber` and the
+     * billing address's `vat` (an Address custom field), each only when the
+     * host's Vendure config defines it (checked at runtime, never assumed). A
+     * private order note records both either way. Best effort: a failure
+     * leaves them on the quote and never fails the conversion.
+     */
+    private carryReferences;
     /**
      * Keep a converted draft order at the quoted price when it leaves Draft. Vendure 3.8+
      * recalculates every order on the transition to ArrangingPayment, so catalogue price or

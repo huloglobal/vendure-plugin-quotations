@@ -2,6 +2,7 @@
 // Copyright (C) 2026 HULO Global Limited
 import * as zlib from 'zlib';
 import { formatMoney, isInclusive, totalsRows } from './pricing';
+import { referenceRows } from './references';
 import { QuoteChannelConfig } from './types';
 
 /**
@@ -234,6 +235,20 @@ export function renderQuotePdf(q: any, cfg: QuoteChannelConfig, acceptUrl?: stri
         wrapText(v, colW - 8, 10, true).slice(0, 2).forEach((ln, j) => p.text(L + i * colW, p.y + 14 + j * 12, ln, 10, true, '#111827'));
     });
     p.y += 52;
+    // The customer's own references, on a second row under "Prepared for" when the quote has them.
+    const refs = referenceRows(q, 'customer');
+    if (refs.length) {
+        // Wider columns than the row above: a PO number can be long, and nothing may be cut from it.
+        const refW = (R - L) / 2;
+        let lines = 1;
+        refs.forEach((r, i) => {
+            p.text(L + i * refW, p.y - 8, r.label, 8, false, '#6b7280');
+            const vs = wrapText(r.value, refW - 12, 10, true);
+            lines = Math.max(lines, vs.length);
+            vs.forEach((ln, j) => p.text(L + i * refW, p.y + 6 + j * 12, ln, 10, true, '#111827'));
+        });
+        p.y += 32 + lines * 12;
+    }
 
     const cols = { qty: R - 210, unit: R - 140, disc: R - 80, total: R };
     const descW = cols.qty - 40 - L;

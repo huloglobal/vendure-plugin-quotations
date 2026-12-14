@@ -212,7 +212,7 @@ interface QuoteLine {
                                 <option value="all">All statuses</option>
                                 <option *ngFor="let s of statuses" [value]="s">{{ s }}</option>
                             </select>
-                            <input class="form-input" style="min-width:240px" placeholder="Search ref / customer / company" [(ngModel)]="search" (keyup.enter)="loadList()">
+                            <input class="form-input" style="min-width:240px" placeholder="Search ref / customer / company / PO" [(ngModel)]="search" (keyup.enter)="loadList()">
                             <button class="gbtn gbtn-outline gbtn-sm" (click)="loadList()">Search</button>
                         </div>
                         <button class="gbtn gbtn-primary gbtn-sm" (click)="newQuote()">+ New quote</button>
@@ -221,7 +221,7 @@ interface QuoteLine {
                         <thead><tr><th>Ref</th><th>Customer</th><th>Total</th><th>Status</th><th>Valid until</th><th>Updated</th></tr></thead>
                         <tbody>
                             <tr *ngFor="let r of list.items" class="row-click" (click)="openQuote(r.id)">
-                                <td><strong>{{ r.reference }}</strong></td>
+                                <td><strong>{{ r.reference }}</strong><div class="hint" *ngIf="r.poNumber" title="The customer's purchase-order number">PO {{ r.poNumber }}</div></td>
                                 <td>{{ r.customerName }}<span class="hint" *ngIf="r.customerCompany"> · {{ r.customerCompany }}</span><div class="hint">{{ r.customerEmail }}</div></td>
                                 <td>{{ money(r.totalPence, r.currency) }}</td>
                                 <td><span class="pill" [ngClass]="'st-' + r.status">{{ r.status }}</span></td>
@@ -269,6 +269,25 @@ interface QuoteLine {
                         <button class="gbtn gbtn-outline gbtn-sm" style="margin-left:6px" (click)="copyLink(detail)">{{ linkCopied ? 'Copied ✓' : 'Copy' }}</button>
                     </p>
                     <p class="hint" *ngIf="detail.convertedOrderId">Converted to order <a [routerLink]="['/orders', detail.convertedOrderId]">#{{ detail.convertedOrderId }}</a> — open it in Orders to complete.</p>
+                    <div class="refs-box">
+                        <ng-container *ngIf="!refsEdit.open">
+                            <span class="hint inline">Customer PO number</span> <strong>{{ detail.poNumber || '—' }}</strong>
+                            <span class="hint inline" style="margin-left:16px">VAT number</span> <strong>{{ detail.customerVatNumber || '—' }}</strong>
+                            <button class="gbtn gbtn-outline gbtn-sm" style="margin-left:10px" (click)="openRefs(detail)">{{ detail.poNumber || detail.customerVatNumber ? 'Edit' : 'Add' }}</button>
+                        </ng-container>
+                        <ng-container *ngIf="refsEdit.open">
+                            <div class="form-grid">
+                                <div class="form-row"><label>Customer PO number <small>(optional)</small></label><input class="form-input" maxlength="64" [(ngModel)]="refsEdit.poNumber" placeholder="Their purchase-order number"></div>
+                                <div class="form-row"><label>Customer VAT number <small>(optional)</small></label><input class="form-input" maxlength="32" [(ngModel)]="refsEdit.customerVatNumber" placeholder="e.g. GB 123 4567 89"></div>
+                            </div>
+                            <div class="picker" style="margin:0">
+                                <button class="gbtn gbtn-primary gbtn-sm" (click)="saveRefs(detail)" [disabled]="busy">Save</button>
+                                <button class="gbtn gbtn-outline gbtn-sm" (click)="refsEdit.open = false" [disabled]="busy">Cancel</button>
+                                <span class="hint inline">Shown to the customer on the quote, its e-mails and PDF. Changing them never re-sends anything.</span>
+                            </div>
+                            <div class="hint" *ngIf="detail.convertedOrderId" style="margin-top:6px">The draft order keeps the numbers it was given when it was created: change them on the order as well.</div>
+                        </ng-container>
+                    </div>
                     <div class="request-box" *ngIf="payment && (payment.payUrl || payment.paid || payment.deposit || payment.plan?.deposit)">
                         <strong>Payment</strong>
                         <span *ngIf="payment.paid"> — paid in full{{ payment.paidAt ? ' on ' + (payment.paidAt | date:'d MMM y') : '' }}.</span>
@@ -365,6 +384,8 @@ interface QuoteLine {
                             <div class="form-row"><label>Customer email *</label><input class="form-input" [(ngModel)]="editing.customerEmail" placeholder="jane@company.com"></div>
                             <div class="form-row"><label>Company <small>(optional)</small></label><input class="form-input" [(ngModel)]="editing.customerCompany"></div>
                             <div class="form-row"><label>Phone <small>(optional)</small></label><input class="form-input" [(ngModel)]="editing.customerPhone"></div>
+                            <div class="form-row"><label>Customer PO number <small>(optional)</small></label><input class="form-input" maxlength="64" [(ngModel)]="editing.poNumber" placeholder="Their purchase-order number"></div>
+                            <div class="form-row"><label>Customer VAT number <small>(optional)</small></label><input class="form-input" maxlength="32" [(ngModel)]="editing.customerVatNumber" placeholder="e.g. GB 123 4567 89"></div>
                             <div class="form-row" *ngIf="configs.length > 1"><label>Sales channel</label>
                                 <select class="form-select" [(ngModel)]="editing.channelId" [disabled]="!!editing.id">
                                     <option *ngFor="let c of configs" [ngValue]="c.channelId">{{ c.channelCode }}</option>
@@ -454,7 +475,8 @@ interface QuoteLine {
                         <p class="hint">This is what {{ editing.customerName || 'the customer' }} will see. Happy? Send it — or save it as a draft to finish later.</p>
                         <div class="review-card">
                             <div class="review-head">
-                                <span><strong>{{ editing.customerName }}</strong><span *ngIf="editing.customerCompany"> · {{ editing.customerCompany }}</span><br><span class="hint">{{ editing.customerEmail }}</span></span>
+                                <span><strong>{{ editing.customerName }}</strong><span *ngIf="editing.customerCompany"> · {{ editing.customerCompany }}</span><br><span class="hint">{{ editing.customerEmail }}</span>
+                                    <span class="hint" *ngIf="editing.poNumber || editing.customerVatNumber"><br><span *ngIf="editing.poNumber">PO {{ editing.poNumber }}</span><span *ngIf="editing.poNumber && editing.customerVatNumber"> · </span><span *ngIf="editing.customerVatNumber">VAT {{ editing.customerVatNumber }}</span></span></span>
                                 <span class="hint" style="text-align:right">From {{ editing.preparedByName || '—' }}<br>Valid {{ editing.validityDays }} days</span>
                             </div>
                             <table class="table">
@@ -886,6 +908,7 @@ interface QuoteLine {
     .st-draft { background: #f1f5f9; color: #475569; }
     .st-requested { background: #fff7ed; color: #c2410c; border-color: #fdba74; }
     .kpi.kpi-alert { border-color: #fdba74; background: #fff7ed; cursor: pointer; }
+    .refs-box { margin-top:10px; padding:8px 0; font-size:13px; }
     .request-box { margin-top:10px; padding:10px 14px; border-radius:8px; background:#fff7ed; border:1px solid #fdba74; border-left-width:4px; font-size:13px; line-height:1.5; white-space:pre-wrap; }
     .st-declined, .st-expired, .st-cancelled { background: #fef2f2; color: #b91c1c; }
     .wiz-head { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; margin-bottom: 14px; }
@@ -917,6 +940,8 @@ export class QuotationsComponent implements OnInit, OnDestroy {
     list: any = null;
     stats: any = null;
     detail: any = null;
+    /** Inline editor for the customer's PO and VAT numbers on the open quote. */
+    refsEdit = { open: false, poNumber: '', customerVatNumber: '' };
     filterStatus = 'all';
     search = '';
     page = 1;
@@ -939,7 +964,7 @@ export class QuotationsComponent implements OnInit, OnDestroy {
     validityPresets = [7, 14, 30, 60, 90];
     currencyOptions = ['GBP', 'USD', 'EUR', 'AUD', 'CAD'];
     accentSwatches = ['#1d4ed8', '#0f766e', '#b45309', '#be123c', '#6d28d9', '#0f1419'];
-    templateVars = ['{{customerName}}', '{{reference}}', '{{total}}', '{{validUntil}}', '{{quoteUrl}}', '{{staffName}}', '{{businessName}}'];
+    templateVars = ['{{customerName}}', '{{reference}}', '{{total}}', '{{validUntil}}', '{{quoteUrl}}', '{{staffName}}', '{{businessName}}', '{{poNumber}}', '{{vatNumber}}'];
     vatCustom = false;
     validityCustom = false;
 
@@ -1261,8 +1286,20 @@ export class QuotationsComponent implements OnInit, OnDestroy {
 
     openQuote(id: number) {
         this.http.get<any>(`/quotations/quotes/${id}`).subscribe({
-            next: q => { this.detail = q; this.loadQuoteExtras(id); this.cdr.markForCheck(); },
+            next: q => { this.detail = q; this.refsEdit.open = false; this.loadQuoteExtras(id); this.cdr.markForCheck(); },
             error: () => this.notify.error('Could not load the quote'),
+        });
+    }
+
+    openRefs(q: any) {
+        this.refsEdit = { open: true, poNumber: q.poNumber || '', customerVatNumber: q.customerVatNumber || '' };
+    }
+
+    saveRefs(q: any) {
+        this.busy = true;
+        this.http.post<any>(`/quotations/quotes/${q.id}/references`, { poNumber: this.refsEdit.poNumber, customerVatNumber: this.refsEdit.customerVatNumber }).subscribe({
+            next: () => { this.busy = false; this.notify.success('Customer references saved'); this.openQuote(q.id); this.loadList(); },
+            error: e => { this.busy = false; this.notify.error(this.errMsg(e, 'Saving the customer references')); this.cdr.markForCheck(); },
         });
     }
 
@@ -1325,6 +1362,7 @@ export class QuotationsComponent implements OnInit, OnDestroy {
     blankQuote(): any {
         return {
             channelId: 1, customerName: '', customerEmail: '', customerCompany: '', customerPhone: '',
+            poNumber: '', customerVatNumber: '',
             notes: '', internalNotes: '', terms: '', vatRate: 20, pricesIncludeTax: false, discountType: 'none', discountValue: 0,
             validityDays: 30, currency: this.cfg?.currency || 'GBP',
             preparedByName: this.me?.name || '', preparedByEmail: this.me?.email || '',
@@ -1367,9 +1405,10 @@ export class QuotationsComponent implements OnInit, OnDestroy {
 
     edit(q: any) {
         this.editing = {
-            id: q.id, reference: q.reference, channelId: q.channelId,
+            id: q.id, reference: q.reference, channelId: q.channelId, customerId: q.customerId || null,
             customerName: q.customerName, customerEmail: q.customerEmail,
             customerCompany: q.customerCompany, customerPhone: q.customerPhone,
+            poNumber: q.poNumber || '', customerVatNumber: q.customerVatNumber || '',
             notes: q.notes || '', internalNotes: q.internalNotes || '', terms: q.terms || '',
             vatRate: Number(q.vatRate), pricesIncludeTax: !!q.pricesIncludeTax, discountType: q.discountType, discountValue: Number(q.discountValue),
             validityDays: Number(q.validityDays) || 30, currency: q.currency || 'GBP',

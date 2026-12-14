@@ -8,7 +8,8 @@ End-to-end quotation engine for [Vendure](https://www.vendure.io/):
   discounts, VAT, validity) or free-text lines — multi-channel, branded.
 - **Send** a branded email with a signed customer link.
 - **Track** viewed / accepted / declined — acceptance captures a typed-name
-  signature; every step lands in a per-quote audit trail.
+  signature and, optionally, the customer's purchase-order and VAT numbers;
+  every step lands in a per-quote audit trail.
 - **Chase** automatically: one reminder for unopened quotes and an
   expires-soon nudge, plus auto-expiry.
 - **Convert** accepted quotes to Vendure draft orders at the exact quoted
@@ -76,7 +77,9 @@ await fetch('https://shop.example.com/quotations/request', {
     email: 'jane@example.co.uk',
     company: 'Example Ltd',          // optional
     phone: '+44 20 7946 0000',       // optional
-    message: 'Renewing in November — PO required.',
+    poNumber: 'PO-4471',             // optional, the customer's purchase-order number
+    vatNumber: 'GB 123 4567 89',     // optional
+    message: 'Renewing in November.',
     source: 'basket',                // free text: basket, product:<slug>, calculator…
     lines: [                         // optional; catalogue lines are priced at list
       { productVariantId: 42, quantity: 25 },
@@ -133,6 +136,31 @@ headers: {
 The address the request was counted against is kept on the quote
 (`requestIp`) for the admin.
 
+## Customer PO and VAT numbers
+
+Every quote can carry the customer's purchase-order number and VAT number,
+both optional. Staff set them in the editor or, in any state (an accepted quote
+included), from the quote's detail panel; the customer can type them on the
+accept form of the quote page (an empty field keeps what the quote already has;
+a decline never changes them); a storefront request can send them as
+`poNumber` and `vatNumber`. They are shown on the quote page, its PDF and the
+customer e-mails, searched in the Quotes list (by PO number), added to the
+sales CSV, the webhook payload (`po_number`, `customer.vat_number`) and the
+EventBus quote, and are available to e-mail templates as `{{poNumber}}` and
+`{{vatNumber}}`.
+
+Input is cleaned on the way in: line breaks, control characters, tags and
+invisible characters are removed; PO numbers are capped at 64 characters and
+VAT numbers keep only letters, digits, spaces and hyphens (32 characters,
+upper case). Everything is HTML-escaped wherever it is shown. They are the
+customer's own references, so changing them does not invalidate an acceptance,
+an approval or a sent link, and nothing is e-mailed when staff change them.
+
+**On conversion** they go into the host's own fields when its Vendure config
+has them: an `Order` custom field `poNumber` (string) and an `Address` custom
+field `vat` (string) on the draft order's billing address. Either way the draft
+order gets a private note with both, and they stay on the quote.
+
 ## "My quotes" for signed-in customers
 
 ```ts
@@ -140,7 +168,7 @@ const res = await fetch('https://shop.example.com/quotations/my', {
   headers: { authorization: `Bearer ${shopToken}`, 'vendure-token': CHANNEL_TOKEN },
 });
 // → { items: [{ reference, status, statusLabel, date, validUntil, totalPence, currency,
-//              url, pdfUrl, payUrl, paid, canRespond }] }   (401 when not signed in)
+//              url, pdfUrl, payUrl, paid, canRespond, poNumber }] }   (401 when not signed in)
 ```
 
 Only quotes linked to the customer's account are listed (staff link them with

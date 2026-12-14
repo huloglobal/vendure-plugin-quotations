@@ -9,6 +9,7 @@ import { createTestEnvironment, registerInitializer, MysqlInitializer, testConfi
 import { initialData } from '../../../e2e-shared/initial-data';
 import { QuotationsPlugin } from '../src/plugin';
 import { QuotationService } from '../src/quotation.service';
+import { QuotationController } from '../src/quotation.controller';
 import { QuotationProService } from '../src/pro.service';
 import { QuotationPaymentService } from '../src/payment.service';
 import { QuotationEvent } from '../src/events';
@@ -75,6 +76,11 @@ run('@huloglobal/vendure-plugin-quotations (MariaDB)', () => {
             trustedClientIp: { secret: RELAY_SECRET },
         })],
         paymentOptions: { paymentMethodHandlers: [testPayHandler] },
+        // The host's own places for a customer's PO and VAT numbers (ELITE has both): conversion fills them.
+        customFields: {
+            Order: [{ name: 'poNumber', type: 'string', nullable: true }],
+            Address: [{ name: 'vat', type: 'string', nullable: true }],
+        },
     });
     const { server, adminClient, shopClient } = createTestEnvironment(config);
     const setPremium = (on: boolean) => { premiumSpy?.mockRestore(); premiumSpy = jest.spyOn(QuotationsPlugin, 'hasPremiumAccess').mockReturnValue(on); };
@@ -965,5 +971,172 @@ run('@huloglobal/vendure-plugin-quotations (MariaDB)', () => {
         expect((await postRequest({ name: 'W', email: 'wrong-secret@example.org', message: 'hi' }, relay('198.51.100.77', 'nope'))).status).toBe(200);
         const w = await svc().getQuote((await svc().listQuotes(null, { search: 'wrong-secret@example.org' })).items[0].id);
         expect(w.requestIp).toMatch(/^(127\.0\.0\.1|::1)$/);
+    });
+
+    // ── 0.12.0: the customer's PO and VAT numbers ─────────────────────
+    // These run last: give them the per-minute response budget and the hourly acknowledgement cap afresh.
+    const freshLimits = () => {
+        server.app.get(QuotationController).limiter.clear();
+        (svc() as any).ackHour = { hour: 0, n: 0 };
+        (svc() as any).requestHits.clear();
+    };
+    const orderNotes = async (orderId: number): Promise<Array<{ note: string; isPublic: boolean }>> => (await db().query(
+        "SELECT `data`, `isPublic` FROM history_entry WHERE `orderId` = ? AND `type` = 'ORDER_NOTE'", [orderId]))
+        .map((r: any) => ({ note: String((typeof r.data === 'string' ? JSON.parse(r.data) : r.data)?.note || ''), isPublic: !!Number(r.isPublic) }));
+
+    it('REFS: the accept form saves an optional PO and VAT number, cleaned, and shows them back', async () => {
+        freshLimits();
+        const q = await svc().createQuote(1, { customerName: 'Pat', customerEmail: 'pat@example.org', lines: [{ description: 'x', quantity: 1, unitPricePence: 1_000 }] } as any, 'e2e');
+        expect(q.poNumber ?? null).toBeNull();
+        expect(q.customerVatNumber ?? null).toBeNull();
+        expect((await svc().sendQuote(q.id, 'e2e')).ok).toBe(true);
+        const page = await (await fetch(`${BASE}/quotations/quote/${q.token}`)).text();
+        expect(page).toContain('Purchase order number (optional)');
+        expect(page).toContain('VAT number (optional)');
+        expect(page).not.toContain('Your PO number<strong>');
+        const ok = await postForm(q.token, { action: 'accept', name: 'Pat', v: versionOf(page), poNumber: '  PO <b>77</b>\r\n/2026 ', vatNumber: 'gb 123.456-78' });
+        expect(ok.html).toContain('your acceptance has been recorded');
+        const after = await svc().getQuote(q.id);
+        expect(after.status).toBe('accepted');
+        expect(after.poNumber).toBe('PO 77 /2026');
+        expect(after.customerVatNumber).toBe('GB 123456-78');
+        expect(after.events.find((e: any) => e.type === 'accepted').detail).toBe('Accepted by "Pat" (PO number PO 77 /2026; VAT number GB 123456-78)');
+        const shown = await (await fetch(`${BASE}/quotations/quote/${q.token}`)).text();
+        expect(shown).toContain('Your PO number<strong>PO 77 /2026</strong>');
+        expect(shown).toContain('VAT number<strong>GB 123456-78</strong>');
+    });
+
+    it('REFS: an empty field keeps what the quote has; a decline never changes them; tags never reach the page', async () => {
+        freshLimits();
+        const k = await svc().createQuote(1, {
+            customerName: 'Kim', customerEmail: 'kim@example.org', poNumber: 'PO-OLD', customerVatNumber: 'gb 1',
+            lines: [{ description: 'x', quantity: 1, unitPricePence: 1_000 }],
+        } as any, 'e2e');
+        expect(k.poNumber).toBe('PO-OLD');
+        expect(k.customerVatNumber).toBe('GB 1');
+        await svc().sendQuote(k.id, 'e2e');
+        const page = await (await fetch(`${BASE}/quotations/quote/${k.token}`)).text();
+        expect(page).toContain('name="poNumber" maxlength="64" autocomplete="off" value="PO-OLD"');
+        await postForm(k.token, { action: 'accept', name: 'Kim', v: versionOf(page), poNumber: '', vatNumber: '   ' });
+        const kept = await svc().getQuote(k.id);
+        expect(kept.status).toBe('accepted');
+        expect([kept.poNumber, kept.customerVatNumber]).toEqual(['PO-OLD', 'GB 1']);
+
+        const d = await svc().createQuote(1, { customerName: 'Dee', customerEmail: 'dee@example.org', poNumber: 'KEEP-1', lines: [{ description: 'x', quantity: 1, unitPricePence: 100 }] } as any, 'e2e');
+        await svc().sendQuote(d.id, 'e2e');
+        await postForm(d.token, { action: 'decline', poNumber: 'NEW', vatNumber: 'GB9' });
+        const declined = await svc().getQuote(d.id);
+        expect(declined.status).toBe('declined');
+        expect(declined.poNumber).toBe('KEEP-1');
+        expect(declined.customerVatNumber ?? null).toBeNull();
+
+        const x = await svc().createQuote(1, { customerName: 'X', customerEmail: 'x@example.org', lines: [{ description: 'x', quantity: 1, unitPricePence: 100 }] } as any, 'e2e');
+        await svc().sendQuote(x.id, 'e2e');
+        const xp = await (await fetch(`${BASE}/quotations/quote/${x.token}`)).text();
+        await postForm(x.token, { action: 'accept', name: 'X', v: versionOf(xp), poNumber: '"><script>alert(1)</script>', vatNumber: '"><svg onload=alert(1)>' });
+        const xq = await svc().getQuote(x.id);
+        expect(xq.poNumber).toBe('"alert(1)');
+        expect(xq.customerVatNumber ?? null).toBeNull(); // nothing left once the tag is gone
+        const html = await (await fetch(`${BASE}/quotations/quote/${x.token}`)).text();
+        expect(html).not.toContain('<script>alert(1)');
+        expect(html).toContain('Your PO number<strong>&quot;alert(1)</strong>');
+    });
+
+    it('REFS: a storefront request carries them (searchable by PO); the acknowledgement still relays nothing typed', async () => {
+        freshLimits();
+        const r = await postRequest({ name: 'Req', email: 'req-refs@example.org', message: 'hi', poNumber: ' PO-REQ-1 ', vatNumber: 'ie 1234567t' });
+        expect(r.status).toBe(200);
+        const found = (await svc().listQuotes(null, { search: 'PO-REQ-1' })).items;
+        expect(found).toHaveLength(1);
+        expect(found[0].poNumber).toBe('PO-REQ-1');
+        const q = await svc().getQuote(found[0].id);
+        expect(q.customerVatNumber).toBe('IE 1234567T');
+        for (let i = 0; i < 20 && !mails.some(m => m.to === 'req-refs@example.org'); i++) await sleep(50);
+        const ack = mails.find(m => m.to === 'req-refs@example.org');
+        expect(ack).toBeTruthy();
+        expect(ack.text).not.toContain('PO-REQ-1');
+        expect(ack.html).not.toContain('PO-REQ-1');
+        expect(ack.text).not.toContain('1234567T');
+    });
+
+    it('REFS: staff can set them in any state, through the admin endpoint; an update that leaves them out keeps them', async () => {
+        freshLimits();
+        const q = await draft({ poNumber: 'A-1' });
+        await svc().updateQuote(q.id, { customerName: 'Parity Buyer', customerEmail: 'parity@example.org', lines: [{ description: 'Service', quantity: 2, unitPricePence: 10_000 }] } as any, 'e2e');
+        expect((await svc().getQuote(q.id)).poNumber).toBe('A-1');
+        await svc().updateQuote(q.id, { customerName: 'Parity Buyer', customerEmail: 'parity@example.org', poNumber: '', lines: [{ description: 'Service', quantity: 2, unitPricePence: 10_000 }] } as any, 'e2e');
+        expect((await svc().getQuote(q.id)).poNumber ?? null).toBeNull();
+        // Accepted: the editor is closed, the references are not.
+        await svc().sendQuote(q.id, 'e2e');
+        const page = await (await fetch(`${BASE}/quotations/quote/${q.token}`)).text();
+        await postForm(q.token, { action: 'accept', name: 'Parity Buyer', v: versionOf(page) });
+        expect((await svc().getQuote(q.id)).status).toBe('accepted');
+        await sleep(300); // the acceptance's own notifications settle first
+        const sentBefore = mails.length;
+        const anon = await fetch(`${BASE}/quotations/quotes/${q.id}/references`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ poNumber: 'X' }) });
+        expect([401, 403]).toContain(anon.status);
+        const auth = await authHeaders();
+        const res = await fetch(`${BASE}/quotations/quotes/${q.id}/references`, {
+            method: 'POST', headers: { ...auth, 'content-type': 'application/json' }, body: JSON.stringify({ poNumber: '1562/2026', customerVatNumber: 'gb 482 9301 62' }),
+        });
+        expect(res.ok).toBe(true);
+        const body: any = await res.json();
+        expect([body.poNumber, body.customerVatNumber, body.status]).toEqual(['1562/2026', 'GB 482 9301 62', 'accepted']);
+        expect(body.events.find((e: any) => e.type === 'updated')).toMatchObject({ detail: 'Customer references: PO number 1562/2026; VAT number GB 482 9301 62' });
+        // Only the VAT number given: the PO number stays. Nothing is e-mailed.
+        const vatOnly = await svc().setReferences(q.id, { customerVatNumber: '' }, 'e2e');
+        expect([vatOnly.poNumber, vatOnly.customerVatNumber ?? null]).toEqual(['1562/2026', null]);
+        await sleep(200);
+        expect(mails.length).toBe(sentBefore);
+        // The sales CSV has both columns.
+        setPremium(true);
+        const csv = await pro().reportCsv(new Date(Date.now() - 86_400_000), new Date(Date.now() + 86_400_000));
+        expect(csv.split('\r\n')[0].endsWith(',PO number,VAT number')).toBe(true);
+        expect(csv).toContain(',1562/2026,');
+    });
+
+    it('REFS: conversion puts them in the host\'s own order fields when it has them, and always in a private order note', async () => {
+        freshLimits();
+        await catalogue();
+        const q = await acceptedQuote(1, 'USD');
+        await svc().setReferences(q.id, { poNumber: '1562/2026', customerVatNumber: 'GB 482 9301 62' }, 'e2e');
+        const ctx = await adminCtx();
+        const res = await svc().convertToDraftOrder(ctx, q.id, 'e2e');
+        expect(res).toMatchObject({ ok: true });
+        const order: any = await (svc() as any).orderService.findOne(ctx, res.orderId);
+        expect(order.customFields.poNumber).toBe('1562/2026');
+        expect(order.billingAddress.customFields.vat).toBe('GB 482 9301 62');
+        expect(order.totalWithTax).toBe(q.totalPence);
+        const notes = await orderNotes(Number(res.orderId));
+        expect(notes).toEqual([{
+            note: `From quotation ${q.reference}: customer PO number 1562/2026 (also in the order's PO number field); customer VAT number GB 482 9301 62 (also on the billing address).`,
+            isPublic: false,
+        }]);
+    });
+
+    it('REFS: without those host fields the numbers stay on the quote and go into the order note only', async () => {
+        freshLimits();
+        await catalogue();
+        const q = await acceptedQuote(1, 'USD');
+        await svc().setReferences(q.id, { poNumber: 'PO-NOTE-ONLY', customerVatNumber: 'DE 123' }, 'e2e');
+        const real = (svc() as any).configService;
+        (svc() as any).configService = { customFields: { Order: [], Address: [] } };
+        try {
+            const ctx = await adminCtx();
+            const res = await svc().convertToDraftOrder(ctx, q.id, 'e2e');
+            expect(res).toMatchObject({ ok: true });
+            const order: any = await (svc() as any).orderService.findOne(ctx, res.orderId);
+            expect(order.customFields.poNumber ?? null).toBeNull();
+            expect(order.billingAddress?.customFields?.vat ?? null).toBeNull();
+            expect((await orderNotes(Number(res.orderId))).map(n => n.note))
+                .toEqual([`From quotation ${q.reference}: customer PO number PO-NOTE-ONLY; customer VAT number DE 123.`]);
+            expect((await svc().getQuote(q.id)).poNumber).toBe('PO-NOTE-ONLY');
+        } finally {
+            (svc() as any).configService = real;
+        }
+        // A quote without references adds no note.
+        const plain = await acceptedQuote(1, 'USD');
+        const res2 = await svc().convertToDraftOrder(await adminCtx(), plain.id, 'e2e');
+        expect(await orderNotes(Number(res2.orderId))).toEqual([]);
     });
 });

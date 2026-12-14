@@ -5,6 +5,21 @@ documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) and this project
 adheres to [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.12.0] — 2026-12-14
+
+### Added
+- **Customer PO number and VAT number** on every quote, both optional. Staff set them in the editor or, in any state, from the quote's detail panel (`POST /quotations/quotes/:id/references`); the customer can enter them on the accept form ("Purchase order number (optional)", "VAT number (optional)", prefilled when set, saved with the acceptance; an empty field keeps the quote's value, a decline never changes them); storefront requests accept `poNumber` and `vatNumber`. They show on the quote page ("Your PO number", "VAT number"), the PDF, customer and staff e-mails, the Quotes list (PO, searchable), "My quotes" (PO), the sales CSV (two columns appended at the end), webhook payloads (`po_number`, `customer.vat_number`) and the EventBus quote, and as `{{poNumber}}` / `{{vatNumber}}` in e-mail templates.
+- Conversion carries them onto the draft order: the PO into the `Order` custom field `poNumber` and the VAT number onto the billing address's `vat` custom field, each only when the host's Vendure config defines that field (checked at runtime); a private order note records both either way.
+- New nullable columns `quotation.poNumber` (VARCHAR 64) and `quotation.customerVatNumber` (VARCHAR 32), added on start-up (MySQL, MariaDB and PostgreSQL; no migration to run).
+
+### Security
+- PO and VAT input is cleaned on the way in (line breaks, control and invisible characters and tags removed; length capped; VAT numbers keep letters, digits, spaces and hyphens only) and HTML-escaped wherever it is shown. They are not part of the acceptance fingerprint or the approval hash, and changing them never sends an e-mail.
+- Slack webhook text escapes `&`, `<` and `>`, so customer-typed text (a company name from a storefront request) cannot become a link or mention in the store's channel.
+
+### Fixed
+- Editing a quote no longer drops its link to the customer's account (the editor now keeps `customerId`), so an edited quote stays under the customer's "My quotes".
+- The PostgreSQL SQL corpus test knows the channel filter used by the customer search.
+
 ## [0.11.1] — 2026-12-10
 
 ### Security

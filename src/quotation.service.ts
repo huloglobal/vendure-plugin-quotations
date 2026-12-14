@@ -3,6 +3,7 @@
 import { Injectable, OnModuleInit } from '@nestjs/common';
 import {
     ChannelService,
+    ConfigService,
     Customer,
     CustomerService,
     EventBus,
@@ -32,6 +33,9 @@ import { customerQuoteMail, requestAckMail, staffMail, CustomerKind } from './em
 import { EmailField } from './email-layout';
 import { eventQuote, PUBLISHED_EVENT_TYPES, QuotationEvent, QuotationEventType } from './events';
 import { renderQuotePdf } from './pdf';
+import {
+    cleanPoNumber, cleanVatNumber, describeReferenceChange, orderReferenceFields, orNull, referenceRows, referencesNote,
+} from './references';
 import {
     DEFAULT_CONFIG,
     QuoteChannelConfig,
@@ -170,6 +174,7 @@ export class QuotationService implements OnModuleInit {
         private eventBus?: EventBus,
         private requestContextService?: RequestContextService,
         private customerService?: CustomerService,
+        private configService?: ConfigService,
     ) {}
 
     private get db() { return adapterFor(this.connection.rawConnection); }
@@ -314,6 +319,9 @@ export class QuotationService implements OnModuleInit {
         await this.db.query(`ALTER TABLE quotation ADD COLUMN IF NOT EXISTS requestIp VARCHAR(64) NOT NULL DEFAULT ''`);
         await this.db.query(`ALTER TABLE quotation_config ADD COLUMN IF NOT EXISTS payLinkOnAccept TINYINT NOT NULL DEFAULT 0`);
         await this.db.query(`ALTER TABLE quotation_config ADD COLUMN IF NOT EXISTS attachPdf TINYINT NOT NULL DEFAULT 0`);
+        // 0.12.0: the customer's own references, both optional (NULL = none): their purchase-order number and VAT number.
+        await this.db.query(`ALTER TABLE quotation ADD COLUMN IF NOT EXISTS poNumber VARCHAR(64) NULL`);
+        await this.db.query(`ALTER TABLE quotation ADD COLUMN IF NOT EXISTS customerVatNumber VARCHAR(32) NULL`);
         await this.db.query(`
             CREATE TABLE IF NOT EXISTS quotation_line (
                 id INT AUTO_INCREMENT PRIMARY KEY,
@@ -519,8 +527,8 @@ export class QuotationService implements OnModuleInit {
             `INSERT INTO quotation (channelId, reference, status, token, customerId, customerName, customerEmail,
                 customerCompany, customerPhone, notes, internalNotes, terms, vatRate, discountType, discountValue,
                 currency, validUntil, subTotalPence, discountPence, vatPence, totalPence, createdBy,
-                preparedByName, preparedByEmail, validityDays, pricesIncludeTax, createdAt, updatedAt)
-             VALUES (?, ?, 'draft', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, DATE_ADD(NOW(), INTERVAL ? DAY), ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(), NOW())`,
+                preparedByName, preparedByEmail, validityDays, pricesIncludeTax, poNumber, customerVatNumber, createdAt, updatedAt)
+             VALUES (?, ?, 'draft', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, DATE_ADD(NOW(), INTERVAL ? DAY), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(), NOW())`,
             [channelId, reference, token, input.customerId || null,
              String(input.customerName || '').slice(0, 190), String(input.customerEmail || '').toLowerCase().slice(0, 190),
              String(input.customerCompany || '').slice(0, 190), String(input.customerPhone || '').slice(0, 64),
@@ -529,7 +537,8 @@ export class QuotationService implements OnModuleInit {
              validityDays, totals.subTotalPence, totals.discountPence, totals.vatPence, totals.totalPence,
              actor.slice(0, 190),
              String((input as any).preparedByName || '').slice(0, 190), String((input as any).preparedByEmail || '').toLowerCase().slice(0, 190),
-             validityDays, pricesIncludeTax ? 1 : 0],
+             validityDays, pricesIncludeTax ? 1 : 0,
+             orNull(cleanPoNumber(input.poNumber)), orNull(cleanVatNumber(input.customerVatNumber))],
             { needInsertId: true },
         );
         const quoteId = Number(res.insertId);
@@ -566,13 +575,22 @@ export class QuotationService implements OnModuleInit {
         // Validity only moves when the editor actually sets it; a typo fix must not push expiry out.
         const newValidity = Number(input.validityDays);
         const touchValidity = Number.isFinite(newValidity) && newValidity > 0;
+        // The references change only when the caller sends them: an older admin page (or API client) that
+        // does not know the fields must not wipe a PO number recorded since.
+        const setPo = input.poNumber !== undefined;
+        const setVat = input.customerVatNumber !== undefined;
+        const refs = {
+            poNumber: setPo ? cleanPoNumber(input.poNumber) : String(existing.poNumber || ''),
+            customerVatNumber: setVat ? cleanVatNumber(input.customerVatNumber) : String(existing.customerVatNumber || ''),
+        };
         await this.db.query(
             `UPDATE quotation SET customerId=?, customerName=?, customerEmail=?, customerCompany=?, customerPhone=?,
                 notes=?, internalNotes=?, terms=?, vatRate=?, discountType=?, discountValue=?, currency=?,
                 validUntil=${touchValidity ? 'DATE_ADD(NOW(), INTERVAL ? DAY)' : 'validUntil'},
                 validityDays=${touchValidity ? '?' : 'validityDays'},
                 subTotalPence=?, discountPence=?, vatPence=?, totalPence=?, pricesIncludeTax=?,
-                preparedByName=?, preparedByEmail=?, updatedAt=NOW()
+                preparedByName=?, preparedByEmail=?,
+                poNumber=${setPo ? '?' : 'poNumber'}, customerVatNumber=${setVat ? '?' : 'customerVatNumber'}, updatedAt=NOW()
              WHERE id = ?`,
             [input.customerId || null, String(input.customerName || '').slice(0, 190),
              String(input.customerEmail || '').toLowerCase().slice(0, 190), String(input.customerCompany || '').slice(0, 190),
@@ -582,9 +600,33 @@ export class QuotationService implements OnModuleInit {
              ...(touchValidity ? [Math.min(365, Math.max(1, Math.floor(newValidity))), Math.min(365, Math.max(1, Math.floor(newValidity)))] : []),
              totals.subTotalPence, totals.discountPence, totals.vatPence, totals.totalPence, pricesIncludeTax ? 1 : 0,
              String((input as any).preparedByName || '').slice(0, 190), String((input as any).preparedByEmail || '').toLowerCase().slice(0, 190),
+             ...(setPo ? [orNull(refs.poNumber)] : []), ...(setVat ? [orNull(refs.customerVatNumber)] : []),
              quoteId]);
         await this.replaceLines(quoteId, lines);
-        await this.logEvent(quoteId, 'updated', 'Quote updated', actor);
+        const changed = describeReferenceChange(existing, refs);
+        await this.logEvent(quoteId, 'updated', changed ? `Quote updated (${changed})` : 'Quote updated', actor);
+        return this.getQuote(quoteId);
+    }
+
+    /**
+     * Record or change the customer's PO and VAT numbers, in any state: they
+     * are the customer's own references, not part of what they accept (an
+     * accepted quote often gets its PO afterwards). A field left out is kept;
+     * '' or null removes it. A converted quote's draft order keeps the copy it
+     * was given at conversion.
+     */
+    async setReferences(quoteId: number, input: { poNumber?: unknown; customerVatNumber?: unknown }, actor: string): Promise<any> {
+        const q = await this.getQuote(quoteId);
+        if (!q) throw new Error('Quote not found');
+        const next = {
+            poNumber: input.poNumber === undefined ? String(q.poNumber || '') : cleanPoNumber(input.poNumber),
+            customerVatNumber: input.customerVatNumber === undefined ? String(q.customerVatNumber || '') : cleanVatNumber(input.customerVatNumber),
+        };
+        const changed = describeReferenceChange(q, next);
+        if (!changed) return q;
+        await this.db.query(`UPDATE quotation SET poNumber = ?, customerVatNumber = ?, updatedAt = NOW() WHERE id = ?`,
+            [orNull(next.poNumber), orNull(next.customerVatNumber), quoteId]);
+        await this.logEvent(quoteId, 'updated', `Customer references: ${changed}`, actor);
         return this.getQuote(quoteId);
     }
 
@@ -616,6 +658,8 @@ export class QuotationService implements OnModuleInit {
         const created = await this.createQuote(q.channelId, {
             customerId: q.customerId, customerName: q.customerName, customerEmail: q.customerEmail,
             customerCompany: q.customerCompany, customerPhone: q.customerPhone,
+            // The VAT number belongs to the customer; a PO number to this deal, so only a revision keeps it.
+            customerVatNumber: q.customerVatNumber, poNumber: asRevision ? q.poNumber : null,
             notes: q.notes, internalNotes: q.internalNotes, terms: q.terms,
             vatRate: q.vatRate, pricesIncludeTax: isInclusive(q), discountType: q.discountType, discountValue: q.discountValue,
             currency: q.currency, validityDays: this.validityDaysOf(q),
@@ -662,16 +706,16 @@ export class QuotationService implements OnModuleInit {
         if (channelId) { where.push('channelId = ?'); params.push(channelId); }
         if (opts.status && opts.status !== 'all') { where.push('status = ?'); params.push(opts.status); }
         if (opts.search) {
-            where.push('(reference LIKE ? OR customerName LIKE ? OR customerEmail LIKE ? OR customerCompany LIKE ?)');
+            where.push('(reference LIKE ? OR customerName LIKE ? OR customerEmail LIKE ? OR customerCompany LIKE ? OR poNumber LIKE ?)');
             const like = `%${opts.search.slice(0, 100)}%`;
-            params.push(like, like, like, like);
+            params.push(like, like, like, like, like);
         }
         const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
         const perPage = Math.min(100, Math.max(5, Number(opts.perPage) || 25));
         const page = Math.max(1, Number(opts.page) || 1);
         const [count] = await this.db.query(`SELECT COUNT(*) AS n FROM quotation ${whereSql}`, params);
         const items = await this.db.query(
-            `SELECT id, channelId, reference, status, customerName, customerEmail, customerCompany, totalPence, currency,
+            `SELECT id, channelId, reference, status, customerName, customerEmail, customerCompany, poNumber, totalPence, currency,
                     validUntil, sentAt, viewedAt, respondedAt, convertedOrderId, createdAt, updatedAt
              FROM quotation ${whereSql} ORDER BY id DESC LIMIT ${perPage} OFFSET ${(page - 1) * perPage}`, params);
         return { items, totalItems: Number(count?.n || 0), page, perPage };
@@ -838,6 +882,8 @@ export class QuotationService implements OnModuleInit {
             total: formatMoney(q.totalPence, q.currency),
             validUntil: q.validUntil ? new Date(q.validUntil).toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric' }) : '',
             quoteUrl: this.quoteUrl(q.token),
+            poNumber: String(q.poNumber || ''),
+            vatNumber: String(q.customerVatNumber || ''),
             ...extra,
         };
     }
@@ -937,6 +983,7 @@ export class QuotationService implements OnModuleInit {
             { label: 'Quotation', value: String(q.reference || ''), mono: true },
             { label: 'Customer', value: [q.customerName, q.customerEmail ? `<${q.customerEmail}>` : ''].filter(Boolean).join(' ') },
             { label: 'Company', value: String(q.customerCompany || '') },
+            ...referenceRows(q, 'store'),
             { label: 'Total', value: formatMoney(q.totalPence, q.currency) },
             ...extra,
         ];
@@ -973,8 +1020,14 @@ export class QuotationService implements OnModuleInit {
         return q;
     }
 
-    /** `version` is the fingerprint the quote page embedded (see quote-version.ts); an acceptance must carry the current one. */
-    async respond(token: string, action: 'accept' | 'decline', name: string, comment: string, version = ''): Promise<{ ok: boolean; reason?: string; quote?: any }> {
+    /**
+     * `version` is the fingerprint the quote page embedded (see quote-version.ts); an acceptance must carry the current one.
+     * `refs` are the optional PO and VAT numbers from the accept form: saved with an acceptance (an empty
+     * field keeps what the quote already has), ignored on a decline. They are the customer's own references,
+     * so they are not part of the fingerprint.
+     */
+    async respond(token: string, action: 'accept' | 'decline', name: string, comment: string, version = '',
+        refs: { poNumber?: unknown; vatNumber?: unknown } = {}): Promise<{ ok: boolean; reason?: string; quote?: any }> {
         const q = await this.getQuoteByToken(token);
         if (!q) return { ok: false, reason: 'Quote not found' };
         if (!OPEN_STATUSES.includes(q.status)) return { ok: false, reason: `This quote is ${q.status} and can no longer be responded to` };
@@ -993,22 +1046,28 @@ export class QuotationService implements OnModuleInit {
             return { ok: false, reason: 'This quotation has changed since you opened it — please review the current version below and accept again.' };
         }
         const status = action === 'accept' ? 'accepted' : 'declined';
+        const po = action === 'accept' ? cleanPoNumber(refs.poNumber) : '';
+        const vat = action === 'accept' ? cleanVatNumber(refs.vatNumber) : '';
         // The total is re-checked in the same statement so an edit landing between the read and this write cannot be accepted unseen.
         const done = await this.db.query(
-            `UPDATE quotation SET status=?, respondedAt=NOW(), acceptedBy=?, responseComment=?, updatedAt=NOW() WHERE id = ? AND status IN ('sent','viewed') AND totalPence = ?`,
-            [status, action === 'accept' ? cleanName : '', cleanComment, q.id, Number(q.totalPence)], { needAffected: true });
+            `UPDATE quotation SET status=?, respondedAt=NOW(), acceptedBy=?, responseComment=?,
+                poNumber=COALESCE(?, poNumber), customerVatNumber=COALESCE(?, customerVatNumber), updatedAt=NOW()
+             WHERE id = ? AND status IN ('sent','viewed') AND totalPence = ?`,
+            [status, action === 'accept' ? cleanName : '', cleanComment, orNull(po), orNull(vat), q.id, Number(q.totalPence)], { needAffected: true });
         if (Number(done?.affectedRows || 0) !== 1) {
             const now = await this.getQuote(q.id);
             return { ok: false, reason: `This quote is ${now?.status || 'no longer open'} and can no longer be responded to` };
         }
+        const answered = { ...q, poNumber: po || q.poNumber || '', customerVatNumber: vat || q.customerVatNumber || '' };
+        const given = describeReferenceChange(q, answered);
         await this.logEvent(q.id, status, action === 'accept'
-            ? `Accepted by "${cleanName}"${cleanComment ? ` — ${cleanComment}` : ''}`
+            ? `Accepted by "${cleanName}"${cleanComment ? ` — ${cleanComment}` : ''}${given ? ` (${given})` : ''}`
             : `Declined${cleanComment ? ` — ${cleanComment}` : ''}`, q.customerEmail);
         const cfg = await this.getConfig(q.channelId);
         void this.notifyMerchant(q, cfg, `Quote ${q.reference} ${status} — ${formatMoney(q.totalPence, q.currency)}`, staffMail(cfg, {
             heading: `Quote ${q.reference} ${status}`,
             intro: `${q.customerName || q.customerEmail} ${status} quote ${q.reference}.`,
-            rows: this.quoteRows(q, action === 'accept' ? [{ label: 'Signed by', value: cleanName }] : []),
+            rows: this.quoteRows(answered, action === 'accept' ? [{ label: 'Signed by', value: cleanName }] : []),
             note: cleanComment ? { title: 'Their comment', text: cleanComment } : undefined,
             outro: action === 'accept' ? 'Open the quote in Admin → Quotations to convert it to an order.' : 'Open the quote in Admin → Quotations to follow up.',
             button: this.adminButton(q),
@@ -1070,6 +1129,7 @@ export class QuotationService implements OnModuleInit {
                 } as any);
             }
             await this.attachCustomer(octx, Number(draft.id), q);
+            await this.carryReferences(octx, Number(draft.id), q);
             await this.db.query(`UPDATE quotation SET convertedOrderId=?, updatedAt=NOW() WHERE id = ?`, [draft.id, quoteId]);
             await this.logEvent(quoteId, 'converted', `Draft order ${fresh?.code || draft.id} created`, actor);
             return { ok: true, orderId: Number(draft.id), orderCode: fresh?.code };
@@ -1104,6 +1164,39 @@ export class QuotationService implements OnModuleInit {
             if (customer?.id && !customer.deletedAt) await this.orderService.addCustomerToOrder(ctx, orderId, customer);
         } catch (e: any) {
             Logger.warn(`could not put the customer of quote ${q.reference} on its draft order: ${e?.message}`, loggerCtx);
+        }
+    }
+
+    /**
+     * Carry the customer's PO and VAT numbers onto the draft order, where the
+     * host has a place for them: the Order custom field `poNumber` and the
+     * billing address's `vat` (an Address custom field), each only when the
+     * host's Vendure config defines it (checked at runtime, never assumed). A
+     * private order note records both either way. Best effort: a failure
+     * leaves them on the quote and never fails the conversion.
+     */
+    private async carryReferences(ctx: RequestContext, orderId: number, q: any): Promise<void> {
+        const po = cleanPoNumber(q.poNumber);
+        const vat = cleanVatNumber(q.customerVatNumber);
+        if (!po && !vat) return;
+        const fields = orderReferenceFields(this.configService?.customFields);
+        try {
+            if (po && fields.poNumber) await this.orderService.updateCustomFields(ctx, orderId, { poNumber: po });
+            if (vat && fields.vat) {
+                // Vendure's setBillingAddress needs a whole address (country included); a draft has none yet,
+                // so the VAT number goes onto the stored billing address as it is, keeping anything already there.
+                const repo = this.connection.getRepository(ctx, Order);
+                const order: any = await repo.findOne({ where: { id: orderId } as any });
+                const billing: any = order?.billingAddress && typeof order.billingAddress === 'object' ? order.billingAddress : {};
+                await repo.update(orderId as any, { billingAddress: { ...billing, customFields: { ...(billing.customFields || {}), vat } } } as any);
+            }
+        } catch (e: any) {
+            Logger.warn(`could not put the PO / VAT number of quote ${q.reference} on its draft order: ${e?.message}`, loggerCtx);
+        }
+        try {
+            await this.orderService.addNoteToOrder(ctx, { id: orderId, note: referencesNote({ ...q, poNumber: po, customerVatNumber: vat }, fields), isPublic: false });
+        } catch (e: any) {
+            Logger.warn(`could not note the PO / VAT number of quote ${q.reference} on its draft order: ${e?.message}`, loggerCtx);
         }
     }
 
@@ -1280,6 +1373,8 @@ export class QuotationService implements OnModuleInit {
             customerEmail: email,
             customerCompany: String(input.company || '').trim().slice(0, 190),
             customerPhone: String(input.phone || '').trim().slice(0, 64),
+            poNumber: cleanPoNumber(input.poNumber),
+            customerVatNumber: cleanVatNumber(input.vatNumber),
             lines,
         }, `customer:${email}`);
         await this.db.query(
@@ -1300,6 +1395,7 @@ export class QuotationService implements OnModuleInit {
                 { label: 'E-mail', value: email },
                 { label: 'Company', value: String(q.customerCompany || '') },
                 { label: 'Phone', value: String(q.customerPhone || '') },
+                ...referenceRows(q, 'store'),
             ],
             list: { title: 'Requested', items: summary ? summary.split('\n') : [] },
             note: message ? { title: 'Message', text: message } : undefined,
@@ -1518,7 +1614,7 @@ export class QuotationService implements OnModuleInit {
         let chan = '';
         if (channelId) { chan = ' AND channelId = ?'; params.push(channelId); }
         const rows = await this.db.query(
-            `SELECT id, channelId, reference, status, token, currency, totalPence, validUntil, sentAt, createdAt, respondedAt, paidAt, payUrl, convertedOrderId
+            `SELECT id, channelId, reference, status, token, currency, totalPence, validUntil, sentAt, createdAt, respondedAt, paidAt, payUrl, convertedOrderId, poNumber
              FROM quotation WHERE customerId = ?${chan} AND status <> 'draft' ORDER BY id DESC LIMIT 100`, params);
         const out: any[] = [];
         for (const r of rows) {
@@ -1535,6 +1631,8 @@ export class QuotationService implements OnModuleInit {
                 payUrl: !r.paidAt && extras?.payUrl ? extras.payUrl : null,
                 paid: !!(r.paidAt || extras?.paid),
                 canRespond: OPEN_STATUSES.includes(r.status),
+                /** the customer's own PO number ('' when none) */
+                poNumber: String(r.poNumber || ''),
             });
         }
         return out;
@@ -1553,6 +1651,8 @@ export class QuotationService implements OnModuleInit {
             total: formatMoney(q.totalPence, q.currency),
             validUntil: q.validUntil ? new Date(q.validUntil).toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric' }) : '',
             quoteUrl: url,
+            poNumber: String(q.poNumber || ''),
+            vatNumber: String(q.customerVatNumber || ''),
         };
         const render = (t: string) => t.replace(/\{\{(\w+)\}\}/g, (_m, k) => vars[k] ?? '');
         return { ok: true, html: customerQuoteMail({ q, cfg, kind: 'quote', body: render(cfg.emailBody || DEFAULT_CONFIG.emailBody), quoteUrl: url }).html };

@@ -101,6 +101,8 @@ export declare class QuotationController {
     /** Rendered customer email for the preview pane. */
     preview(ctx: RequestContext, res: Response, id: string): Promise<Response<any, Record<string, any>> | undefined>;
     extend(ctx: RequestContext, res: Response, id: string, body: any): Promise<Response<any, Record<string, any>> | undefined>;
+    /** The customer's PO and VAT numbers, in any state (they are not part of what the customer accepts). Free. */
+    references(ctx: RequestContext, res: Response, id: string, body: any): Promise<Response<any, Record<string, any>> | undefined>;
     comment(ctx: RequestContext, res: Response, id: string, body: any): Promise<Response<any, Record<string, any>> | undefined>;
     variants(ctx: RequestContext, res: Response, channelId?: string, q?: string): Promise<Response<any, Record<string, any>> | undefined>;
     /** The customer page as the customer sees it; not an opening, the accept form switched off. */
