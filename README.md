@@ -28,7 +28,7 @@ End-to-end quotation engine for [Vendure](https://www.vendure.io/):
   (JSON, Slack, Teams), sales reports with CSV, deposits, the weekly report
   and the set-up checklist.
 
-Works on MySQL, MariaDB and PostgreSQL. Admin UI included (Quotes,
+Works on MySQL 8, MariaDB and PostgreSQL. Admin UI included (Quotes,
 editor with catalogue search, Settings, a Help drawer and a set-up
 checklist), a dashboard widget, and a weekly report by email. Licence
 activation in the admin, one-click in-app updates.

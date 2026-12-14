@@ -6,8 +6,10 @@ import {
     EventBus, LanguageCode, Logger, mergeConfig, OrderService, PaymentMethodHandler, PaymentService, RequestContextService, TransactionalConnection, User,
 } from '@vendure/core';
 import gql from 'graphql-tag';
-import { createTestEnvironment, registerInitializer, MysqlInitializer, testConfig } from '@vendure/testing';
+import { createTestEnvironment, testConfig } from '@vendure/testing';
 import { initialData } from '../../../e2e-shared/initial-data';
+import { e2eDatabase, infoSchemaScope } from '../../../e2e-shared/db';
+import { adapterFor } from '@huloglobal/vendure-licence-sdk';
 import { QuotationsPlugin } from '../src/plugin';
 import { QuotationService } from '../src/quotation.service';
 import { QuotationController } from '../src/quotation.controller';
@@ -39,15 +41,12 @@ const fakePayLinks = {
  * credentials are provided via env:
  *   QT_E2E_DB_HOST QT_E2E_DB_PORT QT_E2E_DB_USER QT_E2E_DB_PASS
  */
-const DB = process.env.QT_E2E_DB_HOST
-    ? { host: process.env.QT_E2E_DB_HOST, port: Number(process.env.QT_E2E_DB_PORT || 3306),
-        username: process.env.QT_E2E_DB_USER || 'root', password: process.env.QT_E2E_DB_PASS || '' }
-    : null;
+const DB = e2eDatabase({ legacyPrefix: 'QT' });
 
 const PORT = 3067;
 const RELAY_SECRET = 'e2e-relay-secret';
 const BASE = `http://localhost:${PORT}`;
-const run = DB ? describe : describe.skip;
+const run = DB.describe;
 const PART_OPTIONS = { customField: 'mpn', pattern: '^[A-Z0-9]{2,4}-\\d{5}$', label: 'Part no.', hideSku: true };
 
 async function postRequest(body: Record<string, unknown>, headers: Record<string, string> = {}) {
@@ -59,14 +58,10 @@ async function postRequest(body: Record<string, unknown>, headers: Record<string
     return { status: res.status, json: (await res.json().catch(() => ({}))) as any };
 }
 
-run('@huloglobal/vendure-plugin-quotations (MariaDB)', () => {
-    registerInitializer('mysql', new MysqlInitializer());
+run(`@huloglobal/vendure-plugin-quotations (${DB.label})`, () => {
     const config = mergeConfig(testConfig, {
         apiOptions: { port: PORT },
-        dbConnectionOptions: {
-            type: 'mysql' as const, host: DB!.host, port: DB!.port,
-            username: DB!.username, password: DB!.password, database: 'hulo_qt_e2e', synchronize: true,
-        },
+        dbConnectionOptions: DB.dbConnectionOptions,
         plugins: [QuotationsPlugin.init({
             publicBaseUrl: BASE, disableCron: true,
             // Never reaches a server: the transport is replaced by a recorder below.
@@ -330,7 +325,7 @@ run('@huloglobal/vendure-plugin-quotations (MariaDB)', () => {
         return accepted;
     }
     async function orderRow(id: number) {
-        const db = server.app.get(TransactionalConnection).rawConnection;
+        const db = adapterFor(server.app.get(TransactionalConnection).rawConnection);
         const [o] = await db.query('SELECT `subTotal`, `subTotalWithTax`, `currencyCode` FROM `order` WHERE id = ?', [id]);
         const surcharges = await db.query('SELECT `listPrice`, `listPriceIncludesTax`, `taxLines` FROM surcharge WHERE `orderId` = ?', [id]);
         const channels = (await db.query('SELECT `channelId` FROM order_channels_channel WHERE `orderId` = ?', [id])).map((r: any) => Number(r.channelId));
@@ -451,7 +446,7 @@ run('@huloglobal/vendure-plugin-quotations (MariaDB)', () => {
     });
 
     // ── 0.9.0 parity wave ──────────────────────────────────────────────
-    const db = () => server.app.get(TransactionalConnection).rawConnection;
+    const db = () => adapterFor(server.app.get(TransactionalConnection).rawConnection);
     const pro = () => server.app.get(QuotationProService);
     const pay = () => server.app.get(QuotationPaymentService);
     const authHeaders = async () => { await adminClient.asSuperAdmin(); return { authorization: `Bearer ${adminClient.getAuthToken()}` }; };
@@ -842,7 +837,7 @@ run('@huloglobal/vendure-plugin-quotations (MariaDB)', () => {
         // 10000 ex-VAT on the default channel; this channel lists it at 12000 including 20% VAT.
         await adminClient.query(gql`mutation ($p: ID!, $ch: ID!) { assignProductsToChannel(input: { productIds: [$p], channelId: $ch, priceFactor: 1.2 }) { id } }`,
             { p: productVariants.items[0].product.id, ch: createChannel.id });
-        const db = server.app.get(TransactionalConnection).rawConnection;
+        const db = adapterFor(server.app.get(TransactionalConnection).rawConnection);
         // priceFactor scales the price with tax, so set the list price outright.
         await db.query('UPDATE product_variant_price SET price = 12000 WHERE `channelId` = ?', [dbId(createChannel.id)]);
         return incChannel!;
@@ -933,7 +928,7 @@ run('@huloglobal/vendure-plugin-quotations (MariaDB)', () => {
         const mk = async (email: string) => {
             const q = await svc().createQuote(dbId(ch.id), { customerName: 'Old', customerEmail: email, vatRate: 20, pricesIncludeTax: false,
                 lines: [{ productVariantId: dbId(variantId), description: 'Office licence', quantity: 3, unitPricePence: 12_000 }] } as any, `customer:${email}`);
-            const db = server.app.get(TransactionalConnection).rawConnection;
+            const db = adapterFor(server.app.get(TransactionalConnection).rawConnection);
             await db.query(`UPDATE quotation SET status='requested', requestedAt=NOW() WHERE id = ?`, [q.id]);
             return q;
         };
@@ -1161,8 +1156,9 @@ run('@huloglobal/vendure-plugin-quotations (MariaDB)', () => {
     }
 
     it('PARTS: the column exists and the option is checked against the host config', async () => {
-        const cols = await db().query("SELECT COLUMN_NAME AS c, CHARACTER_MAXIMUM_LENGTH AS n, IS_NULLABLE AS nul FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'quotation_line' AND COLUMN_NAME = 'partNumber'");
-        expect(cols.map((r: any) => ({ ...r, n: Number(r.n) }))).toEqual([{ c: 'partNumber', n: 64, nul: 'YES' }]);
+        // Postgres folds the unquoted DDL name to lower case.
+        const cols = await db().query(`SELECT COLUMN_NAME AS c, CHARACTER_MAXIMUM_LENGTH AS n, IS_NULLABLE AS nul FROM information_schema.COLUMNS WHERE ${infoSchemaScope(DB)} AND TABLE_NAME = 'quotation_line' AND LOWER(COLUMN_NAME) = 'partnumber'`);
+        expect(cols.map((r: any) => ({ c: String(r.c).toLowerCase(), n: Number(r.n), nul: r.nul }))).toEqual([{ c: 'partnumber', n: 64, nul: 'YES' }]);
         await (svc() as any).ensureSchema(); // idempotent
         expect(svc().partNumberSettings()).toEqual({ configured: true, fromCatalogue: true, customField: 'mpn', label: 'Part no.', hideSku: true, problem: null });
         const meta = await (await fetch(`${BASE}/quotations/meta`, { headers: await authHeaders() })).json();
