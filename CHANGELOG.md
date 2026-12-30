@@ -5,6 +5,27 @@ documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) and this project
 adheres to [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.14.0] — 2026-12-30
+
+### Added
+- **Last-chance price before expiry (premium).** Per channel, off by default: **Settings → Follow-ups → Last-chance price** takes a percentage (0.5–50%, default 5%) off a sent quote's price a number of days (1–30, default 3) before its validity ends, and e-mails the customer once. Accepting converts at the reduced price: the draft order's total is exactly the stored, reduced quote total.
+- The hourly job runs after auto-expiry and before the chaser and expiry reminders. It considers open quotes (sent or viewed) that are not converted, cost more than nothing, were never considered for an offer, are valid for longer than the window (so a short quote is never discounted the moment it arrives) and now expire within it; at most 25 a channel an hour. Each quote is claimed with a conditional update, so two workers never both make an offer.
+- The percentage comes off what the customer would pay, in the quote's own price basis (ex-VAT, or VAT-inclusive): no discount becomes a percentage discount; a percentage d becomes 100 − (100 − d)(100 − p)/100, rounded to two decimals; a fixed discount grows by p% of what is left after it, in minor units. The totals are worked out as for any quote (VAT added on top, or split out of the gross). Lines, status and validity never change, and the price never drops to nothing.
+- The e-mail ("Your quotation Q-…: 5% off if you accept by 3 January 2027") uses the shared design: the quote expires on that date, and accepting by then makes the price £Y instead of £X, with a "Was" row in the summary box and the **Review and accept your quotation** button; the PDF is attached when the channel attaches it. It counts as the expiry reminder, so the customer gets one e-mail about the date.
+- The customer page and the PDF say "Last-chance price: £Y (was £X) if you accept by <date>" while the offer stands (the quote open and in date). The admin detail panel shows when it was applied, the percentage and the earlier total, or that it was not offered; the editor says the discount includes it.
+- Trail entries `expiry_offer` ("Last-chance price: 5% off, £120.00 → £114.00, e-mailed to …"), `expiry_offer_skip` (not offered, and why) and `expiry_offer_fail`; webhook event `quote_expiry_offer` ("Last-chance price offered") for offers that went out.
+- New columns, added on start-up (MySQL, MariaDB and PostgreSQL; no migration to run): `quotation_config.expiryOfferEnabled`, `expiryOfferPercent`, `expiryOfferDays`, and on `quotation` `expiryOfferAt`, `expiryOfferPercent`, `preOfferTotalPence`, `preOfferDiscountType`, `preOfferDiscountValue`.
+
+### Changed
+- A customer who opened the quote page before the offer and accepts afterwards is not recorded as accepting the earlier price: the acceptance is refused as for any changed quote, and the page shows the current version with "The price of this quotation has come down since you opened it: it is now £Y instead of £X if you accept by <date>. Please check it below and accept again."
+- An acceptance or decline that lands while the quote's price is changing is told the quote changed and shown the current version, instead of "This quote is viewed and can no longer be responded to".
+- Follow-up steps are not sent within a day of a last-chance price e-mail (as for the chaser and the expiry reminder).
+
+### Notes
+- Discount approval: when an approval limit is set and the reduced price would be over it, the offer is not made; the quote keeps its price and its activity says why. It is not tried again for that quote.
+- If the e-mail cannot be sent, the earlier price goes back and the next hour tries again (one trail entry for a run of failures). Without SMTP no offers are made (logged once).
+- Once per quote: a staff edit keeps the price as staff set it and removes the "was" price from the customer's page; a revision or copy keeps the reduced price and never gets a second offer; extending the validity keeps the reduced price (the notice shows the new date).
+
 ## [0.13.1] — 2026-12-14
 
 ### Fixed

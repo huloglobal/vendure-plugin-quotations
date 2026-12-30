@@ -24,9 +24,9 @@ End-to-end quotation engine for [Vendure](https://www.vendure.io/):
   then the balance); the quote is marked paid when the order is.
 - **PDF** of every quote, a staff preview of the customer page, "My quotes"
   for signed-in customers, a 12-month report and EventBus events.
-- **Premium:** templates, follow-up sequences, discount approval, webhooks
-  (JSON, Slack, Teams), sales reports with CSV, deposits, the weekly report
-  and the set-up checklist.
+- **Premium:** templates, follow-up sequences, discount approval, a
+  last-chance price before expiry, webhooks (JSON, Slack, Teams), sales
+  reports with CSV, deposits, the weekly report and the set-up checklist.
 
 Works on MySQL 8, MariaDB and PostgreSQL. Admin UI included (Quotes,
 editor with catalogue search, Settings, a Help drawer and a set-up
@@ -233,10 +233,11 @@ plain-text part. It is set from **Settings** (business name, logo URL, accent
 colour, reply-to, address, phone, website, footer note); nothing extra.
 
 - **To customers:** the quote, test sends (marked "Test send"), the chaser,
-  the expiry reminder, follow-up steps, pay-link e-mails (whole amount,
-  deposit or balance) and the request acknowledgement. Your subject and body
-  templates are used as written; the summary box and button go where the
-  body has `{{quoteUrl}}` on a line of its own, else before your sign-off.
+  the expiry reminder, the last-chance price (premium), follow-up steps,
+  pay-link e-mails (whole amount, deposit or balance) and the request
+  acknowledgement. Your subject and body templates are used as written; the
+  summary box and button go where the body has `{{quoteUrl}}` on a line of
+  its own, else before your sign-off.
 - **To your team (compact):** new request, first view, accepted, declined,
   approval requested, approved or not.
 - **Weekly report:** the licence SDK's report layout with your logo and
@@ -273,6 +274,59 @@ threshold, e.g. `GBP 1000, EUR 1200`) or a per-quote override. The customer
 pays the deposit link first, then the balance link, both on the same order;
 deposit + balance equal the quoted total exactly.
 
+## Last-chance price before expiry (premium)
+
+Turn on **Settings → Follow-ups → Last-chance price** to take a percentage
+off a sent quote's price some days before it expires and e-mail the customer
+once. Accepting converts at the reduced price. Off by default, set per
+channel.
+
+- **Settings:** the percentage (0.5–50%, default 5%) and how many days
+  before the quote's valid-until date (1–30, default 3). They are the
+  channel settings `expiryOfferEnabled`, `expiryOfferPercent` and
+  `expiryOfferDays` (`GET` / `POST /quotations/config`); values outside the
+  bounds are brought inside them.
+- **Which quotes:** the hourly job (after auto-expiry, before the chaser and
+  expiry reminders) takes open quotes (sent or viewed) that are not
+  converted, cost more than nothing, have never been considered for an
+  offer, are valid for longer than the window (a quote valid for 3 days is
+  not discounted the moment it arrives) and now expire within it. At most 25
+  a channel an hour.
+- **The price:** the percentage comes off what the customer would pay, in
+  the quote's own price basis (ex-VAT, or VAT-inclusive). A quote without a
+  discount gets a percentage discount; a percentage discount d becomes
+  100 − (100 − d)(100 − p)/100 (two decimals, so 10% then 5% is 14.5%); a
+  fixed discount grows by p% of what is left after it. VAT is worked out as
+  for any quote. Lines, status and validity never change.
+- **The e-mail:** "Your quotation Q-2026-0123: 5% off if you accept by
+  3 January 2027": the quote expires on that date and, accepted by then,
+  costs £114.00 instead of £120.00. The shared design with a "Was" row and
+  the **Review and accept your quotation** button, and the PDF when the
+  channel attaches it. It counts as the expiry reminder, so the customer gets
+  one e-mail about the date. If it cannot be sent, the price goes back and
+  the next hour tries again. Without SMTP no offers are made.
+- **The customer page and PDF** say "Last-chance price: £114.00 (was
+  £120.00) if you accept by 3 January 2027" while the offer stands.
+- **Accepting:** the customer accepts the stored, reduced total and the
+  draft order comes to exactly that total. Someone who opened the page before
+  the offer and accepts afterwards is not recorded as accepting the earlier
+  price: the page shows the new one ("The price of this quotation has come
+  down since you opened it…") and they accept again.
+- **Discount approval:** when an approval limit is set and the reduced price
+  would be over it, no offer is made; the quote keeps its price and its
+  activity says why.
+- **Once per quote:** an edit keeps the price as staff set it (the "was"
+  price is no longer shown) and never brings a second offer; a revision or
+  copy carries the reduced price and the offer, so offers never stack.
+  Extending the validity keeps the reduced price, and the notice shows the
+  new date.
+- **Activity and webhooks:** `expiry_offer` ("Last-chance price: 5% off,
+  £120.00 → £114.00, e-mailed to …"), `expiry_offer_skip` (with why) and
+  `expiry_offer_fail` in the quote's activity; the webhook event
+  `quote_expiry_offer` ("Last-chance price offered") for each offer that
+  went out. The detail panel shows when it was applied, the percentage and
+  the earlier total.
+
 ## EventBus events
 
 ```ts
@@ -293,10 +347,14 @@ Types: `created`, `requested`, `updated`, `sent`, `viewed`, `accepted`,
 - **Discount approval** (Settings): a quote whose discount off list (percent
   or amount) or total is over a limit cannot be sent or marked as sent until
   an approver approves that exact version; any edit needs a new approval.
+- **Last-chance price** (Settings → Follow-ups): a percentage off a sent
+  quote some days before it expires, e-mailed once; see
+  [Last-chance price before expiry](#last-chance-price-before-expiry-premium).
 - **Webhooks** (Settings, up to five): JSON (signed
   `X-Hulo-Signature: sha256=HMAC-SHA256(secret, "<X-Hulo-Timestamp>.<body>")`),
   Slack or Microsoft Teams. Events: request created, quote sent, opened,
-  accepted, declined, paid, expired, converted, approval requested. Public
+  accepted, declined, paid, expired, converted, approval requested,
+  last-chance price offered. Public
   addresses only, retries with back-off, a 30-day delivery log.
 - **Sales reports** (Reports tab) by member of staff and by source, per
   currency, with a CSV export.
@@ -363,8 +421,8 @@ the chaser and expiry reminder, auto-expiry, pay links on acceptance, KPIs,
 the 12-month report and EventBus events. **Premium** (licence from
 https://huloglobal.com/vendure-plugins/quotations/): converting to a draft
 order from the admin, templates, follow-up sequences, discount approval,
-webhooks, sales reports with CSV, deposits, the weekly report and the set-up
-checklist.
+the last-chance price before expiry, webhooks, sales reports with CSV,
+deposits, the weekly report and the set-up checklist.
 
 ## Buying a licence
 

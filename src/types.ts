@@ -93,6 +93,16 @@ export interface QuoteChannelConfig {
     chaserAfterDays: number;
     /** days before expiry to send the expiry reminder */
     expiryReminderDays: number;
+    /**
+     * Last-chance price (premium, off by default): `expiryOfferDays` before a
+     * sent quote's validUntil, `expiryOfferPercent` comes off what the customer
+     * pays and they are e-mailed once. Accepting converts at the reduced price.
+     */
+    expiryOfferEnabled: boolean;
+    /** percentage taken off the price the customer would pay (0.5–50, two decimals; default 5) */
+    expiryOfferPercent: number;
+    /** how many days before validUntil the offer is made (1–30; default 3) */
+    expiryOfferDays: number;
     emailSubject: string;
     emailBody: string;
     /** email the staff/notify address when the customer first opens the quote */
@@ -154,6 +164,9 @@ export const DEFAULT_CONFIG: Omit<QuoteChannelConfig, 'channelId' | 'channelCode
     chaserEnabled: true,
     chaserAfterDays: 3,
     expiryReminderDays: 3,
+    expiryOfferEnabled: false,
+    expiryOfferPercent: 5,
+    expiryOfferDays: 3,
     emailSubject: 'Your quotation {{reference}} from {{businessName}}',
     emailBody:
         'Hi {{customerName}},\n\nThank you for your enquiry. Your quotation {{reference}} for {{total}} is ready — ' +

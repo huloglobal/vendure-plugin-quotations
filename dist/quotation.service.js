@@ -54,6 +54,7 @@ const vendure_licence_sdk_1 = require("@huloglobal/vendure-licence-sdk");
 const catalogue_search_1 = require("./catalogue-search");
 const pricing_1 = require("./pricing");
 const quote_version_1 = require("./quote-version");
+const expiry_offer_1 = require("./expiry-offer");
 const quote_total_1 = require("./quote-total");
 const templates_1 = require("./templates");
 const emails_1 = require("./emails");
@@ -81,6 +82,7 @@ exports.PREMIUM_FEATURES = [
     'Webhooks with Slack and Teams alerts',
     'Sales reports by staff and source, with CSV export',
     'Deposits and balance payments',
+    'Last-chance price before expiry',
     'Weekly report and set-up checklist',
 ];
 /** The usage figures this plugin reports (evaluation + heartbeat stats,
@@ -316,6 +318,17 @@ let QuotationService = QuotationService_1 = class QuotationService {
         // 0.12.0: the customer's own references, both optional (NULL = none): their purchase-order number and VAT number.
         await this.db.query(`ALTER TABLE quotation ADD COLUMN IF NOT EXISTS poNumber VARCHAR(64) NULL`);
         await this.db.query(`ALTER TABLE quotation ADD COLUMN IF NOT EXISTS customerVatNumber VARCHAR(32) NULL`);
+        // 0.14.0: the last-chance price before expiry (premium). Per channel: off by default, 5% off, 3 days before.
+        // Per quote: when it was considered (the claim, kept for good once applied or skipped), the percentage
+        // applied (NULL with expiryOfferAt set = considered and skipped), and the figures it replaced.
+        await this.db.query(`ALTER TABLE quotation_config ADD COLUMN IF NOT EXISTS expiryOfferEnabled TINYINT NOT NULL DEFAULT 0`);
+        await this.db.query(`ALTER TABLE quotation_config ADD COLUMN IF NOT EXISTS expiryOfferPercent DECIMAL(5,2) NOT NULL DEFAULT 5`);
+        await this.db.query(`ALTER TABLE quotation_config ADD COLUMN IF NOT EXISTS expiryOfferDays INT NOT NULL DEFAULT 3`);
+        await this.db.query(`ALTER TABLE quotation ADD COLUMN IF NOT EXISTS expiryOfferAt DATETIME NULL`);
+        await this.db.query(`ALTER TABLE quotation ADD COLUMN IF NOT EXISTS expiryOfferPercent DECIMAL(5,2) NULL`);
+        await this.db.query(`ALTER TABLE quotation ADD COLUMN IF NOT EXISTS preOfferTotalPence INT NULL`);
+        await this.db.query(`ALTER TABLE quotation ADD COLUMN IF NOT EXISTS preOfferDiscountType VARCHAR(8) NULL`);
+        await this.db.query(`ALTER TABLE quotation ADD COLUMN IF NOT EXISTS preOfferDiscountValue DECIMAL(12,2) NULL`);
         await this.db.query(`
             CREATE TABLE IF NOT EXISTS quotation_line (
                 id INT AUTO_INCREMENT PRIMARY KEY,
@@ -345,7 +358,7 @@ let QuotationService = QuotationService_1 = class QuotationService {
     }
     // ── Config ──────────────────────────────────────────────────────────
     rowToConfig(row, code) {
-        var _a, _b, _c, _d, _e, _f, _g, _h, _j, _k, _l, _o, _p, _q, _r, _s, _t, _u, _v, _w, _x, _y;
+        var _a, _b, _c, _d, _e, _f, _g, _h, _j, _k, _l, _o, _p, _q, _r, _s, _t, _u, _v, _w, _x, _y, _z;
         return {
             channelId: row.channelId,
             channelCode: code,
@@ -363,17 +376,20 @@ let QuotationService = QuotationService_1 = class QuotationService {
             chaserEnabled: !!Number((_o = row.chaserEnabled) !== null && _o !== void 0 ? _o : 1),
             chaserAfterDays: Number((_p = row.chaserAfterDays) !== null && _p !== void 0 ? _p : 3),
             expiryReminderDays: Number((_q = row.expiryReminderDays) !== null && _q !== void 0 ? _q : 3),
+            expiryOfferEnabled: !!Number((_r = row.expiryOfferEnabled) !== null && _r !== void 0 ? _r : 0),
+            expiryOfferPercent: (0, expiry_offer_1.clampOfferPercent)(row.expiryOfferPercent, types_1.DEFAULT_CONFIG.expiryOfferPercent),
+            expiryOfferDays: (0, expiry_offer_1.clampOfferDays)(row.expiryOfferDays, types_1.DEFAULT_CONFIG.expiryOfferDays),
             emailSubject: row.emailSubject || types_1.DEFAULT_CONFIG.emailSubject,
             emailBody: row.emailBody || types_1.DEFAULT_CONFIG.emailBody,
-            notifyOnView: !!Number((_r = row.notifyOnView) !== null && _r !== void 0 ? _r : 0),
-            websiteUrl: (_s = row.websiteUrl) !== null && _s !== void 0 ? _s : '',
-            phone: (_t = row.phone) !== null && _t !== void 0 ? _t : '',
-            addressText: (_u = row.addressText) !== null && _u !== void 0 ? _u : '',
-            footerNote: (_v = row.footerNote) !== null && _v !== void 0 ? _v : '',
-            acceptRequests: !!Number((_w = row.acceptRequests) !== null && _w !== void 0 ? _w : 1),
+            notifyOnView: !!Number((_s = row.notifyOnView) !== null && _s !== void 0 ? _s : 0),
+            websiteUrl: (_t = row.websiteUrl) !== null && _t !== void 0 ? _t : '',
+            phone: (_u = row.phone) !== null && _u !== void 0 ? _u : '',
+            addressText: (_v = row.addressText) !== null && _v !== void 0 ? _v : '',
+            footerNote: (_w = row.footerNote) !== null && _w !== void 0 ? _w : '',
+            acceptRequests: !!Number((_x = row.acceptRequests) !== null && _x !== void 0 ? _x : 1),
             requestAckBody: row.requestAckBody || types_1.DEFAULT_CONFIG.requestAckBody,
-            payLinkOnAccept: !!Number((_x = row.payLinkOnAccept) !== null && _x !== void 0 ? _x : 0),
-            attachPdf: !!Number((_y = row.attachPdf) !== null && _y !== void 0 ? _y : 0),
+            payLinkOnAccept: !!Number((_y = row.payLinkOnAccept) !== null && _y !== void 0 ? _y : 0),
+            attachPdf: !!Number((_z = row.attachPdf) !== null && _z !== void 0 ? _z : 0),
         };
     }
     async getConfig(channelId) {
@@ -395,8 +411,8 @@ let QuotationService = QuotationService_1 = class QuotationService {
         await this.db.query(`INSERT INTO quotation_config (channelId, numberPrefix, nextNumber, defaultValidityDays, defaultVatRate, defaultTerms,
                 businessName, replyTo, notifyEmail, currency, logoUrl, accentColor, chaserEnabled, chaserAfterDays,
                 expiryReminderDays, emailSubject, emailBody, notifyOnView, websiteUrl, phone, addressText, footerNote,
-                acceptRequests, requestAckBody, payLinkOnAccept, attachPdf)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                acceptRequests, requestAckBody, payLinkOnAccept, attachPdf, expiryOfferEnabled, expiryOfferPercent, expiryOfferDays)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON DUPLICATE KEY UPDATE numberPrefix=VALUES(numberPrefix), defaultValidityDays=VALUES(defaultValidityDays),
                 defaultVatRate=VALUES(defaultVatRate), defaultTerms=VALUES(defaultTerms), businessName=VALUES(businessName),
                 replyTo=VALUES(replyTo), notifyEmail=VALUES(notifyEmail), currency=VALUES(currency), logoUrl=VALUES(logoUrl),
@@ -405,7 +421,9 @@ let QuotationService = QuotationService_1 = class QuotationService {
                 notifyOnView=VALUES(notifyOnView), websiteUrl=VALUES(websiteUrl), phone=VALUES(phone),
                 addressText=VALUES(addressText), footerNote=VALUES(footerNote),
                 acceptRequests=VALUES(acceptRequests), requestAckBody=VALUES(requestAckBody),
-                payLinkOnAccept=VALUES(payLinkOnAccept), attachPdf=VALUES(attachPdf)`, 
+                payLinkOnAccept=VALUES(payLinkOnAccept), attachPdf=VALUES(attachPdf),
+                expiryOfferEnabled=VALUES(expiryOfferEnabled), expiryOfferPercent=VALUES(expiryOfferPercent),
+                expiryOfferDays=VALUES(expiryOfferDays)`, 
         // numberPrefix is VARCHAR(12): a longer one failed the save (strict mode) or was cut silently.
         [c.channelId, String(c.numberPrefix || 'Q-').replace(/[\r\n]/g, '').slice(0, 12) || 'Q-', Math.max(1, Number(c.nextNumber) || 1),
             Math.max(1, Number(c.defaultValidityDays) || 30), Number(c.defaultVatRate) || 0, String(c.defaultTerms || '').slice(0, 4000),
@@ -415,7 +433,9 @@ let QuotationService = QuotationService_1 = class QuotationService {
             String(c.websiteUrl || '').slice(0, 300), String(c.phone || '').slice(0, 64),
             String(c.addressText || '').slice(0, 500), String(c.footerNote || '').slice(0, 500),
             c.acceptRequests === false ? 0 : 1, String(c.requestAckBody || '').slice(0, 4000),
-            c.payLinkOnAccept ? 1 : 0, c.attachPdf ? 1 : 0], { conflictColumns: ['channelId'] });
+            c.payLinkOnAccept ? 1 : 0, c.attachPdf ? 1 : 0,
+            // Percent 0.5–50 and days 1–30: out-of-range values are brought inside, blanks take the defaults.
+            c.expiryOfferEnabled ? 1 : 0, (0, expiry_offer_1.clampOfferPercent)(c.expiryOfferPercent), (0, expiry_offer_1.clampOfferDays)(c.expiryOfferDays)], { conflictColumns: ['channelId'] });
     }
     /** Whether the channel's catalogue prices include tax (Vendure's Channel.pricesIncludeTax). */
     async channelTax(channelId) {
@@ -674,6 +694,9 @@ let QuotationService = QuotationService_1 = class QuotationService {
         const discountValue = Number(input.discountValue || 0);
         const pricesIncludeTax = typeof input.pricesIncludeTax === 'boolean' ? input.pricesIncludeTax : (0, pricing_1.isInclusive)(existing);
         const totals = (0, pricing_1.quoteTotals)(lines, discountType, discountValue, vatRate, pricesIncludeTax);
+        // A last-chance price stays as staff now set it, but its earlier total ("was £X") no longer describes this
+        // version, so it is cleared (preOfferTotalPence = NULL below); expiryOfferAt is kept, so the offer never
+        // comes round again.
         // Validity only moves when the editor actually sets it; a typo fix must not push expiry out.
         const newValidity = Number(input.validityDays);
         const touchValidity = Number.isFinite(newValidity) && newValidity > 0;
@@ -691,7 +714,8 @@ let QuotationService = QuotationService_1 = class QuotationService {
                 validityDays=${touchValidity ? '?' : 'validityDays'},
                 subTotalPence=?, discountPence=?, vatPence=?, totalPence=?, pricesIncludeTax=?,
                 preparedByName=?, preparedByEmail=?,
-                poNumber=${setPo ? '?' : 'poNumber'}, customerVatNumber=${setVat ? '?' : 'customerVatNumber'}, updatedAt=NOW()
+                poNumber=${setPo ? '?' : 'poNumber'}, customerVatNumber=${setVat ? '?' : 'customerVatNumber'},
+                preOfferTotalPence=NULL, updatedAt=NOW()
              WHERE id = ?`, [input.customerId || null, String(input.customerName || '').slice(0, 190),
             String(input.customerEmail || '').toLowerCase().slice(0, 190), String(input.customerCompany || '').slice(0, 190),
             String(input.customerPhone || '').slice(0, 64), String(input.notes || '').slice(0, 20000), String(input.internalNotes || '').slice(0, 20000),
@@ -772,6 +796,11 @@ let QuotationService = QuotationService_1 = class QuotationService {
                 quantity: l.quantity, unitPricePence: l.unitPricePence, lineDiscountPercent: l.lineDiscountPercent,
             })),
         }, actor);
+        // A last-chance price the source was given stays in the discount copied above, and the copy never gets a
+        // second one on top: it carries the source's offer date and percentage (not the source's earlier total).
+        if (q.expiryOfferAt && q.expiryOfferPercent != null) {
+            await this.db.query(`UPDATE quotation SET expiryOfferAt = ?, expiryOfferPercent = ? WHERE id = ?`, [q.expiryOfferAt, Number(q.expiryOfferPercent), created.id]);
+        }
         if (asRevision) {
             await this.db.query(`UPDATE quotation SET revisionOf = ? WHERE id = ?`, [quoteId, created.id]);
             // The superseded quote must not remain acceptable alongside its revision.
@@ -1007,9 +1036,10 @@ let QuotationService = QuotationService_1 = class QuotationService {
             ...extra,
         };
     }
-    async deliverEmail(q, cfg, kind, overrideTo) {
+    async deliverEmail(q, cfg, kind, overrideTo, offer) {
         let subject = cfg.emailSubject || types_1.DEFAULT_CONFIG.emailSubject;
         let body = cfg.emailBody || types_1.DEFAULT_CONFIG.emailBody;
+        let vars;
         if (kind === 'chaser') {
             subject = `Reminder: quotation {{reference}} from {{businessName}}`;
             body = 'Hi {{customerName}},\n\nJust a gentle reminder: your quotation {{reference}} for {{total}} is waiting for you:\n\n{{quoteUrl}}\n\nIt stays valid until {{validUntil}}. If you have any questions, simply reply to this e-mail.\n\nKind regards,\n{{businessName}}';
@@ -1018,7 +1048,23 @@ let QuotationService = QuotationService_1 = class QuotationService {
             subject = `Your quotation {{reference}} expires soon`;
             body = 'Hi {{customerName}},\n\nA quick reminder: quotation {{reference}} for {{total}} expires on {{validUntil}}.\n\nYou can accept it online here:\n\n{{quoteUrl}}\n\nIf the timing does not work for you, reply and we will extend it.\n\nKind regards,\n{{businessName}}';
         }
-        return this.emailCustomer(q, cfg, subject, body, { to: overrideTo, test: !!overrideTo, attachPdf: cfg.attachPdf, kind });
+        else if (kind === 'expiry-offer') {
+            // The last-chance price (premium): `q` already carries the reduced total; `offer` says what it replaced.
+            subject = 'Your quotation {{reference}}: {{offerPercent}} off if you accept by {{validUntil}}';
+            body = 'Hi {{customerName}},\n\nYour quotation {{reference}} expires on {{validUntil}}. If you accept it by then, the price is {{total}} instead of {{wasTotal}}.\n\n{{quoteUrl}}\n\nIf you have any questions, simply reply to this e-mail.\n\nKind regards,\n{{businessName}}';
+            vars = { offerPercent: (0, expiry_offer_1.offerPercentText)(offer === null || offer === void 0 ? void 0 : offer.percent), wasTotal: (0, pricing_1.formatMoney)(Number((offer === null || offer === void 0 ? void 0 : offer.wasPence) || 0), q.currency) };
+        }
+        return this.emailCustomer(q, cfg, subject, body, { to: overrideTo, test: !!overrideTo, attachPdf: cfg.attachPdf, kind, vars, offer });
+    }
+    /** Whether quote e-mails can go at all (SMTP from the options or the SMTP_* environment). */
+    mailConfigured() { return !!this.smtpSettings(); }
+    /**
+     * The last-chance price e-mail (premium; sent once by the hourly job): `q` carries the reduced price,
+     * `offer` the percentage and the total it replaces. The shared design, with the PDF when the channel
+     * attaches it.
+     */
+    async sendExpiryOfferEmail(q, cfg, offer) {
+        return this.deliverEmail(q, cfg, 'expiry-offer', undefined, offer);
     }
     /**
      * One e-mail to the customer (or `to`, for a test), as the member of staff
@@ -1041,7 +1087,7 @@ let QuotationService = QuotationService_1 = class QuotationService {
                 : (cfg.businessName || '');
             const mail = (0, emails_1.customerQuoteMail)({
                 q, cfg, kind: opts.kind || (opts.button ? 'custom' : 'quote'), body: render(bodyTpl), quoteUrl: url,
-                test: opts.test, button: opts.button, amountDue: opts.amountDue,
+                test: opts.test, button: opts.button, amountDue: opts.amountDue, offer: opts.offer,
             });
             await this.sendWithDeadline(transporter, {
                 from: senderName ? `"${senderName.replace(/["\r\n]/g, "'")}" <${smtp.from}>` : smtp.from,
@@ -1159,7 +1205,7 @@ let QuotationService = QuotationService_1 = class QuotationService {
         if (action === 'accept' && !cleanName)
             return { ok: false, reason: 'Please type your name to accept — it acts as your signature' };
         if (action === 'accept' && String(version || '') !== (0, quote_version_1.quoteVersion)(q)) {
-            return { ok: false, reason: 'This quotation has changed since you opened it — please review the current version below and accept again.' };
+            return { ok: false, reason: this.changedSinceOpened(q, String(version || '')) };
         }
         const status = action === 'accept' ? 'accepted' : 'declined';
         const po = action === 'accept' ? (0, references_1.cleanPoNumber)(refs.poNumber) : '';
@@ -1170,6 +1216,12 @@ let QuotationService = QuotationService_1 = class QuotationService {
              WHERE id = ? AND status IN ('sent','viewed') AND totalPence = ?`, [status, action === 'accept' ? cleanName : '', cleanComment, (0, references_1.orNull)(po), (0, references_1.orNull)(vat), q.id, Number(q.totalPence)], { needAffected: true });
         if (Number((done === null || done === void 0 ? void 0 : done.affectedRows) || 0) !== 1) {
             const now = await this.getQuote(q.id);
+            // Still open: its price moved between the read above and this write (a staff edit, or the last-chance
+            // price landing just then). The page shows the current version for the customer to look at again.
+            if (now && OPEN_STATUSES.includes(now.status)) {
+                return { ok: false, reason: action === 'accept' ? this.changedSinceOpened(now, String(version || ''))
+                        : 'This quotation changed just now — please look at the current version below.' };
+            }
             return { ok: false, reason: `This quote is ${(now === null || now === void 0 ? void 0 : now.status) || 'no longer open'} and can no longer be responded to` };
         }
         const answered = { ...q, poNumber: po || q.poNumber || '', customerVatNumber: vat || q.customerVatNumber || '' };
@@ -1187,6 +1239,21 @@ let QuotationService = QuotationService_1 = class QuotationService {
             button: this.adminButton(q),
         }));
         return { ok: true, quote: await this.getQuote(q.id) };
+    }
+    /**
+     * Why an acceptance from a page opened earlier is refused. When the only change since is the last-chance
+     * price (the page showed exactly the quote before it), the customer is told the price came down and what
+     * it is now; they accept again from the page, which shows the current version. Otherwise the general reason.
+     * Either way nothing is accepted at a price other than the stored one.
+     */
+    changedSinceOpened(q, version) {
+        const before = (0, expiry_offer_1.preOfferQuote)(q);
+        if (before && version && version === (0, quote_version_1.quoteVersion)(before)) {
+            const until = q.validUntil ? new Date(q.validUntil).toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric' }) : '';
+            return `The price of this quotation has come down since you opened it: it is now ${(0, pricing_1.formatMoney)(Number(q.totalPence), q.currency)} `
+                + `instead of ${(0, pricing_1.formatMoney)(Number(q.preOfferTotalPence), q.currency)}${until ? ` if you accept by ${until}` : ''}. Please check it below and accept again.`;
+        }
+        return 'This quotation has changed since you opened it — please review the current version below and accept again.';
     }
     // ── Conversion to a Vendure draft order ─────────────────────────────
     /**

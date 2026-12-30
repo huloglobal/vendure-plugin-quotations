@@ -5,6 +5,7 @@
  * service passes in the quote, the channel settings and the rendered
  * template text, and sends the html/text it gets back.
  */
+import { offerPercentText } from './expiry-offer';
 import { formatMoney } from './pricing';
 import { referenceRows } from './references';
 import { QuoteChannelConfig } from './types';
@@ -29,7 +30,7 @@ export function brandOf(cfg: Partial<QuoteChannelConfig>): EmailBrand {
     };
 }
 
-export type CustomerKind = 'quote' | 'chaser' | 'expiry' | 'followup' | 'pay-deposit' | 'pay-balance' | 'pay-full' | 'custom';
+export type CustomerKind = 'quote' | 'chaser' | 'expiry' | 'expiry-offer' | 'followup' | 'pay-deposit' | 'pay-balance' | 'pay-full' | 'custom';
 
 export interface CustomerMailInput {
     q: any;
@@ -43,6 +44,8 @@ export interface CustomerMailInput {
     button?: EmailButton;
     /** what the pay link pays now */
     amountDue?: string;
+    /** the last-chance price ('expiry-offer'): the percentage taken off and the total it replaces (`q` has the new one) */
+    offer?: { percent: number; wasPence: number };
 }
 
 function headingFor(i: CustomerMailInput): string {
@@ -50,6 +53,8 @@ function headingFor(i: CustomerMailInput): string {
     switch (i.kind) {
         case 'chaser': return `Your quotation ${ref} is waiting for you`;
         case 'expiry': return i.q.validUntil ? `Your quotation ${ref} expires on ${fmtLongDate(i.q.validUntil)}` : `Your quotation ${ref} expires soon`;
+        case 'expiry-offer': return `Your quotation ${ref}: ${offerPercentText(i.offer?.percent)} off`
+            + (i.q.validUntil ? ` if you accept by ${fmtLongDate(i.q.validUntil)}` : ' if you accept it soon');
         case 'pay-deposit': return 'Pay your deposit';
         case 'pay-balance': return 'Pay the balance';
         case 'pay-full': return `Pay for quotation ${ref}`;
@@ -68,7 +73,9 @@ export function customerQuoteMail(i: CustomerMailInput): { html: string; text: s
     const isPay = i.kind.startsWith('pay-');
     const primary: EmailButton = isPay && i.button
         ? i.button
-        : { url: i.quoteUrl, label: i.kind === 'expiry' ? 'Review and accept your quotation' : 'View and respond to your quotation' };
+        : { url: i.quoteUrl, label: i.kind === 'expiry' || i.kind === 'expiry-offer' ? 'Review and accept your quotation' : 'View and respond to your quotation' };
+    const was = i.kind === 'expiry-offer' && i.offer && Number(i.offer.wasPence) > Number(q.totalPence || 0)
+        ? formatMoney(Number(i.offer.wasPence), q.currency || 'GBP') : '';
     const secondary: EmailButton | undefined = isPay ? { url: i.quoteUrl, label: 'View your quotation' } : undefined;
     const summary: EmailBlock = {
         type: 'info',
@@ -79,6 +86,8 @@ export function customerQuoteMail(i: CustomerMailInput): { html: string; text: s
         ],
         rows: [
             ...(isPay && i.amountDue ? [{ label: i.kind === 'pay-deposit' ? 'Deposit due now' : i.kind === 'pay-balance' ? 'Balance due now' : 'Due now', value: i.amountDue }] : []),
+            // The last-chance price: the total above is the reduced one; this is what it was.
+            ...(was ? [{ label: 'Was', value: was }] : []),
             // The customer's own references, when the quote has them (escaped like every value in the layout).
             ...referenceRows(q, 'customer'),
         ],
@@ -102,7 +111,9 @@ export function customerQuoteMail(i: CustomerMailInput): { html: string; text: s
         heading: headingFor(i),
         preheader: isPay && i.amountDue
             ? `${i.amountDue} due for quotation ${q.reference}.`
-            : `Quotation ${q.reference} for ${money}${q.validUntil ? `, valid until ${fmtLongDate(q.validUntil)}` : ''}.`,
+            : was
+                ? `Quotation ${q.reference} for ${money} instead of ${was}${q.validUntil ? ` if you accept by ${fmtLongDate(q.validUntil)}` : ''}.`
+                : `Quotation ${q.reference} for ${money}${q.validUntil ? `, valid until ${fmtLongDate(q.validUntil)}` : ''}.`,
         blocks,
     };
     return renderEmail(doc, brandOf(i.cfg));

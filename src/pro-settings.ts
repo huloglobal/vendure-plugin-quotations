@@ -27,6 +27,7 @@ export const WEBHOOK_EVENTS: Record<string, string> = {
     quote_expired: 'Expired',
     quote_converted: 'Converted to an order',
     approval_requested: 'Discount approval requested',
+    quote_expiry_offer: 'Last-chance price offered',
 };
 
 /** Trail entry type → webhook event (approval entries are told apart by their text). */
@@ -39,6 +40,8 @@ export const TRAIL_TO_WEBHOOK: Record<string, string> = {
     paid: 'quote_paid',
     expired: 'quote_expired',
     converted: 'quote_converted',
+    // Only offers that went out (skipped and failed ones have their own trail types).
+    expiry_offer: 'quote_expiry_offer',
 };
 
 export interface FollowUpStep { enabled: boolean; days: number; subject: string; body: string }

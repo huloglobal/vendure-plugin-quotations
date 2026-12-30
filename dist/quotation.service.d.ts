@@ -220,6 +220,20 @@ export declare class QuotationService implements OnModuleInit {
     /** The {{placeholders}} every customer e-mail can use. */
     emailVars(q: any, cfg: QuoteChannelConfig, extra?: Record<string, string>): Record<string, string>;
     private deliverEmail;
+    /** Whether quote e-mails can go at all (SMTP from the options or the SMTP_* environment). */
+    mailConfigured(): boolean;
+    /**
+     * The last-chance price e-mail (premium; sent once by the hourly job): `q` carries the reduced price,
+     * `offer` the percentage and the total it replaces. The shared design, with the PDF when the channel
+     * attaches it.
+     */
+    sendExpiryOfferEmail(q: any, cfg: QuoteChannelConfig, offer: {
+        percent: number;
+        wasPence: number;
+    }): Promise<{
+        ok: boolean;
+        reason?: string;
+    }>;
     /**
      * One e-mail to the customer (or `to`, for a test), as the member of staff
      * who prepared the quote: their name fronts the From header and replies go
@@ -238,6 +252,10 @@ export declare class QuotationService implements OnModuleInit {
         vars?: Record<string, string>;
         kind?: CustomerKind;
         amountDue?: string;
+        offer?: {
+            percent: number;
+            wasPence: number;
+        };
     }): Promise<{
         ok: boolean;
         reason?: string;
@@ -269,6 +287,13 @@ export declare class QuotationService implements OnModuleInit {
         reason?: string;
         quote?: any;
     }>;
+    /**
+     * Why an acceptance from a page opened earlier is refused. When the only change since is the last-chance
+     * price (the page showed exactly the quote before it), the customer is told the price came down and what
+     * it is now; they accept again from the page, which shows the current version. Otherwise the general reason.
+     * Either way nothing is accepted at a price other than the stored one.
+     */
+    private changedSinceOpened;
     /**
      * Creates a draft Order from an accepted quote. Catalogue-linked lines
      * are added as real order lines; the difference between catalogue and

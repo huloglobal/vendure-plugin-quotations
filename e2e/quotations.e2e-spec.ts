@@ -1312,4 +1312,279 @@ run(`@huloglobal/vendure-plugin-quotations (${DB.label})`, () => {
             warn.mockRestore();
         }
     });
+
+    // ── 0.14.0 last-chance price before expiry (premium) ───────────────
+    const offerCfg = async (on: boolean, over: any = {}) => {
+        const c = await svc().getConfig(1);
+        await svc().saveConfig({ ...c, expiryOfferEnabled: on, expiryOfferPercent: 5, expiryOfferDays: 3, ...over });
+    };
+    /** A sent quote on channel 1 (valid for 10 days unless set) whose validity now ends in `days` days. */
+    async function sentExpiring(email: string, days: number, over: any = {}) {
+        const q = await draft({ customerEmail: email, vatRate: 20, ...over });
+        expect((await svc().sendQuote(q.id, 'e2e')).ok).toBe(true);
+        await db().query('UPDATE quotation SET validUntil = DATE_ADD(NOW(), INTERVAL ? DAY) WHERE id = ?', [days, q.id]);
+        return svc().getQuote(q.id);
+    }
+    const mailsTo = (to: string) => mails.filter(m => String(m.to).toLowerCase() === to);
+    const trail = async (id: number, type: string) => (await svc().getQuote(id)).events.filter((e: any) => e.type === type);
+
+    it('LASTCHANCE: off by default; nothing happens with the setting off, or on without a licence', async () => {
+        const fresh = await db().query('SELECT expiryOfferEnabled, expiryOfferPercent, expiryOfferDays FROM quotation_config WHERE channelId = 1');
+        if (fresh.length) expect([Number(fresh[0].expiryOfferEnabled), Number(fresh[0].expiryOfferPercent), Number(fresh[0].expiryOfferDays)]).toEqual([0, 5, 3]);
+        expect(await svc().getConfig(1)).toMatchObject({ expiryOfferEnabled: false, expiryOfferPercent: 5, expiryOfferDays: 3 });
+        const q = await sentExpiring('offer-off@example.org', 2);
+        setPremium(true);
+        await pro().runExpiryOffers();
+        await offerCfg(true);
+        try {
+            setPremium(false);
+            expect(await pro().runExpiryOffers()).toBe(0);
+        } finally {
+            await offerCfg(false);
+        }
+        const after = await svc().getQuote(q.id);
+        expect(after.expiryOfferAt).toBeNull();
+        expect(after.expiryOfferPercent).toBeNull();
+        expect(after.totalPence).toBe(q.totalPence);
+        expect(after.discountType).toBe('none');
+        expect(mailsTo('offer-off@example.org')).toHaveLength(1); // the quote itself
+    });
+
+    it('LASTCHANCE: the settings are kept within their bounds (0.5–50%, 1–30 days), through the admin endpoint too', async () => {
+        const c = await svc().getConfig(1);
+        const res = await fetch(`${BASE}/quotations/config`, {
+            method: 'POST', headers: { ...(await authHeaders()), 'content-type': 'application/json' },
+            body: JSON.stringify({ ...c, expiryOfferEnabled: true, expiryOfferPercent: 7.5, expiryOfferDays: 45 }),
+        });
+        expect(res.ok).toBe(true);
+        try {
+            expect(await svc().getConfig(1)).toMatchObject({ expiryOfferEnabled: true, expiryOfferPercent: 7.5, expiryOfferDays: 30 });
+            await offerCfg(true, { expiryOfferPercent: 80, expiryOfferDays: 0 });
+            expect(await svc().getConfig(1)).toMatchObject({ expiryOfferPercent: 50, expiryOfferDays: 1 });
+            await offerCfg(true, { expiryOfferPercent: '', expiryOfferDays: '' });
+            expect(await svc().getConfig(1)).toMatchObject({ expiryOfferPercent: 5, expiryOfferDays: 3 });
+        } finally {
+            await offerCfg(false);
+        }
+    });
+
+    it('LASTCHANCE: in the window the price comes down once, one e-mail goes, the expiry reminder counts as sent; the next run does nothing', async () => {
+        freshLimits();
+        const q = await sentExpiring('offer-on@example.org', 2);
+        const outside = await sentExpiring('offer-outside@example.org', 10, { validityDays: 30 });
+        // Valid for no longer than the window: never discounted the moment it arrives.
+        const short = await sentExpiring('offer-short@example.org', 2, { validityDays: 3 });
+        expect(q.totalPence).toBe(12_000);
+        setPremium(true);
+        await offerCfg(true);
+        try {
+            expect(await pro().runExpiryOffers()).toBeGreaterThanOrEqual(1);
+            const after = await svc().getQuote(q.id);
+            expect(after.status).toBe('sent');
+            expect(after.discountType).toBe('percent');
+            expect(Number(after.discountValue)).toBe(5);
+            expect([after.subTotalPence, after.discountPence, after.vatPence, after.totalPence]).toEqual([10_000, 500, 1_900, 11_400]);
+            expect(Number(after.expiryOfferPercent)).toBe(5);
+            expect(after.expiryOfferAt).toBeTruthy();
+            expect(after.preOfferTotalPence).toBe(12_000);
+            expect(after.preOfferDiscountType).toBe('none');
+            expect(Number(after.preOfferDiscountValue)).toBe(0);
+            expect(after.expiryReminderSentAt).toBeTruthy();
+            // Lines never change.
+            expect(after.lines.map((l: any) => [l.quantity, l.unitPricePence, l.totalPence])).toEqual(q.lines.map((l: any) => [l.quantity, l.unitPricePence, l.totalPence]));
+            const got = mailsTo('offer-on@example.org');
+            expect(got).toHaveLength(2);
+            const until = new Date(after.validUntil).toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric' });
+            expect(got[1].subject).toBe(`Your quotation ${q.reference}: 5% off if you accept by ${until}`);
+            expect(got[1].text).toContain(`expires on ${until}. If you accept it by then, the price is £114.00 instead of £120.00.`);
+            expect(got[1].text).toContain(`/quotations/quote/${q.token}`);
+            expect(got[1].html).toContain('Review and accept your quotation');
+            expect(got[1].html).toContain('max-width:600px');
+            const offered = await trail(q.id, 'expiry_offer');
+            expect(offered).toHaveLength(1);
+            expect(offered[0].detail).toBe('Last-chance price: 5% off, £120.00 → £114.00, e-mailed to offer-on@example.org');
+            // The page and the PDF say so.
+            const page = await (await fetch(`${BASE}/quotations/quote/${q.token}`)).text();
+            expect(page).toContain(`Last-chance price: <strong>£114.00</strong> (was £120.00) if you accept by ${until}.`);
+            // Once: a second run changes nothing and sends nothing; the plain expiry reminder does not follow.
+            await pro().runExpiryOffers();
+            await svc().runChasers();
+            const again = await svc().getQuote(q.id);
+            expect(again.totalPence).toBe(11_400);
+            expect(Number(again.discountValue)).toBe(5);
+            expect(mailsTo('offer-on@example.org')).toHaveLength(2);
+            expect(await trail(q.id, 'expiry_offer')).toHaveLength(1);
+            // Outside the window, and too short a validity: untouched.
+            for (const o of [outside, short]) {
+                const u = await svc().getQuote(o.id);
+                expect(u.expiryOfferAt).toBeNull();
+                expect(u.totalPence).toBe(o.totalPence);
+            }
+            expect(mailsTo('offer-outside@example.org')).toHaveLength(1);
+        } finally {
+            await offerCfg(false);
+        }
+    });
+
+    it('LASTCHANCE: a reduced price that discount approval would hold is not applied; the trail says why, once', async () => {
+        const q = await sentExpiring('offer-approval@example.org', 2);
+        setPremium(true);
+        await pro().saveSettings({ approvalMaxPct: 3, approvers: ['boss@example.org'] });
+        await offerCfg(true);
+        try {
+            await pro().runExpiryOffers();
+            await pro().runExpiryOffers();
+            const after = await svc().getQuote(q.id);
+            expect(after.expiryOfferAt).toBeTruthy();
+            expect(after.expiryOfferPercent).toBeNull();
+            expect(after.totalPence).toBe(12_000);
+            expect(after.discountType).toBe('none');
+            expect(after.preOfferTotalPence).toBeNull();
+            const skipped = await trail(q.id, 'expiry_offer_skip');
+            expect(skipped).toHaveLength(1);
+            expect(skipped[0].detail).toMatch(/^Last-chance price not offered: the reduced price would need discount approval \(the discount of 5% is over the 3% limit\)/);
+            expect(mailsTo('offer-approval@example.org')).toHaveLength(1);
+            // The page shows no offer.
+            expect(await (await fetch(`${BASE}/quotations/quote/${q.token}`)).text()).not.toContain('Last-chance price');
+        } finally {
+            await offerCfg(false);
+            await pro().saveSettings({ approvalMaxPct: 0, approvers: [] });
+        }
+    });
+
+    it('LASTCHANCE: a page opened before the offer is told the price came down; accepting the current page converts at the reduced total exactly', async () => {
+        freshLimits();
+        await catalogue();
+        // The default channel sells USD; a catalogue line and a free-text line, as acceptedQuote does.
+        const q0 = await draft({
+            customerEmail: 'offer-convert@example.org', currency: 'USD', vatRate: 20,
+            lines: [
+                { productVariantId: dbId(variantId), description: 'Office licence', quantity: 1, unitPricePence: 9_000 },
+                { description: 'Installation (free text)', quantity: 1, unitPricePence: 5_000 },
+            ],
+        });
+        expect((await svc().sendQuote(q0.id, 'e2e')).ok).toBe(true);
+        const v1 = versionOf(await (await fetch(`${BASE}/quotations/quote/${q0.token}`)).text());
+        await db().query('UPDATE quotation SET validUntil = DATE_ADD(NOW(), INTERVAL 2 DAY) WHERE id = ?', [q0.id]);
+        setPremium(true);
+        await offerCfg(true);
+        try {
+            await pro().runExpiryOffers();
+        } finally {
+            await offerCfg(false);
+        }
+        const q = await svc().getQuote(q0.id);
+        expect([q.subTotalPence, q.discountPence, q.vatPence, q.totalPence]).toEqual([14_000, 700, 2_660, 15_960]);
+        // Accepting from the page opened before the offer: refused, with the new price, and the current page shown.
+        const stale = await postForm(q.token, { action: 'accept', name: 'Buyer', v: v1 });
+        expect(stale.html).toContain('The price of this quotation has come down since you opened it: it is now $159.60 instead of $168.00');
+        expect(stale.html).toContain('Last-chance price: <strong>$159.60</strong> (was $168.00)');
+        expect((await svc().getQuote(q.id)).status).toBe('viewed');
+        const v2 = versionOf(stale.html);
+        expect(v2).toBeTruthy();
+        expect(v2).not.toBe(v1);
+        const ok = await postForm(q.token, { action: 'accept', name: 'Buyer', v: v2 });
+        expect(ok.html).toContain('your acceptance has been recorded');
+        const accepted = await svc().getQuote(q.id);
+        expect(accepted.status).toBe('accepted');
+        expect(accepted.totalPence).toBe(15_960);
+        // No offer notice once accepted.
+        expect(ok.html).not.toContain('Last-chance price');
+        const ctx = await adminCtx();
+        const res = await svc().convertToDraftOrder(ctx, q.id, 'e2e');
+        expect(res).toMatchObject({ ok: true });
+        const order: any = await (server.app.get(QuotationService) as any).orderService.findOne(ctx, res.orderId);
+        expect(order.totalWithTax).toBe(15_960);
+        expect(order.total).toBe(accepted.subTotalPence - accepted.discountPence);
+        expect(order.totalWithTax - order.total).toBe(accepted.vatPence);
+    });
+
+    it('LASTCHANCE: a revision or a copy keeps the reduced price and never gets a second one; a staff edit drops the "was" price', async () => {
+        freshLimits();
+        const q = await sentExpiring('offer-revise@example.org', 2);
+        setPremium(true);
+        await offerCfg(true);
+        try {
+            await pro().runExpiryOffers();
+            const offered = await svc().getQuote(q.id);
+            expect(offered.totalPence).toBe(11_400);
+            const copy = await svc().duplicateQuote(q.id, 'e2e', false);
+            const rev = await svc().duplicateQuote(q.id, 'e2e', true);
+            for (const d of [copy, rev]) {
+                expect(d.status).toBe('draft');
+                expect(d.discountType).toBe('percent');
+                expect(Number(d.discountValue)).toBe(5);
+                expect(d.totalPence).toBe(11_400);
+                expect(d.expiryOfferAt).toBeTruthy();
+                expect(Number(d.expiryOfferPercent)).toBe(5);
+                expect(d.preOfferTotalPence).toBeNull();
+            }
+            expect((await svc().getQuote(q.id)).status).toBe('cancelled');
+            expect((await svc().sendQuote(rev.id, 'e2e')).ok).toBe(true);
+            await db().query('UPDATE quotation SET validUntil = DATE_ADD(NOW(), INTERVAL 2 DAY) WHERE id = ?', [rev.id]);
+            const before = mailsTo('offer-revise@example.org').length;
+            await pro().runExpiryOffers();
+            const r = await svc().getQuote(rev.id);
+            expect(r.totalPence).toBe(11_400);
+            expect(Number(r.discountValue)).toBe(5);
+            expect(await trail(rev.id, 'expiry_offer')).toHaveLength(0);
+            expect(mailsTo('offer-revise@example.org')).toHaveLength(before);
+            // The revision's page has no "was" price (it never had one of its own).
+            expect(await (await fetch(`${BASE}/quotations/quote/${r.token}`)).text()).not.toContain('Last-chance price');
+
+            // A staff edit of an offered quote: the reduced price stays as staff set it, the "was" price goes, no second offer.
+            const e = await sentExpiring('offer-edit@example.org', 2);
+            await pro().runExpiryOffers();
+            const eo = await svc().getQuote(e.id);
+            expect(eo.preOfferTotalPence).toBe(12_000);
+            await svc().updateQuote(e.id, { ...eo, notes: 'Updated delivery note' } as any, 'e2e');
+            const edited = await svc().getQuote(e.id);
+            expect(edited.totalPence).toBe(11_400);
+            expect(edited.preOfferTotalPence).toBeNull();
+            expect(edited.expiryOfferAt).toBeTruthy();
+            expect(await (await fetch(`${BASE}/quotations/quote/${e.token}`)).text()).not.toContain('Last-chance price');
+            await pro().runExpiryOffers();
+            expect((await svc().getQuote(e.id)).totalPence).toBe(11_400);
+        } finally {
+            await offerCfg(false);
+        }
+    });
+
+    it('LASTCHANCE: when the e-mail fails the price goes back and the next run tries again (one trail entry for a run of failures)', async () => {
+        const q = await sentExpiring('offer-fail@example.org', 2);
+        const realTransporter = (svc() as any).transporter;
+        (svc() as any).transporter = () => ({ sendMail: async (m: any) => {
+            if (String(m.to).toLowerCase() === 'offer-fail@example.org') throw new Error('SMTP is down');
+            mails.push(m);
+        } });
+        setPremium(true);
+        await offerCfg(true);
+        try {
+            await pro().runExpiryOffers();
+            await pro().runExpiryOffers();
+            const failed = await svc().getQuote(q.id);
+            expect(failed.totalPence).toBe(12_000);
+            expect(failed.discountType).toBe('none');
+            expect(Number(failed.discountValue)).toBe(0);
+            expect([failed.subTotalPence, failed.discountPence, failed.vatPence]).toEqual([q.subTotalPence, q.discountPence, q.vatPence]);
+            expect(failed.expiryOfferAt).toBeNull();
+            expect(failed.expiryOfferPercent).toBeNull();
+            expect(failed.preOfferTotalPence).toBeNull();
+            expect(failed.expiryReminderSentAt).toBeNull();
+            const fails = await trail(q.id, 'expiry_offer_fail');
+            expect(fails).toHaveLength(1);
+            expect(fails[0].detail).toContain('SMTP is down');
+            expect(fails[0].detail).toContain('the price is back to £120.00');
+            // Mail works again: the next run makes the offer.
+            (svc() as any).transporter = realTransporter;
+            await pro().runExpiryOffers();
+            const done = await svc().getQuote(q.id);
+            expect(done.totalPence).toBe(11_400);
+            expect(await trail(q.id, 'expiry_offer')).toHaveLength(1);
+            expect(mailsTo('offer-fail@example.org')).toHaveLength(2);
+        } finally {
+            (svc() as any).transporter = realTransporter;
+            await offerCfg(false);
+        }
+    });
 });

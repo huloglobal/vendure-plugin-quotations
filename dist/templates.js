@@ -5,6 +5,7 @@ exports.websiteHref = websiteHref;
 exports.renderQuotePage = renderQuotePage;
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 HULO Global Limited
+const expiry_offer_1 = require("./expiry-offer");
 const part_numbers_1 = require("./part-numbers");
 const pricing_1 = require("./pricing");
 const quote_version_1 = require("./quote-version");
@@ -58,6 +59,11 @@ function renderQuotePage(q, cfg, opts = {}) {
                 : q.status === 'cancelled'
                     ? `<div class="banner warn">This quotation has been withdrawn. Contact us for an updated version.</div>`
                     : '';
+    // The last-chance price, while it is on offer (applied, the quote open and not past its date).
+    const offer = expired ? null : (0, expiry_offer_1.offerNotice)(q);
+    const offerBanner = offer
+        ? `<div class="banner info offer">Last-chance price: <strong>${esc(money(offer.nowPence))}</strong> (was ${esc(money(offer.wasPence))}) if you accept by ${esc(fmtDate(offer.until))}.</div>`
+        : '';
     const rows = (q.lines || []).map((l) => {
         const code = (0, part_numbers_1.customerLineCode)(l, codes);
         return `
@@ -131,6 +137,7 @@ function renderQuotePage(q, cfg, opts = {}) {
   ${opts.preview ? `<div class="banner info">Staff preview: this is the page the customer sees. Opening it here does not count as the customer opening it, and the accept form is switched off.</div>` : ''}
   ${opts.message ? `<div class="banner ${opts.done ? 'ok' : 'warn'}">${esc(opts.message)}</div>` : ''}
   ${statusBanner}
+  ${offerBanner}
   ${extra.paid ? `<div class="banner ok">Paid in full — thank you.</div>`
         : safeUrl(extra.payUrl) && (q.status === 'accepted' || q.status === 'converted') ? `<div class="paybox"><div>${esc(extra.payLabel || 'Pay securely online')}</div><a class="paybtn" href="${esc(safeUrl(extra.payUrl))}" rel="noopener">${esc(extra.payLabel ? 'Pay now' : 'Pay now')} →</a></div>` : ''}
   <div class="card">

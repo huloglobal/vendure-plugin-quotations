@@ -21,8 +21,11 @@ export class QuotationCrons {
      *  overlapping runs could double-send chaser emails). */
     private runInFlight = false;
 
-    /** Hourly: expire overdue quotes, send the chaser and expiry reminders
-     *  (all free), then the premium follow-up sequences and webhook retries. */
+    /** Hourly: expire overdue quotes (free), make the premium last-chance
+     *  price offers (before the reminders, so an offered quote gets that one
+     *  e-mail instead of the plain expiry reminder), send the chaser and
+     *  expiry reminders (free), then the premium follow-up sequences and
+     *  webhook retries. */
     @Cron(CronExpression.EVERY_HOUR)
     async hourly() {
         if (this.processContext.isServer) return;
@@ -36,6 +39,9 @@ export class QuotationCrons {
         let step = 'expireOverdue';
         const run = (async () => {
             await this.service.expireOverdue();
+            step = 'runExpiryOffers';
+            const o = await this.pro.runExpiryOffers();
+            if (o) Logger.info(`e-mailed ${o} last-chance price offer(s)`, loggerCtx);
             step = 'runChasers';
             const r = await this.service.runChasers();
             if (r.chasers || r.expiryReminders) {

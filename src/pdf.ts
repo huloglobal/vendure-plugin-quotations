@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 HULO Global Limited
 import * as zlib from 'zlib';
+import { offerNotice } from './expiry-offer';
 import { customerLineCode, partDisplay, PartNumberDisplay } from './part-numbers';
 import { formatMoney, isInclusive, totalsRows } from './pricing';
 import { referenceRows } from './references';
@@ -308,6 +309,14 @@ export function renderQuotePdf(q: any, cfg: QuoteChannelConfig, acceptUrl?: stri
     }
     if (after.length) p.y += 12;
 
+    // The last-chance price, while it is on offer (see expiry-offer.ts offerNotice).
+    const offer = offerNotice(q);
+    if (offer) {
+        p.ensure(24);
+        wrapText(`Last-chance price: ${money(offer.nowPence)} (was ${money(offer.wasPence)}) if you accept by ${fmtDate(offer.until)}.`, R - L, 9.5, true)
+            .forEach(ln => { p.text(L, p.y, ln, 9.5, true, accent); p.y += 13; });
+        p.y += 11;
+    }
     if (extra?.depositText) {
         p.ensure(24);
         wrapText(extra.depositText, R - L, 9).forEach(ln => { p.text(L, p.y, ln, 9, true, '#374151'); p.y += 12; });

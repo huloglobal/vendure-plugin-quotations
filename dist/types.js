@@ -16,6 +16,9 @@ exports.DEFAULT_CONFIG = {
     chaserEnabled: true,
     chaserAfterDays: 3,
     expiryReminderDays: 3,
+    expiryOfferEnabled: false,
+    expiryOfferPercent: 5,
+    expiryOfferDays: 3,
     emailSubject: 'Your quotation {{reference}} from {{businessName}}',
     emailBody: 'Hi {{customerName}},\n\nThank you for your enquiry. Your quotation {{reference}} for {{total}} is ready — ' +
         'view it, and accept or decline online, at the link below:\n\n{{quoteUrl}}\n\n' +

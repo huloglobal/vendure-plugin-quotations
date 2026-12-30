@@ -271,6 +271,7 @@ interface QuoteLine {
                         <button class="gbtn gbtn-outline gbtn-sm" style="margin-left:6px" (click)="copyLink(detail)">{{ linkCopied ? 'Copied ✓' : 'Copy' }}</button>
                     </p>
                     <p class="hint" *ngIf="detail.convertedOrderId">Converted to order <a [routerLink]="['/orders', detail.convertedOrderId]">#{{ detail.convertedOrderId }}</a> — open it in Orders to complete.</p>
+                    <p class="hint" *ngIf="detail.expiryOfferAt"><span class="pill offer-pill">Last-chance price</span> {{ offerLine(detail) }}</p>
                     <div class="refs-box">
                         <ng-container *ngIf="!refsEdit.open">
                             <span class="hint inline">Customer PO number</span> <strong>{{ detail.poNumber || '—' }}</strong>
@@ -445,7 +446,8 @@ interface QuoteLine {
                                     <input class="form-input num-in" type="number" min="0" [disabled]="editing.discountType==='none'"
                                         [ngModel]="editing.discountType==='fixed' ? editing.discountValue / 100 : editing.discountValue"
                                         (ngModelChange)="editing.discountValue = editing.discountType==='fixed' ? toPence($event) : $event">
-                                </div></div>
+                                </div>
+                                <div class="hint" *ngIf="editOffer" style="margin-top:4px">{{ editOffer }}</div></div>
                             <div class="form-row"><label>VAT rate</label>
                                 <div class="picker">
                                     <select class="form-select" [ngModel]="vatChoice(editing.vatRate)" (ngModelChange)="setVat($event)">
@@ -627,6 +629,19 @@ interface QuoteLine {
                                 <option [ngValue]="0">Off</option>
                                 <option *ngFor="let d of [1,2,3,5,7]" [ngValue]="d">{{ d }} day{{ d === 1 ? '' : 's' }} before</option>
                             </select></div>
+                        <div class="form-row wide"><label>Last-chance price <span class="hint inline" *ngIf="proSettings && !proSettings.premium">· needs a licence (settings are kept)</span></label>
+                            <div class="picker" style="margin:0">
+                                <span class="gb-switch-group">
+                                    <button class="gb-switch" role="switch" [attr.aria-checked]="cfg.expiryOfferEnabled" [class.on]="cfg.expiryOfferEnabled" (click)="cfg.expiryOfferEnabled = !cfg.expiryOfferEnabled"><span class="gb-switch-knob"></span></button>
+                                    <span class="gb-switch-label">{{ cfg.expiryOfferEnabled ? 'On' : 'Off' }}</span>
+                                </span>
+                                <input class="form-input num-in" type="number" min="0.5" max="50" step="0.5" [(ngModel)]="cfg.expiryOfferPercent" [disabled]="!cfg.expiryOfferEnabled" aria-label="Percentage taken off"> <span>% off,</span>
+                                <select class="form-select" style="max-width:220px" [(ngModel)]="cfg.expiryOfferDays" [disabled]="!cfg.expiryOfferEnabled" aria-label="Days before expiry">
+                                    <option *ngFor="let d of offerDayOptions" [ngValue]="d">{{ d }} day{{ d === 1 ? '' : 's' }} before expiry</option>
+                                </select>
+                            </div>
+                            <div class="hint" style="margin-top:4px">Some days before a sent quote expires, take this percentage off its price and e-mail the customer once. Accepting converts at the reduced price.</div>
+                            <div class="hint" *ngIf="cfg.expiryOfferEnabled && cfg.expiryOfferDays >= cfg.defaultValidityDays">Quotes valid for {{ cfg.expiryOfferDays }} day{{ cfg.expiryOfferDays === 1 ? '' : 's' }} or less never get it, and your default validity is {{ cfg.defaultValidityDays }} days.</div></div>
                         <div class="form-row"><label>Email me when a quote is first opened</label>
                             <span class="gb-switch-group">
                                 <button class="gb-switch" role="switch" [attr.aria-checked]="cfg.notifyOnView" [class.on]="cfg.notifyOnView" (click)="cfg.notifyOnView = !cfg.notifyOnView"><span class="gb-switch-knob"></span></button>
@@ -914,6 +929,7 @@ interface QuoteLine {
     .st-requested { background: #fff7ed; color: #c2410c; border-color: #fdba74; }
     .kpi.kpi-alert { border-color: #fdba74; background: #fff7ed; cursor: pointer; }
     .refs-box { margin-top:10px; padding:8px 0; font-size:13px; }
+    .offer-pill { background:#eff6ff; color:#1d4ed8; border-color:#bfdbfe; margin-right:4px; }
     .request-box { margin-top:10px; padding:10px 14px; border-radius:8px; background:#fff7ed; border:1px solid #fdba74; border-left-width:4px; font-size:13px; line-height:1.5; white-space:pre-wrap; }
     .st-declined, .st-expired, .st-cancelled { background: #fef2f2; color: #b91c1c; }
     .wiz-head { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; margin-bottom: 14px; }
@@ -967,6 +983,10 @@ export class QuotationsComponent implements OnInit, OnDestroy {
         { value: 60, label: '60 days' }, { value: 90, label: '90 days' }, { value: -1, label: 'Custom…' },
     ];
     validityPresets = [7, 14, 30, 60, 90];
+    /** Last-chance price: how many days before expiry (1–30). */
+    offerDayOptions = Array.from({ length: 30 }, (_, i) => i + 1);
+    /** In the editor, what the discount of a quote with a last-chance price holds ('' for other quotes). */
+    editOffer = '';
     currencyOptions = ['GBP', 'USD', 'EUR', 'AUD', 'CAD'];
     accentSwatches = ['#1d4ed8', '#0f766e', '#b45309', '#be123c', '#6d28d9', '#0f1419'];
     templateVars = ['{{customerName}}', '{{reference}}', '{{total}}', '{{validUntil}}', '{{quoteUrl}}', '{{staffName}}', '{{businessName}}', '{{poNumber}}', '{{vatNumber}}'];
@@ -1394,6 +1414,7 @@ export class QuotationsComponent implements OnInit, OnDestroy {
 
     newQuote() {
         this.step = 1;
+        this.editOffer = '';
         this.vatCustom = false;
         this.validityCustom = false;
         this.editing = this.blankQuote();
@@ -1409,6 +1430,9 @@ export class QuotationsComponent implements OnInit, OnDestroy {
     }
 
     edit(q: any) {
+        this.editOffer = q.expiryOfferPercent !== null && q.expiryOfferPercent !== undefined
+            ? `This discount includes the last-chance price (${this.offerPct(q.expiryOfferPercent)} off on ${this.shortDate(q.expiryOfferAt)}). It is never applied again; saving removes the "was" price from the customer's page.`
+            : '';
         this.editing = {
             id: q.id, reference: q.reference, channelId: q.channelId, customerId: q.customerId || null,
             customerName: q.customerName, customerEmail: q.customerEmail,
@@ -1633,6 +1657,21 @@ export class QuotationsComponent implements OnInit, OnDestroy {
     }
 
     // ── shared helpers ──────────────────────────────────────────────────
+    offerPct(v: any): string { return `${Number(Number(v || 0).toFixed(2))}%`; }
+    shortDate(d: any): string {
+        const dt = d ? new Date(d) : null;
+        return dt && !isNaN(dt.getTime()) ? dt.toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' }) : '';
+    }
+    /** The quote's last-chance price, for the detail panel: applied (when, how much, the total before) or not offered. */
+    offerLine(q: any): string {
+        if (!q?.expiryOfferAt) return '';
+        const when = this.shortDate(q.expiryOfferAt);
+        if (q.expiryOfferPercent === null || q.expiryOfferPercent === undefined) return `Not offered (${when}): the activity below says why.`;
+        const was = q.preOfferTotalPence !== null && q.preOfferTotalPence !== undefined
+            ? ` (was ${this.money(Number(q.preOfferTotalPence), q.currency)})`
+            : ', kept in the discount; edited or copied since, so the customer no longer sees a "was" price';
+        return `${this.offerPct(q.expiryOfferPercent)} off on ${when}${was}. It is never applied twice.`;
+    }
     money(pence: number, currency = 'GBP'): string {
         const sym: any = { GBP: '£', USD: '$', EUR: '€', AUD: 'A$', CAD: 'C$' };
         return `${sym[currency] ?? currency + ' '}${((Number(pence) || 0) / 100).toFixed(2)}`;

@@ -6,10 +6,12 @@ import * as crypto from 'crypto';
 
 import { approvalConfigured, approvalGateMessage, approvalHash, approvalReasons, approvalStatus, ApprovalStatus, canDecide } from './approvals';
 import { csvAmount, csvLine } from './csv';
+import { expiryOfferFor, ExpiryOffer, offerPercentText } from './expiry-offer';
 import { formatMoney, isInclusive } from './pricing';
 import { staffMail } from './emails';
 import { activeSteps, defaultProSettings, ProSettings, sanitizeProSettings, TRAIL_TO_WEBHOOK, WEBHOOK_EVENTS } from './pro-settings';
 import { QuotationService } from './quotation.service';
+import { QuoteChannelConfig } from './types';
 import {
     deliverWebhook, reportSource, signWebhook, validateWebhookUrl, webhookPayload,
     WEBHOOK_BACKOFF, WEBHOOK_KEEP_DAYS, WEBHOOK_MAX_ATTEMPTS,
@@ -18,6 +20,7 @@ import {
 const loggerCtx = 'Quotations';
 const DAY_MS = 86_400_000;
 export const MAX_TEMPLATES = 500;
+const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 /** A premium feature was used without a licence or evaluation. */
 export class PremiumRequired extends Error {
@@ -26,7 +29,8 @@ export class PremiumRequired extends Error {
 
 /**
  * The premium features: quote templates, follow-up sequences, discount
- * approval, webhooks (JSON, Slack, Teams) and sales reports with CSV. All of
+ * approval, the last-chance price before expiry, webhooks (JSON, Slack,
+ * Teams) and sales reports with CSV. All of
  * them sit on top of QuotationService (its trail, its mailer, its pre-send
  * gate), the same way the WordPress Pro add-on sits on the free plugin.
  */
@@ -220,7 +224,8 @@ export class QuotationProService implements OnModuleInit {
      * (latest) send, only while the quote is still open and unpaid. Each step
      * is claimed (quote + step primary key) before it goes and released when
      * the e-mail fails; steps go in order, at most one e-mail a quote a day,
-     * never within a day of the chaser or expiry reminder. Premium.
+     * never within a day of the chaser, the expiry reminder or the last-chance
+     * price. Premium.
      */
     async runFollowUps(batch = 25): Promise<number> {
         if (!this.core.isPremium()) return 0;
@@ -239,6 +244,7 @@ export class QuotationProService implements OnModuleInit {
                    AND (q.validUntil IS NULL OR q.validUntil > NOW())
                    AND (q.chaserSentAt IS NULL OR q.chaserSentAt < DATE_SUB(NOW(), INTERVAL 1 DAY))
                    AND (q.expiryReminderSentAt IS NULL OR q.expiryReminderSentAt < DATE_SUB(NOW(), INTERVAL 1 DAY))
+                   AND (q.expiryOfferAt IS NULL OR q.expiryOfferPercent IS NULL OR q.expiryOfferAt < DATE_SUB(NOW(), INTERVAL 1 DAY))
                    AND NOT EXISTS (SELECT 1 FROM quotation_followup f WHERE f.quoteId = q.id AND (f.step = ? OR f.claimedAt > DATE_SUB(NOW(), INTERVAL 1 DAY)))
                    AND (SELECT COUNT(*) FROM quotation_followup e WHERE e.quoteId = q.id AND e.state = 'sent' AND e.step IN (${list.map(() => '?').join(',')})) = ?
                  ORDER BY q.sentAt, q.id LIMIT ${Math.max(1, Math.min(100, batch))}`,
@@ -270,6 +276,161 @@ export class QuotationProService implements OnModuleInit {
     async followUpsSent(quoteId: number): Promise<number[]> {
         const rows = await this.db.query(`SELECT step FROM quotation_followup WHERE quoteId = ? AND state = 'sent' ORDER BY step`, [quoteId]).catch(() => []);
         return rows.map((r: any) => Number(r.step));
+    }
+
+    // ── last-chance price before expiry ─────────────────────────────────
+    private offerMailWarned = false;
+
+    /**
+     * The last-chance price (premium; per channel, Settings → Follow-ups). On
+     * each channel that has it on, open quotes (sent or viewed) that are not
+     * converted, cost more than nothing, were never considered for it, are
+     * valid for longer than the window (so a short quote never gets it the
+     * moment it arrives) and are now within `expiryOfferDays` of their
+     * validUntil: each is claimed (expiryOfferAt, a conditional update), its
+     * quote-level discount grows by `expiryOfferPercent` of what the customer
+     * would pay (expiry-offer.ts: same lines, same price basis, VAT split as
+     * before; status and lines never change) and the customer is e-mailed
+     * once. A reduced price that discount approval would hold is not applied:
+     * the quote keeps its price and its trail says why. When the e-mail fails,
+     * the price goes back and the claim is released, so the next hour tries
+     * again. Runs after auto-expiry and before the reminders, and counts as
+     * the expiry reminder, so the customer gets one e-mail about the date.
+     * At most `batch` quotes a channel a pass. Returns the offers e-mailed.
+     */
+    async runExpiryOffers(batch = 25): Promise<number> {
+        if (!this.core.isPremium()) return 0;
+        const configs = (await this.core.getAllConfigs()).filter(c => c.expiryOfferEnabled);
+        if (!configs.length) return 0;
+        // Nothing could tell the customer: leave every price alone, and say why once.
+        if (!this.core.mailConfigured()) {
+            if (!this.offerMailWarned) Logger.warn('The last-chance price is on, but no SMTP server is configured: no offers are made', loggerCtx);
+            this.offerMailWarned = true;
+            return 0;
+        }
+        this.offerMailWarned = false;
+        const s = await this.settings();
+        let offered = 0;
+        for (const cfg of configs) {
+            const rows = await this.db.query(
+                `SELECT id FROM quotation
+                 WHERE channelId = ? AND status IN ('sent','viewed') AND expiryOfferAt IS NULL AND convertedOrderId IS NULL
+                   AND totalPence > 0 AND validUntil IS NOT NULL AND validUntil > NOW() AND validUntil <= DATE_ADD(NOW(), INTERVAL ? DAY)
+                   AND (validityDays IS NULL OR validityDays > ?)
+                 ORDER BY validUntil, id LIMIT ${Math.max(1, Math.min(100, batch))}`,
+                [cfg.channelId, cfg.expiryOfferDays, cfg.expiryOfferDays]);
+            for (const r of rows) {
+                try {
+                    if (await this.offerOne(Number(r.id), cfg, s)) offered++;
+                } catch (e: any) {
+                    Logger.warn(`last-chance price for quote ${r.id} failed: ${e?.message || e}`, loggerCtx);
+                }
+            }
+        }
+        return offered;
+    }
+
+    /** One quote: claim, check, apply, e-mail, and put the price back when the e-mail fails. True when it went out. */
+    private async offerOne(quoteId: number, cfg: QuoteChannelConfig, s: ProSettings): Promise<boolean> {
+        const claim = await this.db.query(
+            `UPDATE quotation SET expiryOfferAt = NOW()
+             WHERE id = ? AND expiryOfferAt IS NULL AND status IN ('sent','viewed') AND convertedOrderId IS NULL`,
+            [quoteId], { needAffected: true });
+        if (Number(claim?.affectedRows || 0) !== 1) return false;
+        // Back to "never considered", for the next hour to look again (the quote moved on meanwhile, or a step failed).
+        const release = () => this.db.query(
+            `UPDATE quotation SET expiryOfferAt = NULL WHERE id = ? AND expiryOfferPercent IS NULL`, [quoteId]).catch(() => undefined);
+        // Considered and not offered, for good: expiryOfferAt stays set, the price stays as it is, the trail says why.
+        const skip = async (why: string) => {
+            await this.core.logEvent(quoteId, 'expiry_offer_skip', `Last-chance price not offered: ${why}`);
+            return false;
+        };
+        let q: any;
+        let offer: ExpiryOffer | null;
+        try {
+            q = await this.core.getQuote(quoteId);
+            if (!q || !['sent', 'viewed'].includes(q.status) || !q.validUntil || new Date(q.validUntil).getTime() <= Date.now()) {
+                await release();
+                return false;
+            }
+            if (!EMAIL.test(String(q.customerEmail || ''))) return await skip('the quote has no customer e-mail address to send it to');
+            offer = expiryOfferFor(q, cfg.expiryOfferPercent);
+            if (!offer) return await skip('there is nothing left to take off its price');
+            if (approvalConfigured(s)) {
+                const reasons = approvalReasons({ ...q, ...offer.totals, discountType: offer.discountType, discountValue: offer.discountValue }, s);
+                if (reasons.length) return await skip(`the reduced price would need discount approval (${reasons.join('; ')}), so the quote keeps its price`);
+            }
+        } catch (e) {
+            await release();
+            throw e;
+        }
+        const t = offer.totals;
+        // Only over exactly the figures the offer was worked out from: an edit or a response landing meanwhile wins.
+        const applied = await this.db.query(
+            `UPDATE quotation SET discountType = ?, discountValue = ?, subTotalPence = ?, discountPence = ?, vatPence = ?, totalPence = ?,
+                expiryOfferPercent = ?, preOfferTotalPence = ?, preOfferDiscountType = ?, preOfferDiscountValue = ?, updatedAt = NOW()
+             WHERE id = ? AND status IN ('sent','viewed') AND convertedOrderId IS NULL AND expiryOfferPercent IS NULL
+               AND totalPence = ? AND subTotalPence = ? AND discountPence = ? AND discountType = ? AND discountValue = ?
+               AND vatRate = ? AND pricesIncludeTax = ?`,
+            [offer.discountType, offer.discountValue, t.subTotalPence, t.discountPence, t.vatPence, t.totalPence,
+             offer.percent, offer.wasPence, q.discountType, q.discountValue,
+             quoteId, Number(q.totalPence), Number(q.subTotalPence), Number(q.discountPence), q.discountType, q.discountValue,
+             q.vatRate, isInclusive(q) ? 1 : 0],
+            { needAffected: true }).catch(async (e: any) => { await release(); throw e; });
+        if (Number(applied?.affectedRows || 0) !== 1) {
+            await release();
+            return false;
+        }
+        const was = formatMoney(offer.wasPence, q.currency);
+        const now = formatMoney(t.totalPence, q.currency);
+        const fresh = await this.core.getQuote(quoteId).catch(() => null);
+        const sent: { ok: boolean; reason?: string } = fresh
+            ? await this.core.sendExpiryOfferEmail(fresh, cfg, { percent: offer.percent, wasPence: offer.wasPence })
+                .catch((e: any) => ({ ok: false, reason: String(e?.message || e) }))
+            : { ok: false, reason: 'the quote could not be read back' };
+        if (sent.ok) {
+            // One e-mail about the date: the plain expiry reminder does not follow.
+            await this.db.query(`UPDATE quotation SET expiryReminderSentAt = COALESCE(expiryReminderSentAt, NOW()) WHERE id = ?`, [quoteId])
+                .catch((e: any) => Logger.warn(`could not mark the expiry reminder of quote ${q.reference} as sent: ${e?.message}`, loggerCtx));
+            await this.core.logEvent(quoteId, 'expiry_offer', `Last-chance price: ${offerPercentText(offer.percent)} off, ${was} → ${now}, e-mailed to ${fresh.customerEmail}`);
+            return true;
+        }
+        // The e-mail failed: the earlier figures go back and the claim is released, so the next hour tries again.
+        // Only while the quote still has the reduced price and is open: an acceptance at that price stands.
+        const reason = String(sent.reason || 'unknown error').replace(/[\r\n]+/g, ' ').slice(0, 200);
+        let restored = false;
+        let restoreError = '';
+        try {
+            const res = await this.db.query(
+                `UPDATE quotation SET discountType = ?, discountValue = ?, subTotalPence = ?, discountPence = ?, vatPence = ?, totalPence = ?,
+                    expiryOfferAt = NULL, expiryOfferPercent = NULL, preOfferTotalPence = NULL, preOfferDiscountType = NULL,
+                    preOfferDiscountValue = NULL, updatedAt = NOW()
+                 WHERE id = ? AND status IN ('sent','viewed') AND convertedOrderId IS NULL AND expiryOfferPercent IS NOT NULL AND totalPence = ?`,
+                [q.discountType, q.discountValue, Number(q.subTotalPence), Number(q.discountPence), Number(q.vatPence), Number(q.totalPence),
+                 quoteId, t.totalPence], { needAffected: true });
+            restored = Number(res?.affectedRows || 0) === 1;
+        } catch (e: any) {
+            restoreError = String(e?.message || e).replace(/[\r\n]+/g, ' ').slice(0, 200);
+            Logger.error(`could not put back the price of quote ${q.reference} after its last-chance e-mail failed: ${restoreError}`, loggerCtx);
+        }
+        Logger.warn(`last-chance price e-mail for quote ${q.reference} failed (${reason})${restored ? '; price put back, tried again next hour' : ''}`, loggerCtx);
+        if (restored) {
+            // One entry for a run of failures (an SMTP outage), not one an hour.
+            if (await this.lastTrailType(quoteId) !== 'expiry_offer_fail') {
+                await this.core.logEvent(quoteId, 'expiry_offer_fail', `Last-chance price e-mail failed (${reason}): the price is back to ${was}, and it is tried again every hour`);
+            }
+        } else {
+            // Accepted at the reduced price, edited or closed meanwhile (that stands), or the database refused.
+            await this.core.logEvent(quoteId, 'expiry_offer_fail', restoreError
+                ? `Last-chance price e-mail failed (${reason}) and the earlier price could not be put back (${restoreError}): the quote stays at ${now}`
+                : `Last-chance price e-mail failed (${reason}); the quote changed meanwhile, so it was left as it is`);
+        }
+        return false;
+    }
+
+    private async lastTrailType(quoteId: number): Promise<string> {
+        const [row] = await this.db.query(`SELECT type FROM quotation_event WHERE quoteId = ? ORDER BY id DESC LIMIT 1`, [quoteId]).catch(() => []);
+        return String(row?.type || '');
     }
 
     // ── discount approval ───────────────────────────────────────────────

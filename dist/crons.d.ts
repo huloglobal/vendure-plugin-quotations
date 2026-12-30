@@ -10,8 +10,11 @@ export declare class QuotationCrons {
      *  (schedule explorers have been observed double-firing handlers, and
      *  overlapping runs could double-send chaser emails). */
     private runInFlight;
-    /** Hourly: expire overdue quotes, send the chaser and expiry reminders
-     *  (all free), then the premium follow-up sequences and webhook retries. */
+    /** Hourly: expire overdue quotes (free), make the premium last-chance
+     *  price offers (before the reminders, so an offered quote gets that one
+     *  e-mail instead of the plain expiry reminder), send the chaser and
+     *  expiry reminders (free), then the premium follow-up sequences and
+     *  webhook retries. */
     hourly(): Promise<void>;
 }
 //# sourceMappingURL=crons.d.ts.map
