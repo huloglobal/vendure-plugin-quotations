@@ -438,7 +438,12 @@ export declare class QuotationService implements OnModuleInit {
     /** Claim one reminder (its column still empty), send it, and release the claim when the e-mail fails. */
     private remind;
     /** The hourly reminders (free): one chaser for an unopened quote, one expires-soon reminder. */
-    runChasers(): Promise<{
+    /**
+     * `holdExpiry`: quotes whose expiry reminder waits this pass (their
+     * last-chance price e-mail just failed for the first time and is tried
+     * again next hour; see QuotationProService.takeReminderHolds).
+     */
+    runChasers(holdExpiry?: ReadonlySet<number>): Promise<{
         chasers: number;
         expiryReminders: number;
     }>;

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 HULO Global Limited
 import * as crypto from 'crypto';
-import { formatMoney } from './pricing';
+import { formatMoney, isInclusive } from './pricing';
 import { limitFor, ProSettings } from './pro-settings';
 
 /**
@@ -16,12 +16,22 @@ import { limitFor, ProSettings } from './pro-settings';
 
 export type ApprovalStatus = 'not_needed' | 'needed' | 'pending' | 'approved' | 'rejected' | 'stale';
 
-/** List value (quantity × unit price, before any discount) and the discount off it, in the quote's minor units. */
+/**
+ * List value (quantity × unit price, before any discount) and the discount
+ * off it, in the quote's minor units and its own price basis: the unit
+ * prices are ex-VAT, or inc. VAT when the quote's prices include tax, so the
+ * list is compared with what the lines come to after every discount in that
+ * same basis (the net, or on a VAT-inclusive quote the total, which is the
+ * gross lines less the gross discount). Before 0.14.0 a VAT-inclusive quote
+ * was compared with its net, so its VAT counted as discount.
+ */
 export function discountOffList(q: any): { list: number; amount: number; pct: number } {
     let list = 0;
     for (const l of q.lines || []) list += Number(l.quantity || 0) * Number(l.unitPricePence || 0);
-    const net = Number(q.subTotalPence || 0) - Number(q.discountPence || 0);
-    const amount = Math.max(0, list - net);
+    const after = isInclusive(q)
+        ? Number(q.totalPence || 0)
+        : Number(q.subTotalPence || 0) - Number(q.discountPence || 0);
+    const amount = Math.max(0, list - after);
     return { list, amount, pct: list > 0 ? Math.round((amount / list) * 10000) / 100 : 0 };
 }
 

@@ -454,5 +454,5 @@ whether you got it from the [public source](https://github.com/huloglobal/vendur
 - **Names and logos:** the AGPL does not licence the "HULO" and
   "HULO Global" names or logos. Please do not use them for a modified
   version.
-- **Source for this version:** https://github.com/huloglobal/vendure-plugin-quotations/tree/v0.11.0
+- **Source for this version:** https://github.com/huloglobal/vendure-plugin-quotations/tree/v0.14.0
 

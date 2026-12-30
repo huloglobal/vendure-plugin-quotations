@@ -1956,7 +1956,12 @@ export class QuotationService implements OnModuleInit {
     }
 
     /** The hourly reminders (free): one chaser for an unopened quote, one expires-soon reminder. */
-    async runChasers(): Promise<{ chasers: number; expiryReminders: number }> {
+    /**
+     * `holdExpiry`: quotes whose expiry reminder waits this pass (their
+     * last-chance price e-mail just failed for the first time and is tried
+     * again next hour; see QuotationProService.takeReminderHolds).
+     */
+    async runChasers(holdExpiry: ReadonlySet<number> = new Set()): Promise<{ chasers: number; expiryReminders: number }> {
         const out = { chasers: 0, expiryReminders: 0 };
         const configs = await this.getAllConfigs();
         for (const cfg of configs) {
@@ -1982,6 +1987,7 @@ export class QuotationService implements OnModuleInit {
                        AND validUntil < DATE_ADD(NOW(), INTERVAL ? DAY) ORDER BY validUntil LIMIT 25`,
                     [cfg.channelId, cfg.expiryReminderDays]);
                 for (const r of rows) {
+                    if (holdExpiry.has(Number(r.id))) continue;
                     if (await this.remind(r, cfg, 'expiryReminderSentAt', 'expiry')) {
                         await this.logEvent(r.id, 'expiry_reminder_sent', 'Expiry reminder emailed');
                         out.expiryReminders++;

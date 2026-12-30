@@ -1575,12 +1575,24 @@ run(`@huloglobal/vendure-plugin-quotations (${DB.label})`, () => {
             expect(fails).toHaveLength(1);
             expect(fails[0].detail).toContain('SMTP is down');
             expect(fails[0].detail).toContain('the price is back to £120.00');
-            // Mail works again: the next run makes the offer.
+            // The first failure holds the plain expiry reminder for that pass (the offer is tried again next hour),
+            // so a short SMTP hiccup does not send the reminder now and the offer an hour later.
+            const holds = pro().takeReminderHolds();
+            expect(holds.has(Number(q.id))).toBe(true);
+            expect(pro().takeReminderHolds().size).toBe(0);
+            // Mail works again: the reminder still waits this pass, then the next run makes the offer.
             (svc() as any).transporter = realTransporter;
+            const sentBefore = mailsTo('offer-fail@example.org').length;
+            await svc().runChasers(holds);
+            expect((await svc().getQuote(q.id)).expiryReminderSentAt).toBeNull();
+            expect(mailsTo('offer-fail@example.org')).toHaveLength(sentBefore);
             await pro().runExpiryOffers();
             const done = await svc().getQuote(q.id);
             expect(done.totalPence).toBe(11_400);
             expect(await trail(q.id, 'expiry_offer')).toHaveLength(1);
+            expect(done.expiryReminderSentAt).not.toBeNull();
+            // The offer counted as the expiry reminder: the next pass sends nothing more.
+            await svc().runChasers(pro().takeReminderHolds());
             expect(mailsTo('offer-fail@example.org')).toHaveLength(2);
         } finally {
             (svc() as any).transporter = realTransporter;

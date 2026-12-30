@@ -71,6 +71,20 @@ describe('discount approval', () => {
         expect(discountOffList(quote())).toEqual({ list: 15000, amount: 2400, pct: 16 });
     });
 
+    it('counts a VAT-inclusive quote in its own prices: VAT is not discount', () => {
+        // Gross unit prices (20% VAT inside): 2 × £120.00, no discount at all.
+        const plain = { pricesIncludeTax: 1, currency: 'GBP', vatRate: 20, lines: [{ quantity: 2, unitPricePence: 12000, lineDiscountPercent: 0 }],
+            subTotalPence: 20000, discountPence: 0, vatPence: 4000, totalPence: 24000 };
+        expect(discountOffList(plain)).toEqual({ list: 24000, amount: 0, pct: 0 });
+        expect(approvalReasons(plain, settings({ approvalMaxPct: 5 }))).toEqual([]);
+        // 10% off the same lines: £24.00 off £240.00 gross, whatever the VAT split.
+        const off = { ...plain, discountType: 'percent', discountValue: 10, subTotalPence: 18000, discountPence: 0, vatPence: 3600, totalPence: 21600 };
+        expect(discountOffList(off)).toEqual({ list: 24000, amount: 2400, pct: 10 });
+        expect(approvalReasons(off, settings({ approvalMaxPct: 9 }))).toEqual(['the discount of 10% is over the 9% limit']);
+        expect(approvalReasons(off, settings({ approvalMaxAmount: 'GBP 24' }))).toEqual([]);
+        expect(approvalReasons(off, settings({ approvalMaxAmount: 'GBP 23.99' }))).toEqual(['the discount of £24.00 is over the £23.99 limit']);
+    });
+
     it('gives a reason for each limit crossed, in the quote currency', () => {
         expect(approvalReasons(quote(), settings({ approvalMaxPct: 15 }))).toEqual(['the discount of 16% is over the 15% limit']);
         expect(approvalReasons(quote(), settings({ approvalMaxPct: 20 }))).toEqual([]);

@@ -21,9 +21,12 @@ adheres to [semantic versioning](https://semver.org/spec/v2.0.0.html).
 - An acceptance or decline that lands while the quote's price is changing is told the quote changed and shown the current version, instead of "This quote is viewed and can no longer be responded to".
 - Follow-up steps are not sent within a day of a last-chance price e-mail (as for the chaser and the expiry reminder).
 
+### Fixed
+- Discount approval on quotes whose prices include VAT: the discount off list is now measured in the quote's own (VAT-inclusive) prices. Before, the gross list price was compared with the net, so the VAT counted as discount: at 20% VAT a quote with no discount at all read as 16.67% off, and any percent or amount limit held VAT-inclusive quotes that were within it. Quotes priced ex-VAT are measured as before.
+
 ### Notes
 - Discount approval: when an approval limit is set and the reduced price would be over it, the offer is not made; the quote keeps its price and its activity says why. It is not tried again for that quote.
-- If the e-mail cannot be sent, the earlier price goes back and the next hour tries again (one trail entry for a run of failures). Without SMTP no offers are made (logged once).
+- If the e-mail cannot be sent, the earlier price goes back and the next hour tries again (one trail entry for a run of failures). After the first failure the plain expiry reminder waits for that hour, so a short SMTP hiccup does not send the reminder and then the offer an hour later. Without SMTP no offers are made (logged once). A fault in the last-chance pass never stops the free chaser and expiry reminder that follow it.
 - Once per quote: a staff edit keeps the price as staff set it and removes the "was" price from the customer's page; a revision or copy keeps the reduced price and never gets a second offer; extending the validity keeps the reduced price (the notice shows the new date).
 
 ## [0.13.1] — 2026-12-14

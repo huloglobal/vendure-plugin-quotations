@@ -40,10 +40,15 @@ export class QuotationCrons {
         const run = (async () => {
             await this.service.expireOverdue();
             step = 'runExpiryOffers';
-            const o = await this.pro.runExpiryOffers();
-            if (o) Logger.info(`e-mailed ${o} last-chance price offer(s)`, loggerCtx);
+            // Premium and new: a fault here must not stop the free chaser and expiry reminder below.
+            try {
+                const o = await this.pro.runExpiryOffers();
+                if (o) Logger.info(`e-mailed ${o} last-chance price offer(s)`, loggerCtx);
+            } catch (e: any) {
+                Logger.error(`last-chance price pass failed: ${e?.message || e}`, loggerCtx);
+            }
             step = 'runChasers';
-            const r = await this.service.runChasers();
+            const r = await this.service.runChasers(this.pro.takeReminderHolds());
             if (r.chasers || r.expiryReminders) {
                 Logger.info(`sent ${r.chasers} chaser(s) + ${r.expiryReminders} expiry reminder(s)`, loggerCtx);
             }

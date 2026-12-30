@@ -280,6 +280,21 @@ export class QuotationProService implements OnModuleInit {
 
     // ── last-chance price before expiry ─────────────────────────────────
     private offerMailWarned = false;
+    /**
+     * Quotes whose last-chance e-mail failed for the first time in this pass:
+     * the plain expiry reminder waits for them this pass, so a short SMTP
+     * hiccup does not send the reminder now and the offer an hour later. A
+     * second failure in a row does not hold it (the reminder may still get
+     * through). Taken (and cleared) by the hourly run.
+     */
+    private reminderHolds = new Set<number>();
+
+    /** The quotes the plain expiry reminder should skip this pass (see reminderHolds); clears the list. */
+    takeReminderHolds(): Set<number> {
+        const out = this.reminderHolds;
+        this.reminderHolds = new Set<number>();
+        return out;
+    }
 
     /**
      * The last-chance price (premium; per channel, Settings → Follow-ups). On
@@ -417,6 +432,8 @@ export class QuotationProService implements OnModuleInit {
         if (restored) {
             // One entry for a run of failures (an SMTP outage), not one an hour.
             if (await this.lastTrailType(quoteId) !== 'expiry_offer_fail') {
+                // First failure: the offer is tried again next hour, so the plain reminder waits this pass.
+                this.reminderHolds.add(quoteId);
                 await this.core.logEvent(quoteId, 'expiry_offer_fail', `Last-chance price e-mail failed (${reason}): the price is back to ${was}, and it is tried again every hour`);
             }
         } else {
